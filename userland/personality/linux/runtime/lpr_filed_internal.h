@@ -14,6 +14,9 @@
 #define LPR_CONTROL_PAGE_BYTES 8192u
 #define LPR_LINUX_SYMLINK_MAX 4096u
 #include "lpr_linux_syscall.h"
+/* LPR_ISOLATION_ENABLED: an #if on it without this header is silently 0. */
+#include "lpr_isolation.h"
+#include "lpr_seccomp.h"
 #include "lpr_process/capability.h"
 #include "lpr_process/credentials.h"
 #include "lpr_process/compat.h"
@@ -83,6 +86,11 @@ int lpr_user_range_plausible(uint64_t ptr, uint64_t bytes);
 /* Linux x86_64 TCGETS/TCSETS use 4 flags + line + NCCS=19: 36 bytes.
  * libc struct termios (NCCS=32 and speeds) is a different userspace type. */
 #define LPR_LINUX_KERNEL_TERMIOS_BYTES 36u
+#define LPR_LINUX_TCGETS2 0x802c542aull
+#define LPR_LINUX_TCSETS2 0x402c542bull
+#define LPR_LINUX_TCSETSW2 0x402c542cull
+#define LPR_LINUX_TCSETSF2 0x402c542dull
+#define LPR_LINUX_KERNEL_TERMIOS2_BYTES 44u
 #define LPR_LINUX_TIOCSCTTY 0x540eull
 #define LPR_LINUX_TIOCGPGRP 0x540full
 #define LPR_LINUX_TIOCSPGRP 0x5410ull
@@ -176,6 +184,9 @@ typedef struct lpr_exec_transaction {
     uint64_t fork_prepared_count;
     uint8_t fork_state;
     uint8_t supervisor_exec_prepared;
+    /* An exec's snapshot of the caller's seccomp state, held until the old
+     * image ends or the exec fails (lpr_seccomp_exec_*). */
+    struct lpr_seccomp_exec seccomp;
 } lpr_exec_transaction_t;
 
 typedef struct lpr_linux_stat {
@@ -341,6 +352,8 @@ typedef struct lpr_thread_record {
      * Fork/restart changes process_token; native source close invalidates the
      * kernel set. The bytes here are only an immutable topology comparison. */
     struct lpr_native_wait_cache *native_wait_set;
+    /* The creator's seccomp state until this thread adopts it. */
+    struct lpr_seccomp_pending seccomp;
 } lpr_thread_record_t;
 
 typedef struct lpr_thread_state {
@@ -397,7 +410,8 @@ typedef struct lpr_signal_thread_state {
     uint64_t sigwait_info;
     uint64_t sigwait_deadline_ns;
     uint32_t sigwait_deadline_finite;
-    uint32_t reserved_sigwait;
+    /* LPR_SECCOMP_MODE_*; read by the clock leaf (lpr_clock_entry.h). */
+    uint32_t seccomp_mode;
     uint64_t altstack_sp;
     uint64_t altstack_size;
     uint32_t altstack_flags;
@@ -405,6 +419,11 @@ typedef struct lpr_signal_thread_state {
     struct pacha_ipc_fd termd_fds[2];
     struct pacha_ipc_msg termd_request;
     struct pacha_ipc_msg termd_reply;
+    /* This thread's seccomp chain (lpr_seccomp.c) and whether the thread is
+     * past the point where TSYNC may still give it one. */
+    const struct lpr_seccomp_filter *seccomp_filter;
+    uint32_t seccomp_exiting;
+    uint32_t reserved_seccomp;
 } lpr_signal_thread_state_t;
 
 enum { LPR_SIGNAL_THREAD_SLOT_COUNT = 256 };
@@ -463,13 +482,12 @@ typedef struct lpr_filed_rpc_state {
     uint64_t client_id;
 } lpr_filed_rpc_state_t;
 
-typedef struct lpr_termd_rpc_state {
+typedef struct lpr_device_rpc_state {
     volatile uint32_t lock_word;
     uint64_t request_id;
     pacha_fd_t wire_page_fd;
     void *wire_page;
-    int wire_page_busy;
-} lpr_termd_rpc_state_t;
+} lpr_device_rpc_state_t;
 
 enum { LPR_NETD_PAGE_POOL_SLOTS = 8 };
 
@@ -484,6 +502,7 @@ typedef struct lpr_netd_page_slot {
 typedef struct lpr_netd_rpc_state {
     volatile uint32_t lock_word;
     volatile uint32_t page_pool_epoch;
+    uint32_t page_pool_waiters; /* Protected by lock_word. */
     uint64_t request_id;
     lpr_netd_page_slot_t page_slots[LPR_NETD_PAGE_POOL_SLOTS];
     uint8_t endpoint_checked;
@@ -511,10 +530,11 @@ typedef struct lpr_state {
     lpr_rlimit_state_t rlimits;
     uint64_t umask_value;
     lpr_filed_rpc_state_t filed_rpc;
-    lpr_termd_rpc_state_t termd_rpc;
+    lpr_device_rpc_state_t termd_rpc;
     lpr_netd_rpc_state_t netd_rpc;
     lpr_file_mapping_state_t mappings;
     lpr_memory_state_t memory;
+    lpr_device_rpc_state_t drm_rpc;
 } lpr_state_t;
 
 extern lpr_state_t lpr_state;
@@ -527,6 +547,12 @@ void lpr_signal_thread_release_start_reservation(void);
 void lpr_signal_thread_state_prepare_current(void);
 void lpr_linux_signal_hint_reset_for_fork_child(void);
 void lpr_signal_thread_state_release_current(void);
+/* In the parent, before the native fork copy: the state the child inherits. */
+void lpr_signal_thread_state_fork_prepare(void);
+/* Every live thread's slot, with the thread's native TID. */
+void lpr_signal_thread_for_each(
+    void (*visit)(lpr_signal_thread_state_t *state, uint32_t tid, void *context),
+    void *context);
 void lpr_linux_register_thread_signal_hint(lpr_signal_thread_state_t *state);
 int64_t lpr_linux_register_thread_signal_runtime(lpr_signal_thread_state_t *state, int process_owner);
 void lpr_signal_thread_state_after_fork_child(void);
@@ -550,7 +576,8 @@ int lpr_filed_adopt(uint64_t *handle, pacha_fd_t lease_fd);
 #define lpr_termd_request_id (lpr_state.termd_rpc.request_id)
 #define lpr_tty_wire_page_fd (lpr_state.termd_rpc.wire_page_fd)
 #define lpr_tty_wire_page (lpr_state.termd_rpc.wire_page)
-#define lpr_tty_wire_page_busy (lpr_state.termd_rpc.wire_page_busy)
+#define lpr_drm_wire_page_fd (lpr_state.drm_rpc.wire_page_fd)
+#define lpr_drm_wire_page (lpr_state.drm_rpc.wire_page)
 #define lpr_default_stdio_checked (lpr_state.process.default_stdio_checked)
 #define lpr_manifest_checked (lpr_state.process.manifest_checked)
 #define lpr_manifest_valid (lpr_state.process.manifest_valid)
@@ -586,6 +613,7 @@ int lpr_filed_adopt(uint64_t *handle, pacha_fd_t lease_fd);
 #define lpr_cwd_handle (lpr_state.cwd.handle)
 #define lpr_cwd_lease_handle (lpr_state.cwd.lease_handle)
 #define lpr_cwd_lease_fd (lpr_state.cwd.lease_fd)
+void lpr_linux_rlimits_init(void);
 #define lpr_linux_rlimits_initialized (lpr_state.rlimits.initialized)
 #define lpr_linux_rlimits (lpr_state.rlimits.values)
 #define lpr_linux_umask_value (lpr_state.umask_value)
@@ -620,6 +648,8 @@ int lpr_fd_slot_available(uint64_t fd);
 int lpr_fd_slot_alloc_from(uint64_t min_fd);
 pacha_fd_t lpr_create_tty_wire_page(void **out_page);
 void lpr_destroy_tty_wire_page(pacha_fd_t page_fd, void *page);
+pacha_fd_t lpr_create_drm_wire_page(void **out_page);
+void lpr_destroy_drm_wire_page(pacha_fd_t page_fd, void *page);
 void lpr_netd_page_pool_after_fork_child(void);
 void lpr_reset_fork_child_rpc_state(void);
 void lpr_linux_process_state_init(void);
@@ -644,6 +674,7 @@ int64_t lpr_supervisor_call_token(
     pacha_fd_t transfer_fd,
     uint64_t *out_result);
 int64_t lpr_supervisor_kill_pid(int32_t pid, uint32_t sig, uint64_t *out_delivered);
+int64_t lpr_supervisor_terminate_self(uint32_t sig);
 int lpr_supervisor_get_state(lprs_process_state_t *out_state);
 int lpr_supervisor_get_owner(lprs_process_state_t *out_state, pacha_fd_t *out_process_fd);
 int lpr_supervisor_list_processes(
@@ -652,7 +683,11 @@ int lpr_supervisor_list_processes(
     uint64_t capacity,
     uint64_t *out_count);
 int lpr_supervisor_set_comm(const char *path);
+int lpr_supervisor_set_environ(const filed_exec_path_t *exec);
+int lpr_supervisor_read_environ(uint64_t pid, uint64_t offset, uint64_t *generation,
+    void *buffer, uint64_t capacity, uint64_t *length);
 int lpr_supervisor_query_process(uint64_t pid, lprs_process_query_t *out);
+int lpr_supervisor_query_process_resources(uint64_t pid, lprs_process_query_t *out);
 int lpr_supervisor_diag_attach(void);
 int64_t lpr_tty_wait(uint64_t fd, uint32_t events, unsigned *wait_not_ready __attribute__((unused)));
 void lpr_fd_after_fork_child(void);
@@ -700,7 +735,8 @@ int lpr_control_set_effective_rights(uint32_t fd, uint32_t rights);
 int lpr_count_exec_local_fds(uint64_t *out_count);
 pacha_fd_t lpr_create_standalone_wire_page(void **out_page);
 pacha_fd_t lpr_create_tty_wire_page(void **out_page);
-int lpr_exec_values_prepare(filed_exec_path_t *, const char *, uint64_t, uint64_t);
+int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
+                            uint64_t argv, uint64_t envp, uint64_t variant);
 void lpr_exec_values_destroy(filed_exec_path_t *);
 int lpr_exec_local_fd_active(uint64_t fd);
 int lpr_exec_local_fd_preserve(uint64_t fd, int *out_preserve);
@@ -763,7 +799,7 @@ int64_t lpr_backend_read(const lpr_fd_pin_t *pin, uint64_t buffer, uint64_t coun
 int64_t lpr_backend_write(uint64_t fd, uint64_t buffer, uint64_t count, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_backend_readv(const lpr_fd_pin_t *pin, uint64_t iov, uint64_t count, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_backend_writev(uint64_t fd, uint64_t iov, uint64_t count, unsigned *wait_not_ready __attribute__((unused)));
-int64_t lpr_backend_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)));
+int64_t lpr_backend_ioctl(const lpr_fd_pin_t *pin, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_backend_fstat(uint64_t fd, uint64_t statbuf);
 int64_t lpr_backend_mmap(
     uint64_t addr,
@@ -819,7 +855,7 @@ int64_t lpr_tty_open_peer(uint64_t fd, uint64_t flags);
 int64_t lpr_drm_open_path(const char *path, uint64_t flags);
 int64_t lpr_filed_device_open_route(uint32_t service, const uint8_t *statx, uint64_t flags);
 int64_t lpr_drm_stat_path(const char *path, uint64_t statbuf);
-int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)));
+int64_t lpr_drm_ioctl(const lpr_drm_backend_t *drm, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_drm_close_handle(uint64_t handle);
 int64_t lpr_drm_dup_handle(uint64_t handle);
 int64_t lpr_drm_transfer_dup_handle(
@@ -892,11 +928,13 @@ int64_t lpr_linux_timerfd_read(uint64_t fd, uint64_t buf, uint64_t count, unsign
 int64_t lpr_linux_inotify_init1(uint64_t flags);
 int64_t lpr_linux_inotify_add_watch(uint64_t fd, uint64_t path, uint64_t mask, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_linux_inotify_rm_watch(uint64_t fd, uint64_t wd);
+int64_t lpr_linux_inotify_fionread(uint64_t fd, uint64_t output);
 int64_t lpr_linux_inotify_read(uint64_t fd, uint64_t buf, uint64_t count, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_linux_execve(uint64_t path_raw, uint64_t argv_raw, uint64_t envp_raw);
 int64_t lpr_linux_faccessat(uint64_t dirfd, uint64_t path, uint64_t mode, uint64_t flags);
 int64_t lpr_linux_fchdir(uint64_t fd, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_linux_fchmod(uint64_t fd, uint64_t mode);
+int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd);
 int64_t lpr_linux_fchmodat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, uint64_t flags);
 int64_t lpr_linux_fchownat(uint64_t dirfd, uint64_t path, uint64_t owner, uint64_t group, uint64_t flags);
 int64_t lpr_linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg);
@@ -919,6 +957,9 @@ int64_t lpr_linux_getpgid(uint64_t pid_raw);
 int64_t lpr_linux_getpgrp(void);
 int64_t lpr_linux_getpid(void);
 int64_t lpr_linux_gettid(void);
+int64_t lpr_linux_guest_tid(void);
+/* The Linux TID a native thread ID has for the guest. */
+int64_t lpr_linux_guest_tid_of(uint32_t native_tid);
 int lpr_linux_thread_exists(uint64_t tid);
 int64_t lpr_linux_getppid(void);
 int64_t lpr_linux_getsid(uint64_t pid_raw);
@@ -938,6 +979,7 @@ int64_t lpr_linux_open_metadata(uint64_t dirfd, uint64_t path_raw, uint64_t flag
 int64_t lpr_linux_openat(uint64_t dirfd, uint64_t path_raw, uint64_t flags, uint64_t mode, unsigned *wait_not_ready __attribute__((unused)));
 int lpr_linux_proc_snapshot_access(const char *path, uint64_t mode, uint64_t flags, int64_t *status);
 int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned *wait_not_ready __attribute__((unused)));
+int lpr_linux_proc_root_path(const char *path, int64_t *out_status);
 int lpr_linux_proc_readlink(const char *path, char *target, uint64_t capacity, int64_t *out_status);
 int lpr_linux_proc_pid_directory(const char *path, uint64_t *out_pid, int64_t *out_status);
 int64_t lpr_linux_openat_once(uint64_t dirfd, uint64_t path_raw, uint64_t flags, uint64_t mode, uint64_t *out_kind, unsigned *wait_not_ready __attribute__((unused)));
@@ -1000,11 +1042,14 @@ int64_t lpr_supervisor_call_token( uint32_t op, uint64_t token, pacha_fd_t trans
 int64_t lpr_supervisor_cwd_set(uint64_t handle, const char *path);
 int64_t lpr_supervisor_kill_pid(int32_t pid, uint32_t sig, uint64_t *out_delivered);
 int64_t lpr_termd_call( uint32_t op, pacha_fd_t page_fd, void *page, uint32_t payload_size, uint64_t *out_result);
+int64_t lpr_termd_call_with_fd(uint32_t op,pacha_fd_t page_fd,void *page,uint32_t payload_size,pacha_fd_t transfer_fd,uint64_t *out_result);
 int64_t lpr_termd_call_handle(uint32_t op, uint64_t handle, uint64_t *out_result);
 int64_t lpr_termd_transfer_dup_handle(uint64_t handle, pacha_fd_t lease_fd, uint64_t *out_handle);
 int64_t lpr_tty_io(uint64_t op, uint64_t fd, uint64_t buf, uint64_t count, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_tty_ioctl(uint64_t fd, uint64_t request, uint64_t arg);
+int64_t lpr_tty_seek(const lpr_tty_backend_t *tty, uint64_t offset, uint64_t whence);
 int64_t lpr_tty_open_path(const char *path, uint64_t flags);
+int64_t lpr_tty_session_info(uint64_t sid,uint64_t *device,uint64_t *pgrp,uint64_t *ready);
 int64_t lpr_tty_wait(uint64_t fd, uint32_t events, unsigned *wait_not_ready __attribute__((unused)));
 uint16_t lpr_control_fd_flags_from_fcntl(uint64_t flags);
 uint16_t lpr_control_fd_flags_from_linux(uint64_t flags);
@@ -1027,7 +1072,7 @@ int64_t lpr_linux_signalfd_read(uint64_t fd, uint64_t buf, uint64_t count, unsig
 uint32_t lpr_linux_pipe_poll_events(uint64_t fd, uint32_t events);
 uint32_t lpr_linux_tty_poll_events(uint64_t fd, uint32_t events);
 uint32_t lpr_pipe_flags_from_info(const struct pacha_fd_info *info);
-uint32_t lpr_pipe_poll_events_from_pacha(uint64_t events);
+uint32_t lpr_pipe_poll_events_from_pacha(uint64_t native_fd, uint64_t events);
 uint64_t lpr_align_up_4096(uint64_t value);
 uint64_t lpr_align_up_pow2(uint64_t value, uint64_t align);
 uint64_t lpr_fd_table_next_capacity(uint64_t required_capacity);
@@ -1065,6 +1110,13 @@ void lpr_state_lock(volatile uint32_t *word);
 void lpr_state_unlock(volatile uint32_t *word);
 uint64_t lpr_next_request_id(volatile uint64_t *counter);
 void lpr_linux_exit_thread(uint64_t code) __attribute__((noreturn));
+/* do_exit(SIG) for this thread: only it ends, unless it is the last one,
+ * when the process ends by SIG. */
+void lpr_linux_exit_thread_signaled(uint32_t sig) __attribute__((noreturn));
+/* Deliver the forced SIGSYS of a SECCOMP_RET_TRAP for the syscall NR the
+ * guest issued with FRAME, which does not run. */
+void lpr_linux_seccomp_trap_syscall(const struct lpr_linux_user_frame *frame,
+    int32_t nr, uint32_t data) __attribute__((noreturn));
 void lpr_linux_exit_group(uint64_t code) __attribute__((noreturn));
 int64_t lpr_linux_unmapself_exit(uint64_t base, uint64_t size);
 void lpr_clone_thread_entry(void) __attribute__((noreturn));
@@ -1078,7 +1130,7 @@ void lpr_fill_termd_signal_state(uint64_t *signal_mask, uint64_t *signal_ignored
 void lpr_linux_apply_pending_fork_child(void);
 void lpr_thread_after_fork_child(void);
 void lpr_linux_ensure_default_stdio(unsigned *wait_not_ready __attribute__((unused)));
-void lpr_linux_exit_for_signal(uint32_t sig);
+void lpr_linux_exit_for_signal(uint32_t sig) __attribute__((noreturn));
 void lpr_signal_source_diag(
     const char *source, uint32_t sig, uint64_t arg0, uint64_t arg1);
 void lpr_linux_prepare_process_exit(uint64_t exit_code);
@@ -1126,3 +1178,7 @@ int64_t lpr_input_poll_sequence(uint64_t fd, uint32_t events, struct unix_poll_s
 int lpr_input_prepare_wait_sequence(uint64_t fd, uint32_t events, uint32_t ignore, const struct unix_poll_sequence *sequence);
 
 #endif
+
+#include "lpr_cgroup.h"
+
+int64_t lpr_linux_proc_openat(uint64_t dirfd, const char *path, uint64_t flags, unsigned *wait_not_ready);

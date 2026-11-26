@@ -18,6 +18,12 @@
 #include "fs_queue.h"
 #include "audio_service.h"
 #include <kobox2/module_progress.h>
+#ifndef PH_SANDBOX_POWER
+#define PH_SANDBOX_POWER 0
+#endif
+#if PH_SANDBOX_POWER
+#include "power_native.h"
+#endif
 #ifndef PH_SANDBOX_PS2
 #define PH_SANDBOX_PS2 0
 #endif
@@ -34,6 +40,10 @@
 #ifndef PH_SANDBOX_NET
 #define PH_SANDBOX_NET 0
 #endif
+#ifndef PH_SANDBOX_TOUCHPAD
+#define PH_SANDBOX_TOUCHPAD 0
+#endif
+#define PH_SANDBOX_PCI_INPUT (PH_SANDBOX_USB_HID || PH_SANDBOX_TOUCHPAD)
 #ifndef PH_SANDBOX_WIFI
 #define PH_SANDBOX_WIFI 0
 #endif
@@ -54,7 +64,7 @@
 #define PH_SANDBOX_FS 0
 #endif
 #define PH_SANDBOX_VIRTIO_GPU \
-    (PH_SANDBOX_DEVICE && !PH_SANDBOX_USB_HID && !PH_SANDBOX_NET && \
+    (PH_SANDBOX_DEVICE && !PH_SANDBOX_PCI_INPUT && !PH_SANDBOX_NET && \
      !PH_SANDBOX_PCI_GPU && !PH_SANDBOX_BLOCK && !PH_SANDBOX_FS && !PH_SANDBOX_AUDIO)
 #define PH_SANDBOX_GPU (PH_SANDBOX_VIRTIO_GPU || PH_SANDBOX_PCI_GPU)
 #if PH_SANDBOX_DEVICE
@@ -78,7 +88,7 @@ static struct ph_lifecycle lifecycle;
 static struct kobox_linux_firmware_file firmware_files[KOBOX_FIRMWARE_MAX_FILES];
 static size_t firmware_count;
 #endif
-#if PH_SANDBOX_USB_HID || PH_SANDBOX_PS2
+#if PH_SANDBOX_PCI_INPUT || PH_SANDBOX_PS2
 #if PH_SANDBOX_BLOCK
 static struct ph_usb_storage_service usb_storage;
 #else
@@ -91,7 +101,7 @@ static struct ph_audio_service audio_service;
 #if PH_SANDBOX_NET
 static struct ph_net_frame_service net_frames;
 #endif
-#if PH_SANDBOX_BLOCK && !PH_SANDBOX_USB_HID
+#if PH_SANDBOX_BLOCK && !PH_SANDBOX_PCI_INPUT
 static struct ph_block_service block_io;
 #endif
 #if PH_SANDBOX_BLOCK
@@ -106,7 +116,7 @@ static struct kobox_linux_device_port_config *storage_ports;
 static size_t storage_device_count;
 #endif
 
-#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO
+#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
 
 #if PH_SANDBOX_PCI_GPU
 static void report_gpu_irq_ready(void);
@@ -187,7 +197,7 @@ static void report_gpu_irq_ready(void) {
 }
 #endif
 #if PH_SANDBOX_FS
-#elif PH_SANDBOX_USB_HID || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO
+#elif PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO
 static struct kobox_linux_device_port_config pci_device_launch;
 #else
 static struct kobox_linux_device_launch device_launch;
@@ -197,6 +207,28 @@ static struct gpud_gpu_sessions gpu_sessions;
 static uint64_t client_id;
 static uint64_t gpu_channel_id;
 #endif
+#endif
+
+#if PH_SANDBOX_I915
+static void notify_display_hotplug(void)
+{
+    const uint64_t one = 1;
+    (void)pacha_syscall3(PACHA_FD_SYSCALL_WRITE, PH_GPU_HOTPLUG_FD, (uintptr_t)&one, sizeof(one));
+}
+static int exchange_intel_opregion(void *image, int publish)
+{
+    if (!publish)
+        return (int)pacha_syscall3(PACHA_FD_SYSCALL_IOCTL, device_grant.fd,
+            PACHA_IOCTL_INTEL_OPREGION_SNAPSHOT, (uintptr_t)image);
+    const uint8_t *bytes = image;
+    struct pacha_intel_opregion_outputs outputs;
+    memcpy(outputs.didl, bytes + 0x120, sizeof(outputs.didl));
+    memcpy(outputs.did2, bytes + 0x1c4, sizeof(outputs.did2));
+    memcpy(outputs.cadl, bytes + 0x160, sizeof(outputs.cadl));
+    memcpy(&outputs.ready, bytes + 0x100, sizeof(outputs.ready));
+    return (int)pacha_syscall3(PACHA_FD_SYSCALL_IOCTL, device_grant.fd,
+        PACHA_IOCTL_INTEL_OPREGION_OUTPUTS, (uintptr_t)&outputs);
+}
 #endif
 
 static void prepare_device(const struct kobox_linux_boot_layout *layout, void *context) {
@@ -221,7 +253,10 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
 #else
     const struct ph_device_config config = {.device_fd = device_grant.fd,
                                             .generation = device_grant.generation,
-#if PH_SANDBOX_I915
+#if PH_SANDBOX_TOUCHPAD
+                                            .allow_intx = true,
+#endif
+#if PH_SANDBOX_I915 || PH_SANDBOX_TOUCHPAD
                                             .segment = ((const struct ph_sandbox_config *)PH_SANDBOX_CONFIG_ADDRESS)->pci_topology.segment,
                                             .bus = ((const struct ph_sandbox_config *)PH_SANDBOX_CONFIG_ADDRESS)->pci_topology.bus,
                                             .devfn = ((const struct ph_sandbox_config *)PH_SANDBOX_CONFIG_ADDRESS)->pci_topology.devfn,
@@ -231,6 +266,11 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
                                             .irq_cookie_sequence = &irq_cookie_sequence};
     PH_OK(ph_device_init(&device, &config));
 #if PH_SANDBOX_I915
+    void (*set_opregion)(int (*)(void *, int)) =
+        ph_image_lookup(&ph_core, "kobox_linux_i915_set_opregion");
+    void (*set_hotplug)(void (*)(void)) = ph_image_lookup(&ph_core, "kobox_linux_set_hotplug");
+    if (set_hotplug) set_hotplug(notify_display_hotplug);
+    if (set_opregion) set_opregion(exchange_intel_opregion);
     ph_port_io_start(ph_pci_port_io, &device.pci);
     const struct kobox_linux_pci_topology *topology =
         &((const struct ph_sandbox_config *)PH_SANDBOX_CONFIG_ADDRESS)->pci_topology;
@@ -238,13 +278,13 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
     device.pci.host.metadata = topology->metadata;
     device.pci.host.metadata_count = topology->metadata_count;
 #endif
-#if PH_SANDBOX_USB_HID || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
+#if PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
     pci_device_launch = (struct kobox_linux_device_port_config){
         .size = sizeof(pci_device_launch),
         .pci = &device.pci.host,
         .dma = &device.dma.host,
         .irq = &device.irq.host,
-        .expected_class = PH_SANDBOX_USB_HID ? 0x0c0330 :
+        .expected_class = PH_SANDBOX_TOUCHPAD ? 0x0c8000 : PH_SANDBOX_USB_HID ? 0x0c0330 :
             PH_SANDBOX_NET ? (PH_SANDBOX_WIFI ? 0x028000 : 0x020000) :
             PH_SANDBOX_AUDIO ? 0x040100 : 0x010802,
     };
@@ -280,6 +320,12 @@ static void run_service(void *context) {
     PH_OK(ph_seed_linux_entropy());
 #endif
     PH_OK(ph_module_package_open(&modules, &package));
+#if PH_SANDBOX_TOUCHPAD
+    /* The EC owner delivers keys; the GPU owner controls the panel. */
+    for (size_t i = 0; i < modules.count; ++i)
+        if (!strcmp(modules.modules[i].name, "video"))
+            modules.modules[i].parameters = "brightness_switch_enabled=0";
+#endif
 #if PH_SANDBOX_PS2
     for (size_t i = 0; i < modules.count; ++i)
         if (!strcmp(modules.modules[i].name, "i8042"))
@@ -316,7 +362,10 @@ static void run_service(void *context) {
         if (!strcmp(firmware_files[file].name, "i915/nec-xc750dag.vbt"))
             for (size_t i = 0; i < modules.count; ++i)
                 if (!strcmp(modules.modules[i].name, "i915"))
-                    modules.modules[i].parameters = "vbt_firmware=i915/nec-xc750dag.vbt";
+                    /* On this panel PSR2 selective fetch couples cursor motion
+                     * to pending primary-plane commits during window drags. */
+                    modules.modules[i].parameters = "vbt_firmware=i915/nec-xc750dag.vbt"
+                                                    " enable_psr2_sel_fetch=0";
 #endif
 #endif
 #if PH_SANDBOX_DEVICE
@@ -331,7 +380,7 @@ static void run_service(void *context) {
     PH_OK(ph_fs_queue_init(&fs_queue, &ph_core, &data, &owner,
         &kb2_vq_x86_64_atomics, &service));
     PH_OK(ph_lifecycle_start_service(&lifecycle, &bootstrap_ipc, &service));
-#elif PH_SANDBOX_USB_HID
+#elif PH_SANDBOX_PCI_INPUT
     struct ph_lifecycle_service service;
 #if PH_SANDBOX_BLOCK
     PH_OK(ph_usb_storage_service_init(&usb_storage, &ph_core,
@@ -392,6 +441,9 @@ static void run_service(void *context) {
                                                .lifecycle = &lifecycle.port};
 #if PH_SANDBOX_PS2
     launch.capture_input = 1;
+#elif PH_SANDBOX_POWER
+    launch.progress = report_device_progress;
+    launch.progress_context = &bootstrap_ipc;
 #endif
 #if PH_SANDBOX_DEVICE
 #if PH_SANDBOX_FS
@@ -400,7 +452,7 @@ static void run_service(void *context) {
     launch.filesystem = &fs_mount_config;
     launch.progress = report_device_progress;
     launch.progress_context = &bootstrap_ipc;
-#elif PH_SANDBOX_USB_HID
+#elif PH_SANDBOX_PCI_INPUT
     launch.pci_devices = &pci_device_launch;
     launch.pci_device_count = 1;
     launch.capture_input = 1;
@@ -463,7 +515,7 @@ static void run_service(void *context) {
      * that terminal case process teardown reclaims it with the whole port. */
     if (!report.cleanup_result) PH_OK(ph_net_frame_service_finish(&net_frames));
 #endif
-#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO
+#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
     if (result) {
         /* The native owner has no serial console on a live machine. Report
          * the upstream module-launch errno before fatal process exit. */
@@ -498,7 +550,7 @@ static void run_service(void *context) {
     PH_CHECK(report.loaded == modules.count && report.unloaded == modules.count && !report.result &&
              !report.cleanup_result && lifecycle.token);
 #if PH_SANDBOX_DEVICE
-#if PH_SANDBOX_USB_HID || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
+#if PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
     PH_CHECK(report.pci_bound && report.pci_detached);
 #elif PH_SANDBOX_PCI_GPU
     PH_CHECK(report.device.bound && report.device.primary_major &&
@@ -539,7 +591,7 @@ static void run_service(void *context) {
 #endif
 #if PH_SANDBOX_FS
     ph_log("NATIVE_FS_DEVICE_LIFECYCLE=PASS granted-pci uuid-root vfs quiesce unmount detach\n");
-#elif PH_SANDBOX_USB_HID
+#elif PH_SANDBOX_PCI_INPUT
     ph_log("NATIVE_USB_DEVICE_LIFECYCLE=PASS granted-pci bound unload detach\n");
 #elif PH_SANDBOX_BLOCK
     ph_log("NATIVE_BLOCK_DEVICE_LIFECYCLE=PASS granted-pci bound unload detach\n");
@@ -554,7 +606,7 @@ static void run_service(void *context) {
 #endif
 #if PH_SANDBOX_FS
     ph_log("NATIVE_FS_MODULE_LIFECYCLE=PASS verified-closure ready quiesce unload\n");
-#elif PH_SANDBOX_USB_HID
+#elif PH_SANDBOX_PCI_INPUT
     ph_log("NATIVE_USB_MODULE_LIFECYCLE=PASS verified-closure ready quiesce unload\n");
 #elif PH_SANDBOX_BLOCK
     ph_log("NATIVE_BLOCK_MODULE_LIFECYCLE=PASS verified-closure ready quiesce unload\n");
@@ -587,7 +639,7 @@ static void prepare_ps2(const struct kobox_linux_boot_layout *layout, void *cont
 void ph_main(void) {
     const struct ph_sandbox_config *config = (void *)PH_SANDBOX_CONFIG_ADDRESS;
     /* Reject a different launch extent before reading storage or device policy. */
-    PH_CHECK(config->size == sizeof(*config));
+    PH_CHECK(config->size == (PH_SANDBOX_POWER ? sizeof(struct ph_power_sandbox_config) : sizeof(*config)));
 #if PH_SANDBOX_WIFI
     PH_CHECK(config->ram_bytes >= (384ul << 20) && config->ram_bytes <= (2ul << 30));
     ph_core.ram_size = config->ram_bytes;
@@ -621,14 +673,14 @@ void ph_main(void) {
               policy->minor == 0));
     block_write_policy = *policy;
 #endif
-    PH_CHECK(((PH_SANDBOX_USB_HID || PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU ||
-               PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_PS2) ?
+    PH_CHECK(((PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU ||
+               PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_PS2 || PH_SANDBOX_POWER) ?
               config->artifact_count >= 2 &&
               config->artifact_count <= PH_BOOTSTRAP_MAX_ARTIFACTS :
               config->artifact_count == (PH_SANDBOX_DEVICE ? 13u : 2u)) &&
              config->resource_count == (PH_SANDBOX_FS ? config->storage_device_count :
-                (PH_SANDBOX_DEVICE || PH_SANDBOX_PS2) ? 1u : 0u));
-#if PH_SANDBOX_PCI_GPU || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID
+                PH_SANDBOX_TOUCHPAD ? 2u : (PH_SANDBOX_DEVICE || PH_SANDBOX_PS2 || PH_SANDBOX_POWER) ? 1u : 0u));
+#if PH_SANDBOX_PCI_GPU || PH_SANDBOX_WIFI || PH_SANDBOX_PCI_INPUT || PH_SANDBOX_POWER
     PH_CHECK(config->log_endpoint_fd == 0 ||
              config->log_endpoint_fd == PH_SANDBOX_LOG_FD);
     ph_boot_set_log_fd((pacha_fd_t)config->log_endpoint_fd);
@@ -650,7 +702,7 @@ void ph_main(void) {
              !memcmp(config->firmware_sha256, absent_sha256, 32));
 #endif
     PH_OK(ph_ipc_init(&bootstrap_ipc, PH_SANDBOX_CHANNEL_FD, config->identity.generation));
-#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO
+#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
     ph_set_failure_reporter(report_device_fatal);
     ph_set_exception_reporter(report_device_exception);
 #endif
@@ -664,6 +716,9 @@ void ph_main(void) {
     }
     PH_OK(ph_package_open(
         &package, &bundle, &config->identity, kobox_x86_64_elf_matches, cleanup_fatal, NULL));
+#if PH_SANDBOX_POWER
+    PH_OK(ph_power_grant_take(&bundle, &package, &config->platform));
+#endif
 #if PH_SANDBOX_PS2
     PH_OK(ph_ps2_grant_take(&bundle, &package, &config->platform));
     ph_log("NATIVE_PS2_CONTROLLER_GRANT=PASS platform-PIO IRQ1 no-DMA\n");
@@ -699,7 +754,7 @@ void ph_main(void) {
 #else
     PH_OK(ph_device_grant_take(&device_grant, &bundle, &package, &config->device));
 #endif
-#if PH_SANDBOX_USB_HID || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
+#if PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
     ph_log(config->resource_count ? "NATIVE_PCI_DEVICE_GRANT=PASS native-identity attenuated-rights\n" :
         "NATIVE_RAM_FS_AUTHORITY=PASS no PCI capability\n");
 #else

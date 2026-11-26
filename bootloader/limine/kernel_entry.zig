@@ -2,6 +2,7 @@
 /// The full OS handoff is wired in stages: this file owns the Limine protocol
 /// requests and converts them into boot/entry.zig resources.
 const std = @import("std");
+pub const smp_lock_detail_enabled = @import("smp_profile_options").lock_detail;
 pub const smp_profile_enabled = @import("smp_profile_options").enabled;
 pub const b3_profile_enabled = @import("ipc_profile_options").b3_enabled;
 pub const ipc_profile_enabled = @import("ipc_profile_options").ipc_enabled;

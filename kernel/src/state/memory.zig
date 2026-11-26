@@ -120,6 +120,7 @@ fn initializeStorageInPlace(self: anytype) void {
     @memset(std.mem.asBytes(self), 0);
     inline for (.{ "fd_objects", "pipes", "native_vmos", "ipc_endpoints", "ipc_channels", "ipc_replies", "task_fd_waiters", "fd_wait_groups", "fd_wait_group_links", "fd_wait_group_thread_counts", "persistent_wait_sets", "persistent_wait_threads", "irq_publish_slots", "pager_ports", "pager_requests", "pager_waiters", "pager_releases" }) |name| @field(self, name) = .{};
     self.fd_process_capacity = types.process_count;
+    self.event_fd_hints = @splat(null);
     self.process_timers = .{};
     // Force the first lock release to publish the (empty) timer deadline.
     self.timer_deadline_dirty = true;

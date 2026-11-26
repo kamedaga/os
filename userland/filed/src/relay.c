@@ -32,7 +32,7 @@ struct filed_session {
     struct filed_client *client;
     struct ph_fs_channel_config config;
     pacha_fd_t vmo_fd, doorbell_fd;
-    int attached, remote_released;
+    int attached, remote_released, detaching;
 };
 struct filed_lease {
     struct filed_lease *next;
@@ -289,7 +289,7 @@ static int route_device(filed_runtime_t *rt,const kb2_fs_request_t *request,
 }
 static int exec_request(filed_runtime_t *rt,const kb2_fs_request_t *r,
     const uint8_t *bytes,const pacha_fd_t *sources,size_t source_count,
-    pacha_fd_t *fds,size_t *fd_count)
+    pacha_fd_t *fds,size_t *fd_count,uint64_t *pkru_gate_word)
 {
     if (!r->path.length || r->data.length < KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE)
         return -EINVAL;
@@ -362,7 +362,7 @@ static int exec_request(filed_runtime_t *rt,const kb2_fs_request_t *r,
             request.inherit_fd_count || request.inherit_handle_count ||
             request.fd_patch_count)
             status=-EINVAL;
-        else status=filed_exec_linux_lpr_prepare_self(rt,handle,&request,&process,&thread);
+        else status=filed_exec_linux_lpr_prepare_self(rt,handle,&request,&process,&thread,pkru_gate_word);
     } else if (!status) status=filed_exec_handle(rt,handle,&request,sources,
         request.inherit_fd_count,bootstrap,&process,&thread);
     if (handle) (void)filed_storage_exec_close(rt,handle);
@@ -440,7 +440,8 @@ static int attach_session(filed_runtime_t *rt,const kb2_fs_request_t *r,
     if (!rt->actor) return -EPERM;
     if (count!=2 || !r->second_handle || sources[0]==sources[1]) return -EINVAL;
     struct filed_session *s=rt->sessions;
-    while (s && (s->client!=rt->actor || s->config.channel_id!=r->second_handle)) s=s->next;
+    while (s && (s->client!=rt->actor || s->detaching ||
+        s->config.channel_id!=r->second_handle)) s=s->next;
     if (!s) return -ENOENT;
     if (s->attached) return -EEXIST;
     if (r->generation!=s->config.generation) return -ESTALE;
@@ -466,16 +467,11 @@ static int attach_session(filed_runtime_t *rt,const kb2_fs_request_t *r,
     if (status) rt->storage_generation=0;
     return status;
 }
+/* Drops filed's copies of the queue backing once storage sent RELEASED. */
 static int release_session(filed_runtime_t *rt,struct filed_session *s)
 {
     int status=0;
-    if (!s->remote_released) {
-        filed_mutex_lock(&rt->storage_exchange_lock);
-        status=filed_storage_owner_client_release(rt->storage,s->config.channel_id);
-        filed_mutex_unlock(&rt->storage_exchange_lock);
-        if (!status) s->remote_released=1;
-    }
-    if (!status && s->vmo_fd>=16) {
+    if (s->vmo_fd>=16) {
         status=pacha_fd_close(s->vmo_fd);
         if (!status) s->vmo_fd=-1;
     }
@@ -496,16 +492,20 @@ static int detach_session(filed_runtime_t *rt,const kb2_fs_request_t *r,
         r->second_path.length || r->groups.offset || r->groups.length ||
         r->data.offset || r->data.length) return -EINVAL;
     if (!rt->actor) return -EPERM;
-    struct filed_session **cursor=&rt->sessions;
-    while (*cursor && ((*cursor)->client!=rt->actor ||
-        (*cursor)->config.channel_id!=r->second_handle)) cursor=&(*cursor)->next;
-    if (!*cursor) return -ENOENT;
-    struct filed_session *s=*cursor;
+    struct filed_session *s=rt->sessions;
+    while (s && (s->client!=rt->actor || s->detaching ||
+        s->config.channel_id!=r->second_handle)) s=s->next;
+    if (!s) return -ENOENT;
     if (r->generation!=s->config.generation) return -ESTALE;
-    int status=release_session(rt,s);
-    if (status) return status;
-    *cursor=s->next;
-    free(s);
+    /* Storage answers RELEASED only after the queue's accepted jobs finish.
+     * The caller only drops its own mapping and descriptors after this
+     * reply, so answer now; the reaper closes our backing after the ACK. */
+    filed_mutex_lock(&rt->storage_exchange_lock);
+    int status=filed_storage_owner_client_release_begin(rt->storage,s->config.channel_id);
+    filed_mutex_unlock(&rt->storage_exchange_lock);
+    if (status) { rt->storage_generation=0; return status; }
+    s->detaching=1;
+    ++rt->detaching_sessions;
     return 0;
 }
 static int dispatch_wire(filed_runtime_t *rt,const kb2_fs_request_t *r,
@@ -548,11 +548,18 @@ static int dispatch_wire(filed_runtime_t *rt,const kb2_fs_request_t *r,
     case KB2_FILESYSTEM_OP_CLIENT_UNREGISTER: {
         struct filed_client *client=rt->clients;
         while(client && client->id!=r->client) client=client->next;
-        if (!client) status=-ESRCH;
+        if (!client || client->retiring) status=-ESRCH;
         else status=filed_client_release(rt,client);
         break;
     }
     case KB2_FILESYSTEM_OP_SERVICE_BIND: {
+        if (r->mode == FILED_SERVICE_BACKLIGHT) {
+            if (rt->actor || source_count != 1) status = -EPERM;
+            else status = filed_storage_owner_bind_backlight(rt->storage, sources[0]);
+            /* SERVICE_BIND takes ownership on success. Storage has its own reference. */
+            if (!status) (void)pacha_fd_close(sources[0]);
+            break;
+        }
         pacha_fd_t *target=NULL;
         switch(r->mode) {
         case FILED_SERVICE_NETD_SOCKET: target=&rt->netd_socket_endpoint_fd; break;
@@ -577,8 +584,12 @@ static int dispatch_wire(filed_runtime_t *rt,const kb2_fs_request_t *r,
         status=detach_session(rt,r,size,source_count);
         if (!status) response.handle=r->second_handle;
         break;
-    case KB2_FILESYSTEM_OP_EXEC_PATH: case KB2_FILESYSTEM_OP_EXEC_SELF:
-        status=exec_request(rt,r,bytes,sources,source_count,fds,fd_count); break;
+    case KB2_FILESYSTEM_OP_EXEC_PATH: case KB2_FILESYSTEM_OP_EXEC_SELF: {
+        uint64_t pkru_gate_word=0;
+        status=exec_request(rt,r,bytes,sources,source_count,fds,fd_count,&pkru_gate_word);
+        if (!status && r->opcode==KB2_FILESYSTEM_OP_EXEC_SELF) response.handle=pkru_gate_word;
+        break;
+    }
     case KB2_FILESYSTEM_OP_FILE_VMO:
         if (source_count) status=-EINVAL;
         else {
@@ -813,16 +824,56 @@ int filed_receive(filed_runtime_t *rt,pacha_fd_t endpoint)
             (void)pacha_fd_close((pacha_fd_t)incoming[i].fd);
     return status;
 }
-int filed_sessions_release_client(filed_runtime_t *rt,struct filed_client *client)
+int filed_sessions_release_begin(filed_runtime_t *rt,struct filed_client *client)
 {
+    for (struct filed_session *s=rt->sessions;s;s=s->next) {
+        if (s->client!=client || s->remote_released || s->detaching) continue;
+        filed_mutex_lock(&rt->storage_exchange_lock);
+        int status=filed_storage_owner_client_release_begin(rt->storage,s->config.channel_id);
+        filed_mutex_unlock(&rt->storage_exchange_lock);
+        if (status) { rt->storage_generation=0; return status; }
+    }
+    return 0;
+}
+/* 1: the session was released and freed, 0: its ACK is pending. */
+static int session_release_finish(filed_runtime_t *rt,struct filed_session **cursor)
+{
+    struct filed_session *s=*cursor;
+    if (!s->remote_released) {
+        filed_mutex_lock(&rt->storage_exchange_lock);
+        int released=filed_storage_owner_client_release_poll(rt->storage,s->config.channel_id);
+        filed_mutex_unlock(&rt->storage_exchange_lock);
+        if (released<0) { rt->storage_generation=0; return released; }
+        if (!released) return 0;
+        s->remote_released=1;
+    }
+    int status=release_session(rt,s);
+    if (status) return status;
+    *cursor=s->next;
+    if (s->detaching) --rt->detaching_sessions;
+    free(s);
+    return 1;
+}
+int filed_sessions_release_finish(filed_runtime_t *rt,struct filed_client *client)
+{
+    int pending=0;
     struct filed_session **cursor=&rt->sessions;
     while (*cursor) {
-        struct filed_session *s=*cursor;
-        if (s->client!=client) { cursor=&s->next; continue; }
-        int status=release_session(rt,s);
-        if (status) return status;
-        *cursor=s->next;
-        free(s);
+        if ((*cursor)->client!=client) { cursor=&(*cursor)->next; continue; }
+        int status=session_release_finish(rt,cursor);
+        if (status<0) return status;
+        if (!status) { pending=1; cursor=&(*cursor)->next; }
+    }
+    return !pending;
+}
+int filed_sessions_reap_detached(filed_runtime_t *rt)
+{
+    struct filed_session **cursor=&rt->sessions;
+    while (*cursor && rt->detaching_sessions) {
+        if (!(*cursor)->detaching) { cursor=&(*cursor)->next; continue; }
+        int status=session_release_finish(rt,cursor);
+        if (status<0) return status;
+        if (!status) cursor=&(*cursor)->next;
     }
     return 0;
 }
@@ -837,6 +888,7 @@ static int lease_receive(filed_runtime_t *rt,struct filed_lease *lease)
     status=-EINVAL;
     struct filed_client *client=rt->clients;
     while(client && client->id!=request.word2) client=client->next;
+    if(client && client->retiring) client=NULL;
     if(request.fd_count==0 && client && request.word0==FILED_LEASE_MAGIC && request.word1==lease->id) {
         if(lease->client==client->id) { handle=lease->handle; status=0; }
         else if(lease->client!=1) status=-EPERM;
@@ -890,15 +942,23 @@ static int retire_lease(filed_runtime_t *rt,struct filed_lease *lease)
 int filed_runtime_serve(filed_runtime_t *rt)
 {
     if(!rt || rt->client_endpoint_fd<16) return -EINVAL;
-    static struct pacha_fd_wait_retained retained_wait;
+    static struct pacha_fd_wait_retained_item large_wait[PACHA_PERSISTENT_POLL_MAX_FDS];
+    static struct pacha_fd_wait_retained retained_wait = { .large = &large_wait };
     for(;;) {
         if (rt->snapshots.limit || rt->snapshots.count) {
             filed_snapshot_cache_reserve_fds(&rt->snapshots);
         }
+        /* Released clients wait here for storage's RELEASED, never inside a
+         * request: every other client keeps being served meanwhile. */
+        int reaped=filed_clients_reap(rt);
+        if(reaped) { filed_snapshot_cache_clear(&rt->snapshots); return reaped; }
+        pacha_fd_t storage_events=rt->releasing_clients || rt->detaching_sessions ?
+            filed_storage_owner_event_fd(rt->storage) : -1;
         size_t count=1;
-        for(struct filed_client *c=rt->clients;c;c=c->next) ++count;
+        for(struct filed_client *c=rt->clients;c;c=c->next) count+=!c->retiring;
         for(struct filed_lease *l=rt->leases;l;l=l->next) ++count;
         if(rt->unix_path_fd>=16) ++count;
+        if(storage_events>=16) ++count;
         if(count>SIZE_MAX/sizeof(struct pacha_pollfd)) return -EOVERFLOW;
         struct pacha_pollfd *poll=calloc(count,sizeof(*poll));
         if(!poll) return -ENOMEM;
@@ -906,8 +966,10 @@ int filed_runtime_serve(filed_runtime_t *rt)
         uint64_t events=PACHA_FD_EVENT_READABLE|PACHA_FD_EVENT_HANGUP;
         poll[at++]=(struct pacha_pollfd){.fd=rt->client_endpoint_fd,.events=events};
         if(rt->unix_path_fd>=16) poll[at++]=(struct pacha_pollfd){.fd=rt->unix_path_fd,.events=events};
+        if(storage_events>=16) poll[at++]=(struct pacha_pollfd){.fd=storage_events,
+            .events=PACHA_FD_EVENT_READABLE};
         for(struct filed_client *c=rt->clients;c;c=c->next)
-            poll[at++]=(struct pacha_pollfd){.fd=c->fd,.events=events};
+            if(!c->retiring) poll[at++]=(struct pacha_pollfd){.fd=c->fd,.events=events};
         for(struct filed_lease *l=rt->leases;l;l=l->next)
             poll[at++]=(struct pacha_pollfd){.fd=l->fd,.events=events};
         long waited=pacha_fd_wait_many_retained(&retained_wait,poll,count,
@@ -922,10 +984,13 @@ int filed_runtime_serve(filed_runtime_t *rt)
             rt->actor=NULL;
             if(poll[i].fd==(uint64_t)rt->client_endpoint_fd) status=filed_receive(rt,poll[i].fd);
             else if(poll[i].fd==(uint64_t)rt->unix_path_fd) status=filed_unix_path_receive(rt);
+            else if(storage_events>=16 && poll[i].fd==(uint64_t)storage_events) status=0;
             else {
                 struct filed_client *client=rt->clients;
                 while(client && (uint64_t)client->fd!=poll[i].fd) client=client->next;
-                if(client) {
+                /* An earlier entry of this batch may have retired it. */
+                if(client && client->retiring) status=0;
+                else if(client) {
                     if(poll[i].revents & PACHA_FD_EVENT_HANGUP) status=filed_client_release(rt,client);
                     else { rt->actor=client; status=filed_receive(rt,client->fd); }
                 } else {

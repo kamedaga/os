@@ -187,11 +187,27 @@ static void kms_session_lifetime(void)
     request.handle = 52;
     assert(display_session_check(&service, &request) == -EACCES);
     request.handle = 51;
+    const uint32_t independent[] = {GPUD_DRM_IOCTL_MODE_CURSOR,
+        GPUD_DRM_IOCTL_MODE_CURSOR2, GPUD_DRM_IOCTL_MODE_SETPROPERTY};
+    for (unsigned i = 0; i < sizeof(independent) / sizeof(independent[0]); i++) {
+        gpud_drm_ioctl_request_t update = {.request = independent[i], .handle = 52};
+        assert(display_session_check(&service, &update) == -EACCES);
+        update.handle = 51;
+        assert(!display_session_check(&service, &update));
+        display_session_completed(&service, &update);
+        assert(!service.kms_session_mode);
+    }
     gpud_drm_ioctl_request_t legacy = {.handle = 51,
         .request = GPUD_DRM_IOCTL_MODE_SETCRTC};
     assert(!display_session_check(&service, &legacy));
     display_session_completed(&service, &request);
     assert(display_session_check(&service, &legacy) == -EBUSY);
+    for (unsigned i = 0; i < sizeof(independent) / sizeof(independent[0]); i++) {
+        gpud_drm_ioctl_request_t update = {.request = independent[i], .handle = 51};
+        assert(!display_session_check(&service, &update));
+        display_session_completed(&service, &update);
+        assert(service.kms_session_mode == 2);
+    }
     wire.prop_values[2] = 2; /* A later frame has different plane state. */
     memcpy(request.data, &wire, sizeof(wire));
     assert(!display_session_check(&service, &request));
@@ -392,7 +408,7 @@ static void binding(struct gpud_drm_service *service, int aux)
     queued_fds[2] = (struct pacha_ipc_fd){.fd = 23, .rights = auxiliary_rights};
     queued_fds[2u + aux] = (struct pacha_ipc_fd){.fd = 22};
     ready_fd = service->endpoint_fd;
-    assert(!gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_receive(service, 1));
 }
 static void auxiliary_call(struct gpud_drm_service *service, uint64_t handle, int bound)
 {
@@ -433,7 +449,7 @@ static void auxiliary_call(struct gpud_drm_service *service, uint64_t handle, in
     queued_fds[index] = (struct pacha_ipc_fd){.fd = 22};
     ready_fd = 21;
     assert(!gpud_drm_service_reap_hangups(service));
-    assert(!gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_receive(service, 1));
     assert(!header->status && !service->request_aux);
     if (output_request) {
         for (size_t i = 0; i < 12; ++i) assert(auxiliary[i] == (i < 4 ? 0x5a : 0));
@@ -452,7 +468,7 @@ static void i915_wait_and_forgery_call(struct gpud_drm_service *service,uint64_t
     queued=(struct pacha_ipc_msg){.word0=PACHA_SERVICE_REQUEST_MAGIC,.word3=header->request_id};
     queued_fds[0]=(struct pacha_ipc_fd){.fd=22};ready_fd=21;
     const uint32_t saved=service->profile_kind;service->profile_kind=KB2_GPU_PROFILE_I915;i915_wait_request=1;
-    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service, 1));
     assert(header->status==-62 && request->data_size==24 && header->reply_payload_size==sizeof(*request));
     int64_t remaining;memcpy(&remaining,request->data+8,8);assert(!remaining);
     i915_wait_request=0;
@@ -464,7 +480,7 @@ static void i915_wait_and_forgery_call(struct gpud_drm_service *service,uint64_t
     *request=(gpud_drm_ioctl_request_t){.handle=handle,.request=GPUD_DRM_IOCTL_I915_EXECBUFFER,
         .arg_size=64,.data_size=8};const int32_t fake=-EINVAL;memcpy(request->data,&fake,4);
     queued.word3=header->request_id;ready_fd=21;const int before=gpu_calls;
-    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service, 1));
     assert(header->status==-EINVAL && !header->reply_payload_size && !service->ioctl_reply_on_error && gpu_calls==before);
     service->profile_kind=saved;
 }
@@ -489,7 +505,7 @@ static void i915_exec_call(struct gpud_drm_service *service,uint64_t handle,int 
     const uint32_t saved_profile=service->profile_kind;service->profile_kind=KB2_GPU_PROFILE_I915;
     i915_exec_request=1;i915_exec_error=error;
     const uint64_t before=service->exec_submits;
-    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_reap_hangups(service) && !gpud_drm_service_receive(service, 1));
     if(header->status!=error || service->request_aux || request->data_size!=8)
         fprintf(stderr,"i915 exec service: expected=%d status=%lld data=%llu aux=%p calls=%d\n",
             error,(long long)header->status,(unsigned long long)request->data_size,service->request_aux,
@@ -522,7 +538,7 @@ static void i915_query_call(struct gpud_drm_service *service,uint64_t handle,int
     const uint32_t saved_profile=service->profile_kind;
     service->profile_kind=KB2_GPU_PROFILE_I915;i915_query_request=fill?2:1;
     assert(!gpud_drm_service_reap_hangups(service));
-    assert(!gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_receive(service, 1));
     assert(!header->status && !service->request_aux);
     gpud_drm_i915_query_item_wire_t returned[2];memcpy(returned,auxiliary,sizeof(returned));
     assert(returned[0].length==16 && returned[1].length==-EINVAL);
@@ -548,7 +564,7 @@ static void resources_call(struct gpud_drm_service *service)
     service->connections->ready = 1;
     ready_fd = 21;
     resources_request = 1;
-    assert(!gpud_drm_service_receive(service));
+    assert(!gpud_drm_service_receive(service, 1));
     assert(!header->status && !service->files.files[0].in_flight);
     gpud_drm_kms_resources_wire_t wire;
     memcpy(&wire, request->data, sizeof(wire));
@@ -730,8 +746,31 @@ static void reply_and_trace_control(struct gpud_drm_service *s){
  puts("canceled CALL one reply attempt/nonterminal and subsequent HELLO PASS");
 }
 
+static void stable_connection_order(void)
+{
+    static struct gpud_drm_service s;
+    struct gpud_drm_connection clients[3] = {0};
+    for (int i = 0; i < 3; ++i) {
+        clients[i].fd = 30 + i;
+        clients[i].next = i < 2 ? &clients[i + 1] : NULL;
+    }
+    s.connections = clients;
+    s.endpoint_fd = 16;
+    s.backend_client = 1;
+    for (int i = 0; i < 6; ++i) {
+        for (int j = 0; j < 3; ++j) clients[j].ready = 1;
+        /* Empty native receive still consumes the hint and advances fairness. */
+        assert(receive_connection(&s) == -EAGAIN);
+        for (int j = 0; j < 3; ++j)
+            assert(clients[j].ready == (j != i % 3));
+        assert(s.connections == clients && clients[0].next == clients + 1 &&
+            clients[1].next == clients + 2 && clients[2].next == NULL);
+    }
+}
+
 int main(void)
 {
+    stable_connection_order();
     direct_prime_fairness();
     readiness_snapshot();
     prime_cpu_authority();
@@ -811,7 +850,7 @@ int main(void)
         queued_fds[0] = (struct pacha_ipc_fd){.fd = 22};
         ready_fd = 21;
         assert(!gpud_drm_service_reap_hangups(&service) && service.connections->ready);
-        assert(!gpud_drm_service_receive(&service));
+        assert(!gpud_drm_service_receive(&service, 1));
         assert(header->status == 0 && header->result == 1 && header->request_id == i);
         assert(last_reply.word3 == i && !last_reply.word1 && !service.page);
     }
@@ -827,7 +866,7 @@ int main(void)
     queued_fds[1] = (struct pacha_ipc_fd){.fd = 22};
     ready_fd = 21;
     assert(!gpud_drm_service_reap_hangups(&service));
-    assert(!gpud_drm_service_receive(&service) && header->status == -EINVAL);
+    assert(!gpud_drm_service_receive(&service, 1) && header->status == -EINVAL);
     assert(maps == 1 && !unmaps);
     struct pacha_pollfd events[2];
     assert(gpud_drm_service_pollfds(&service, NULL, 0) == 1);
@@ -835,12 +874,14 @@ int main(void)
     assert(events[0].fd == 21 && (events[0].events & PACHA_FD_EVENT_READABLE));
     unmap_failure = 1; hungup_fd = 21;
     assert(gpud_drm_service_reap_hangups(&service) == -EIO && service.connections->page == page);
-    assert(service.error == -EIO && gpud_drm_service_receive(&service) == -EIO);
+    assert(service.error == -EIO && gpud_drm_service_receive(&service, 1) == -EIO);
     unmap_failure = 0; close_failure = 1;
-    assert(retire_connection(&service.connections) == -EIO && !service.connections->page);
+    service.next_connection = service.connections;
+    assert(retire_connection(&service, &service.connections) == -EIO && !service.connections->page);
     close_failure = 0;
     int before = unmaps;
-    assert(!retire_connection(&service.connections) && !service.connections && unmaps == before);
+    assert(!retire_connection(&service, &service.connections) && !service.connections && unmaps == before);
+    assert(!service.next_connection);
     service.error = 0; hungup_fd = 0;
     map_failure = 1;
     binding(&service, 0);
@@ -896,9 +937,9 @@ int main(void)
     i915_wait_and_forgery_call(&service,handle);
     reply_and_trace_control(&service);
     unmap_failure = 1;
-    assert(retire_connection(&service.connections) == -EIO && service.connections->aux == auxiliary);
+    assert(retire_connection(&service, &service.connections) == -EIO && service.connections->aux == auxiliary);
     unmap_failure = 0;
-    assert(!retire_connection(&service.connections) && !service.connections);
+    assert(!retire_connection(&service, &service.connections) && !service.connections);
     free(service.gpu.mapping);
     free(service.pollfds);
     puts("GPUD page connection: bind, actual HELLO reuse/correlation, cleanup failures PASS");

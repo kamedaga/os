@@ -1,0 +1,33 @@
+#!/bin/sh
+# Start the system services used by Xfce's upstream power-manager plugin.
+# The installed desktop uses BusyBox init without a D-Bus activation helper.
+set -eu
+owner() {
+    dbus-send --system --print-reply --dest=org.freedesktop.DBus \
+        /org/freedesktop/DBus org.freedesktop.DBus.NameHasOwner "string:$1" 2>/dev/null |
+        grep -q 'boolean true'
+}
+start_service() {
+    name=$1
+    program=$2
+    owner "$name" && return 0
+    nohup "$program" </dev/null >"/run/pacha/${program##*/}.log" 2>&1 &
+    pid=$!
+    for attempt in 1 2 3 4 5; do
+        owner "$name" && return 0
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    owner "$name"
+}
+[ -x /usr/libexec/upowerd ] || exit 0
+mkdir -p /run/dbus /run/pacha
+if ! owner org.freedesktop.DBus; then
+    dbus-daemon --config-file=/etc/dbus-1/pacha-system.conf --fork --nopidfile
+fi
+# eudev only joins its monitor multicast group when the control socket exists.
+if [ -x /sbin/udevd ] && [ ! -S /run/udev/control ]; then
+    /sbin/udevd --daemon
+fi
+start_service org.freedesktop.PolicyKit1 /usr/lib/polkit-1/polkitd
+start_service org.freedesktop.UPower /usr/libexec/upowerd

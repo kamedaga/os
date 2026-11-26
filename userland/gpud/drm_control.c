@@ -30,9 +30,10 @@ int gpud_drm_open_prepare(struct gpud_drm_files *files,
         !correlation)
         return -EINVAL;
     /* Linux userspace flags, not native fd flags. NONBLOCK/CLOEXEC are LPR
-     * description/descriptor policy, never raw kernel-open flag forwarding. */
+     * description/descriptor policy, never raw kernel-open flag forwarding.
+     * NOCTTY has no effect on a DRM node and is accepted like Linux. */
     const uint64_t access_mask = 3, read_write = 2;
-    const uint64_t nonblock = 04000, largefile = 0100000, cloexec = 02000000;
+    const uint64_t noctty = 0400, nonblock = 04000, largefile = 0100000, cloexec = 02000000;
     uint32_t node_type;
     if (request->device_minor == 0)
         node_type = KB2_GPU_NODE_PRIMARY;
@@ -41,7 +42,7 @@ int gpud_drm_open_prepare(struct gpud_drm_files *files,
     else
         return -EOPNOTSUPP;
     if ((request->flags & access_mask) != read_write ||
-        request->flags & ~(access_mask | nonblock | largefile | cloexec))
+        request->flags & ~(access_mask | noctty | nonblock | largefile | cloexec))
         return -EOPNOTSUPP;
     size_t size = KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE + KB2_GPU_SESSION_OPEN_REQUEST_SIZE;
     if (capacity < size)

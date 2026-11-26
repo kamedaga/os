@@ -25,7 +25,7 @@ struct filed_client {
     pacha_fd_t fd;
     uint32_t rights;
     int32_t pid;
-    int retiring, revoked;
+    int retiring, revoked, releasing;
 };
 #define FILED_LEASE_MAGIC UINT64_C(0x31455341454c4446)
 struct filed_runtime;
@@ -33,4 +33,10 @@ int filed_client_create(struct filed_runtime *, const kb2_fs_request_t *,
                         const uint8_t *, size_t, pacha_fd_t *, uint64_t *);
 int filed_client_credentials(struct filed_runtime *, const kb2_fs_request_t *,
                              const uint8_t *, size_t);
+/* Revokes the identity synchronously, then starts queue retirement without
+ * waiting for storage to drain accepted jobs. The client stays listed, never
+ * polled, until FILED_CLIENTS_REAP observes every queue's RELEASED. */
 int filed_client_release(struct filed_runtime *, struct filed_client *);
+/* Drains pending management packets, then frees detached sessions and
+ * fully released clients whose RELEASED arrived. */
+int filed_clients_reap(struct filed_runtime *);

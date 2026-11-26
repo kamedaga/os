@@ -81,7 +81,7 @@ static int quiesce(struct ph_lifecycle *lifecycle, const struct ph_ipc_packet *p
 
 /* While BUSY, the receiver is parked and this task owns IPC and staging.
  * Check control before each ring request; a hot queue cannot hide QUIESCE.
- * An empty probe keeps ownership until the Linux loop ends its bounded poll.
+ * An empty probe lets the Linux loop return ownership through idle().
  */
 static int bind_pressure(struct ph_lifecycle *, struct ph_ipc_packet *);
 
@@ -188,7 +188,7 @@ static int dispatch(void *context, void *linux_service) {
         lifecycle->pressure_stop();
         lifecycle->pressure_started = 0;
     }
-    /* A ring service retains ownership across the Linux loop's short poll.
+    /* A ring service can take another queued request on this same task.
      * No staging is reused until completion publication and release finish. */
     if (completed || !lifecycle->service.next)
         return_to_receiver(lifecycle, completed);
@@ -445,6 +445,21 @@ static int receive_async(struct ph_lifecycle *lifecycle,
     }
 }
 
+/* Only the opening Linux task can start reclaim or collect its result.
+ * Between reclaim requests the receiver already owns IPC. Check the
+ * channel here before waking that task for an otherwise empty receive. */
+static bool pressure_needs_dispatch(struct ph_lifecycle *lifecycle) {
+    if (!lifecycle->pressure.admitted)
+        return false;
+    if (!lifecycle->pressure_started || lifecycle->pressure_pending)
+        return true;
+    struct pacha_pollfd pressure = {
+        .fd = lifecycle->pressure.fd,
+        .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP,
+    };
+    return pacha_syscall2(PACHA_FD_SYSCALL_POLL, (uintptr_t)&pressure, 1) != 0;
+}
+
 static void *receive(void *context) {
     struct ph_lifecycle *lifecycle = context;
     /* ph_thread_create gives this receiver a stable native thread. */
@@ -469,7 +484,7 @@ static void *receive(void *context) {
             (result = atomic_load_explicit(&lifecycle->monitor_abort,
                 memory_order_acquire)))
             break;
-        if (lifecycle->pressure.admitted) {
+        if (pressure_needs_dispatch(lifecycle)) {
             lifecycle->pressure_job = 1;
             result = run_prepared(lifecycle, 0);
             if (result) break;
@@ -525,6 +540,10 @@ static void *receive(void *context) {
         } else {
             PH_CHECK(wait_receiver(&wait_set, events, count, PACHA_FD_WAIT_FOREVER) > 0);
         }
+        if (count == 2 && events[1].revents && lifecycle->service.consume_wake) {
+            result = lifecycle->service.consume_wake(lifecycle->service.context);
+            if (result) break;
+        }
     }
     if (lifecycle->pressure_started) {
         lifecycle->pressure_job = 2;
@@ -569,8 +588,11 @@ static int start_service(struct ph_lifecycle *lifecycle, struct ph_ipc *ipc,
     if (service) lifecycle->service = *service;
 #if !PH_SANDBOX_FS
     if (service && !service->advance && ph_image_lookup(&ph_core, "kobox_linux_pressure_start")) {
-#define PRESSURE_LOAD(field, name) do { void *symbol = ph_image_lookup(&ph_core, name); \
-        if (!symbol) return -ENOENT; memcpy(&lifecycle->field, &symbol, sizeof(symbol)); } while (0)
+#define PRESSURE_LOAD(field, name) do { \
+        void *symbol = ph_image_lookup(&ph_core, name); \
+        if (!symbol) return -ENOENT; \
+        memcpy(&lifecycle->field, &symbol, sizeof(symbol)); \
+    } while (0)
         PRESSURE_LOAD(pressure_start, "kobox_linux_pressure_start");
         PRESSURE_LOAD(pressure_submit, "kobox_linux_pressure_submit");
         PRESSURE_LOAD(pressure_collect, "kobox_linux_pressure_collect");

@@ -270,6 +270,7 @@ libc_sources=(
   "$upstream/src/string/strdup.c"
   "$upstream/src/string/strndup.c"
   "$upstream/src/string/strcpy.c"
+  "$upstream/src/string/strcat.c"
   "$upstream/src/string/stpcpy.c"
   "$upstream/src/string/strncat.c"
   "$upstream/src/string/strncpy.c"

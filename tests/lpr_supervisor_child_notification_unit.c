@@ -232,6 +232,15 @@ int main(void)
     pdeath_processes[2].token = 202;
     pdeath_processes[2].process_fd = 122;
 
+    pdeath_processes[0].pid = 1;
+    lprs_kill_t broadcast = {.token = 201, .pid = -1, .signal = 15};
+    CHECK(lprs_kill(&broadcast) == 0 && broadcast.delivered == 1);
+    CHECK(g_syscall_a0 == 122);
+    broadcast.token = 200;
+    broadcast.signal = 9;
+    CHECK(lprs_kill(&broadcast) == 0 && broadcast.delivered == 2);
+    pdeath_processes[0].pid = 100;
+
     lprs_pdeathsig_t pdeath_request = {
         .token = 201,
         .signal = 9,

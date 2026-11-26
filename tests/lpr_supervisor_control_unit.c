@@ -9,7 +9,10 @@ static uint64_t native_rights[256];
 static unsigned closed;
 static int fail_create;
 static unsigned killed;
+static unsigned terminal_signals[256];
+int64_t pacha_kernel_status_to_errno(int64_t status) { assert(!status);return 0; }
 static _Alignas(pacha_service_envelope_t) unsigned char activation_page[PACHA_SERVICE_PAGE_BYTES];
+static unsigned char environment_page[8192];
 static struct pacha_ipc_fd activated_cap;
 static unsigned activated;
 
@@ -32,6 +35,7 @@ int pacha_fd_table(uint64_t minimum, struct pacha_fd_table_info *info)
 
 long pacha_syscall2(uint64_t number, uint64_t a0, uint64_t a1)
 {
+    if(number==PACHA_PROCESS_SYSCALL_SIGNAL) { assert(a0<256 && a1==10);terminal_signals[a0]++;return 0; }
     assert(number == PACHA_PROCESS_SYSCALL_KILL && a0 == 94 && a1 == 1 && native_rights[94]);
     killed++;
     return 0;
@@ -39,6 +43,10 @@ long pacha_syscall2(uint64_t number, uint64_t a0, uint64_t a1)
 
 void *pacha_mmap(pacha_fd_t fd, uint64_t size, uint64_t prot, uint64_t flags, uint64_t offset)
 {
+    if (fd == 78) {
+        assert(size <= sizeof(environment_page) && prot == PACHA_PROT_READ && !offset);
+        return environment_page;
+    }
     assert(fd == 70 && size == sizeof(activation_page) && !offset);
     assert(prot == (PACHA_PROT_READ | PACHA_PROT_WRITE) && flags == PACHA_MMAP_SHARED);
     return activation_page;
@@ -46,6 +54,7 @@ void *pacha_mmap(pacha_fd_t fd, uint64_t size, uint64_t prot, uint64_t flags, ui
 
 int pacha_munmap(void *page, uint64_t size)
 {
+    if (page == environment_page) { assert(size <= sizeof(environment_page)); return 0; }
     assert(page == activation_page && size == sizeof(activation_page));
     return 0;
 }
@@ -61,6 +70,10 @@ int pacha_ipc_reply(pacha_fd_t fd, const struct pacha_ipc_msg *reply)
 
 int pacha_fd_get_info(pacha_fd_t fd, struct pacha_fd_info *info)
 {
+    if (fd == 78) {
+        *info = (struct pacha_fd_info){.kind = PACHA_FD_KIND_VMO, .size = sizeof(environment_page)};
+        return 0;
+    }
     if (fd < 16 || fd >= 256 || !native_rights[fd]) return -1;
     *info = (struct pacha_fd_info){ .kind = PACHA_FD_KIND_CHANNEL, .rights = native_rights[fd] };
     return 0;
@@ -95,6 +108,7 @@ static void fork_image_identity_test(void)
     lprs_process_t table[2]={0};
     uint64_t old_pid=g_next_pid, old_token=g_next_token, old_generation=g_next_generation;
     table[0].active=1;table[0].token=91;table[0].pid=21;
+    assert(!lprs_environment_copy("TOKEN=before\0", 13, &table[0].environment));
     strcpy(table[0].comm,"browser");strcpy(table[0].cmdline,"/usr/lib/browser/browser");
     g_processes=table;g_process_count=g_process_capacity=2;
     lprs_fork_t request={0};assert(!lprs_fork_begin(91,&request));
@@ -103,12 +117,120 @@ static void fork_image_identity_test(void)
     assert(!strcmp(child->comm,"browser") && !strcmp(child->cmdline,"/usr/lib/browser/browser"));
     strcpy(table[0].cmdline,"/bin/other");
     assert(!strcmp(child->cmdline,"/usr/lib/browser/browser"));
+    assert(child->environment == table[0].environment && child->environment->references == 2);
+    lprs_environment_drop(&table[0].environment);
+    assert(child->environment->references == 1 && !memcmp(child->environment->data,"TOKEN=before",12));
+    lprs_environment_drop(&child->environment);
     g_processes=NULL;g_process_count=g_process_capacity=0;
     g_next_pid=old_pid;g_next_token=old_token;g_next_generation=old_generation;
 }
 
+static void environment_lifecycle_test(void)
+{
+    lprs_process_t table[2] = {
+        {.active=1,.token=91,.pid=21,.generation=5,.process_fd=90,.pending_exec_fd=-1},
+        {.active=1,.token=92,.pid=22,.generation=6,.process_fd=92,.pending_exec_fd=-1},
+    };
+    table[0].credentials = (struct unix_credentials){.uid=1000,.euid=1000,.suid=1000,.gid=1000,.egid=1000,.sgid=1000};
+    table[1].credentials = table[0].credentials;
+    g_processes=table;g_process_count=g_process_capacity=2;
+    assert(!lprs_environment_copy("OLD=yes\0",8,&table[0].environment));
+    lprs_exec_environ_t set={.token=91,.bytes=5000};
+    memset(environment_page,'x',5000);environment_page[4999]=0;
+    assert(lprs_exec_environ(91,&set,78)==PACHA_STATUS_EINVAL);
+    native_rights[94]=PACHA_FD_RIGHT_CLOSE;
+    assert(!lprs_exec_commit_begin(91,94));
+    assert(!lprs_exec_environ(91,&set,78));
+    lprs_process_environ_t query={.pid=21,.length=sizeof(query.data)};
+    assert(!lprs_process_environ(92,&query) && query.length==8 && !memcmp(query.data,"OLD=yes",8));
+    assert(!lprs_exec_commit_cancel(91));
+    assert(!table[0].pending_environment && table[0].environment->bytes==8);
+    native_rights[94]=PACHA_FD_RIGHT_CLOSE;
+    assert(!lprs_exec_commit_begin(91,94));
+    assert(!lprs_exec_environ(91,&set,78));
+    environment_page[0]='z'; /* The supervisor retained a copy, not a client mapping. */
+    assert(!lprs_exec_commit_done(91));
+    assert(table[0].environment->bytes==5000 && table[0].environment->data[0]=='x');
+    query=(lprs_process_environ_t){.pid=21,.generation=5,.length=1};
+    assert(lprs_process_environ(92,&query)==PACHA_STATUS_EAGAIN);
+    query=(lprs_process_environ_t){.pid=21,.offset=4998,.length=10};
+    assert(!lprs_process_environ(92,&query) && query.length==2 && !query.data[1]);
+    table[1].credentials.euid=1001;
+    assert(lprs_process_environ(92,&query)==-PACHA_LINUX_EACCES);
+    table[1].credentials.euid=0;
+    assert(!lprs_process_environ(92,&query));
+    table[0].credentials.suid=2000;table[1].credentials.euid=1000;
+    assert(lprs_process_environ(92,&query)==-PACHA_LINUX_EACCES);
+    query=(lprs_process_environ_t){.pid=999,.length=1};
+    assert(lprs_process_environ(91,&query)==PACHA_STATUS_ESRCH);
+    environment_page[4999]='x';native_rights[94]=PACHA_FD_RIGHT_CLOSE;
+    assert(!lprs_exec_commit_begin(91,94));
+    assert(lprs_exec_environ(91,&set,78)==PACHA_STATUS_EINVAL);
+    assert(!lprs_exec_commit_cancel(91));
+    lprs_environment_drop(&table[0].environment);
+    memset(native_rights,0,sizeof(native_rights));killed=closed=0;
+    g_processes=NULL;g_process_count=g_process_capacity=0;
+    puts("environment: exec commit/cancel, fork sharing, large data, privacy and generation checks PASS");
+}
+
+static void terminal_signal_target_test(void)
+{
+    lprs_process_t processes[2]={{.active=1,.pid=21,.pgrp=10,.process_fd=90},
+        {.active=1,.pid=22,.pgrp=10,.process_fd=92}};
+    g_processes=processes;g_process_count=g_process_capacity=2;
+    uint64_t delivered=0;
+    assert(!lprs_deliver_terminal_signal(21,0,10,&delivered) && delivered==1);
+    assert(terminal_signals[90]==1 && !terminal_signals[92]);
+    assert(!lprs_deliver_terminal_signal(0,10,10,&delivered) && delivered==2);
+    assert(terminal_signals[90]==2 && terminal_signals[92]==1);
+    assert(lprs_deliver_terminal_signal(21,10,10,&delivered)==PACHA_STATUS_EINVAL);
+    assert(lprs_deliver_terminal_signal(0,0,10,&delivered)==PACHA_STATUS_EINVAL);
+    assert(lprs_deliver_terminal_signal(99,0,10,&delivered)==PACHA_STATUS_ESRCH);
+    g_processes=NULL;g_process_count=g_process_capacity=0;
+    puts("terminal signals: VT controller PID isolated from foreground process group PASS");
+}
+
+static void process_lifetime_test(void)
+{
+    lprs_process_t process={.active=1,.token=91,.pid=21,.process_fd=90,
+        .control_fd=80,.pending_exec_fd=-1,.ppid=0};
+    g_processes=&process;g_process_count=g_process_capacity=1;
+    native_rights[90]=native_rights[80]=PACHA_FD_RIGHT_CLOSE;
+    lprs_reply_cap_t reply={.fd=-1};uint64_t pid=0;
+    assert(lprs_authorize(0,0,LPRS_OP_PROCESS_LIFETIME,91)==-PACHA_LINUX_EPERM);
+    assert(!lprs_authorize(91,0,LPRS_OP_PROCESS_LIFETIME,91));
+    assert(lprs_authorize(91,0,LPRS_OP_PROCESS_LIFETIME,92)==-PACHA_LINUX_EPERM);
+    fail_create=1;
+    assert(lprs_process_lifetime(&process,&reply,&pid)==PACHA_STATUS_ENOMEM);
+    assert(process.lifetime_owner_fd<16);fail_create=0;
+    assert(!lprs_process_lifetime(&process,&reply,&pid) && pid==21);
+    pacha_fd_t owner=process.lifetime_owner_fd,observer=reply.fd;
+    assert(owner>=16 && observer>=16 && !(reply.rights&(PACHA_FD_RIGHT_SEND|PACHA_FD_RIGHT_RECV|PACHA_FD_RIGHT_CALL)));
+    assert(!(reply.transfer_flags&PACHA_IPC_TRANSFER_MOVE));
+    assert(!lprs_process_lifetime(&process,&reply,&pid) && reply.fd==observer);
+    native_rights[94]=PACHA_FD_RIGHT_CLOSE;
+    assert(!lprs_exec_commit_begin(91,94));assert(!lprs_exec_commit_cancel(91));
+    assert(native_rights[owner] && native_rights[observer]);
+    native_rights[94]=PACHA_FD_RIGHT_CLOSE;
+    assert(!lprs_exec_commit_begin(91,94));assert(!lprs_exec_commit_done(91));
+    assert(process.lifetime_owner_fd==owner && process.lifetime_observer_fd==observer);
+    assert(native_rights[owner] && native_rights[observer]);
+    lprs_notify_exited_child(&process,LPRS_NATIVE_PROCESS_EXITED,0);
+    assert(!native_rights[owner] && !native_rights[observer]);
+    memset(native_rights,0,sizeof(native_rights));closed=killed=0;
+    g_processes=NULL;g_process_count=g_process_capacity=0;
+    puts("process lifetime: authenticated self, allocation failure, exec/cancel preservation and real exit PASS");
+}
+
+
+#include "lpr_cgroup_supervisor_unit.inc"
+
 int main(void)
 {
+    cgroup_supervisor_test();
+    terminal_signal_target_test();
+    process_lifetime_test();
+    environment_lifecycle_test();
     fork_image_identity_test();
     lprs_process_t processes[3] = {
         { .active = 1, .token = 101, .pid = 10, .process_fd = 90, .control_fd = -1,

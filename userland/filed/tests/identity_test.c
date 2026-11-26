@@ -38,12 +38,19 @@ int pacha_fd_close(pacha_fd_t fd)
 {
     assert(fd>=100);++closes;return 0;
 }
-int filed_sessions_release_client(filed_runtime_t *rt,struct filed_client *client)
+int filed_sessions_release_begin(filed_runtime_t *rt,struct filed_client *client)
 {
-    assert(rt && client && client->retiring && client->revoked);
+    assert(rt && client && client->retiring && client->revoked && !client->releasing);
     assert(observed.opcode==KB2_FILESYSTEM_OP_CLIENT_UNREGISTER && observed.client==client->id);
     ++released;return 0;
 }
+int filed_sessions_release_finish(filed_runtime_t *rt,struct filed_client *client)
+{
+    assert(rt && client && client->releasing);
+    return 1;
+}
+int filed_storage_owner_receive_pending(struct filed_storage_owner *owner)
+{ (void)owner; abort(); }
 int main(void)
 {
     uint8_t bytes[KB2_FILESYSTEM_REQUEST_SIZE+KB2_FILESYSTEM_CREDENTIALS_SIZE+8]={0};

@@ -11,6 +11,7 @@
 #include "socket_service.h"
 #include "upper.h"
 #include "wifi_control.h"
+#include "wifi_bus.h"
 #include "pacha/capsule.h"
 #include "pacha/ipc.h"
 #include "pacha/log.h"
@@ -127,6 +128,7 @@ static int netd_activate_ipv4(struct netd_runtime *runtime, int *state,
         return -EINVAL;
     }
     int status = netd_upper_start(runtime);
+    netd_netlink_ipv4_changed();
     if (!status && (cfg->flags & NETD_BOOT_FLAG_SMOKE) != 0)
         status = netd_packet_io_smoke_after_ipv4();
     if (status != 0) {
@@ -201,6 +203,7 @@ static int netd_wifi_policy_transition(struct netd_runtime *runtime, unsigned ac
 {
     if (!action) return 0;
     netd_libuinet_ipv4_suspend();
+    netd_netlink_ipv4_changed();
     netd_packet_io_discard_rx();
     netd_wifi_control_ipv4_ready(0, 0);
     netd_packet_io_dhcp_disable();
@@ -310,6 +313,7 @@ int main(int argc, char **argv)
             uint64_t expirations = 0;
             (void)pacha_fd_read(timer_fd, &expirations, sizeof(expirations));
             wifi_ticks += expirations;
+            if (wifi_backend) netd_wifi_bus_tick(cfg->filed_endpoint_fd, expirations);
             rx_stats_ticks += expirations;
             if (rx_stats_ticks >= 100) {
                 rx_stats_ticks %= 100;
@@ -378,6 +382,7 @@ int main(int argc, char **argv)
                 dhcp_owned = 0;
                 ipv4_state = 0;
                 netd_libuinet_ipv4_suspend();
+                netd_netlink_ipv4_changed();
                 netd_wifi_control_ipv4_ready(0, 0);
                 (void)netd_try_ipv4_policy(&runtime, &ipv4_state);
             }
@@ -390,6 +395,7 @@ int main(int argc, char **argv)
             dhcp->state != NETD_DHCP_BOUND && dhcp->state != NETD_DHCP_RENEWING &&
             dhcp->state != NETD_DHCP_REBINDING) {
             netd_libuinet_ipv4_suspend();
+            netd_netlink_ipv4_changed();
             netd_wifi_control_ipv4_ready(0, 0);
             ipv4_state = 0;
         }
@@ -432,8 +438,15 @@ int main(int argc, char **argv)
          * not starve lease/HANGUP reclamation. Poll once after every bounded
          * drain, and block only when there is no work left to pump. */
         (void)pacha_service_wait_retained(&wait_set, &retained_wait, busy ? 0 : PACHA_FD_WAIT_FOREVER);
-        netd_socket_service_reap_hangups(&wait_set);
-        netd_netlink_socket_reap_hangups(&wait_set);
-        netd_libuinet_socket_reap_hangups(&wait_set);
+        /* Ordinary packet and timer wakes have no disconnected clients.
+         * Inspect the returned events once before searching the owner tables. */
+        for (uint64_t i = 0; i < wait_set.count; ++i) {
+            if (!(wait_set.fds[i].revents & PACHA_FD_EVENT_HANGUP))
+                continue;
+            netd_socket_service_reap_hangups(&wait_set);
+            netd_netlink_socket_reap_hangups(&wait_set);
+            netd_libuinet_socket_reap_hangups(&wait_set);
+            break;
+        }
     }
 }

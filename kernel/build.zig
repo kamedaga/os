@@ -117,6 +117,9 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const state_test_options = b.addOptions();
+    state_test_options.addOption([]const u8, "artifact_dir", b.getInstallPath(.prefix, "test-artifacts/vma-cut-oracle"));
+    test_mod.addOptions("state_test_options", state_test_options);
     test_mod.addImport("kernel", kernel_mod);
     test_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
     const unit_tests = b.addTest(.{
@@ -253,6 +256,10 @@ pub fn build(b: *std.Build) void {
     const bsp_cpu_identity_tests = b.addTest(.{ .root_module = bsp_cpu_identity_mod, .filters = &.{ "BSP stack CPU identity", "BSP stack painting" } });
     const bsp_cpu_identity_run = b.addRunArtifact(bsp_cpu_identity_tests);
     test_step.dependOn(&bsp_cpu_identity_run.step);
+    const g2_contract_check = addHostTestCommand(b, &.{"python3"});
+    g2_contract_check.addFileArg(b.path("../tests/check_g2_content_contracts.py"));
+    test_step.dependOn(&g2_contract_check.step);
+    b.step("test-g2-contracts", "Check G2 runtime and boot exclusion contracts").dependOn(&g2_contract_check.step);
     const scratch_boundary_check = addHostTestCommand(b, &.{"python3"});
     scratch_boundary_check.addFileArg(b.path("../tests/check_kernel_boot_scratch_boundaries.py"));
     test_step.dependOn(&scratch_boundary_check.step);
@@ -267,6 +274,16 @@ pub fn build(b: *std.Build) void {
     kernel_log_test_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
     const kernel_log_tests = b.addTest(.{ .root_module = kernel_log_test_mod });
     test_step.dependOn(&b.addRunArtifact(kernel_log_tests).step);
+    const pkru_gate_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/syscall_pkru_gate.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    pkru_gate_test_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
+    const pkru_gate_run = b.addRunArtifact(b.addTest(.{ .root_module = pkru_gate_test_mod }));
+    test_step.dependOn(&pkru_gate_run.step);
+    const pkru_gate_step = b.step("test-pkru-gate", "Run SYSCALL PKRU gate decision tests");
+    pkru_gate_step.dependOn(&pkru_gate_run.step);
     const clock_copy_mod = b.createModule(.{
         .root_source_file = b.path("src/runtime_clock_copy_test.zig"),
         .target = target,
@@ -301,12 +318,17 @@ pub fn build(b: *std.Build) void {
     // Real syscall dispatch links x86 trap assembly; the self-hosted backend
     // cannot encode it. Host fixtures fail if those privileged entries execute.
     const vm_test_filter = b.option([]const u8, "vm-test-filter", "Filter native VM host tests");
-    const mmio_overlay_tests = b.addTest(.{ .root_module = mmio_overlay_mod, .filters = if (vm_test_filter) |filter| &.{filter} else &.{ "thread identity", "MMIO overlay", "VM Hooks reject", "RAM cache source", "RAM cache preparation", "CPU membership", "MADT", "PCID zero", "private shootdown", "private user leaves", "resident roots", "both registration", "zero retention", "CPU storage preserves", "shootdown mailbox", "generated syscall", "direct syscall entry", "direct IPC kinds" }, .use_llvm = true });
+    const mmio_overlay_tests = b.addTest(.{ .root_module = mmio_overlay_mod, .filters = if (vm_test_filter) |filter| &.{filter} else &.{ "G2", "thread identity", "MMIO overlay", "VM Hooks reject", "RAM cache source", "RAM cache preparation", "CPU membership", "MADT", "PCID zero", "private shootdown", "private user leaves", "resident roots", "both registration", "zero retention", "CPU storage preserves", "shootdown mailbox", "generated syscall", "direct syscall entry", "direct IPC kinds", "PROCESS_MAP records" }, .use_llvm = true });
     mmio_overlay_tests.stack_size = 64 * 1024 * 1024;
     const pin_lock_tests = b.addTest(.{ .root_module = mmio_overlay_mod, .filters = &.{"MMIO overlay pin index actual AS K"}, .use_llvm = true, .test_runner = .{ .path = b.path("src/lock_diagnostics_test_runner.zig"), .mode = .server } });
     pin_lock_tests.root_module.addImport("standard_test_runner", b.createModule(.{ .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ b.graph.zig_lib_directory.path.?, "compiler/test_runner.zig" }) }, .target = target, .optimize = optimize }));
     pin_lock_tests.stack_size = 64 * 1024 * 1024;
     b.step("test-pin-locks", "Exercise pin mutations with actual K and AS lock diagnostics").dependOn(&b.addRunArtifact(pin_lock_tests).step);
+    const g2_lock_tests = b.addTest(.{ .root_module = mmio_overlay_mod, .filters = &.{ "G2 strict runtime ordinary copy plan preserves A", "G2 zero mixed", "G2 shared table read", "G2 zero fault all prepare" }, .use_llvm = true, .test_runner = .{ .path = b.path("src/lock_diagnostics_test_runner.zig"), .mode = .server } });
+    g2_lock_tests.stack_size = 64 * 1024 * 1024;
+    const g2_lock_run = b.addRunArtifact(g2_lock_tests);
+    test_step.dependOn(&g2_lock_run.step);
+    b.step("test-g2-locks", "Run actual G2 fault plans with lock diagnostics enabled").dependOn(&g2_lock_run.step);
     const boot_lock_step = b.step("test-boot-k", "Test boot K ownership and missing-K mutation with diagnostics");
     const boot_lock_tests = b.addTest(.{ .root_module = mmio_overlay_mod, .filters = &.{"boot K construction"}, .use_llvm = true, .test_runner = .{ .path = b.path("src/lock_diagnostics_test_runner.zig"), .mode = .server } });
     boot_lock_tests.stack_size = 64 * 1024 * 1024;
@@ -391,7 +413,7 @@ pub fn build(b: *std.Build) void {
     interrupt_waiter_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
     interrupt_waiter_mod.addCSourceFile(.{ .file = b.path("../tests/interrupt_waiter_host.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
     addVerifiedSchedulerHostObject(b, interrupt_waiter_mod, "../verified/scheduling/src/pacha_eevdf.c", "pacha_eevdf_interrupt_test.o");
-    const interrupt_waiter_tests = b.addTest(.{ .root_module = interrupt_waiter_mod, .filters = &.{ "shootdown interrupt guard", "lifecycle admission", "process timer index", "PIT deadline", "copy window", "pager preflight", "poll item snapshot", "MMIO cache admission", "WC identity lease", "WC physical window leases" }, .use_llvm = true });
+    const interrupt_waiter_tests = b.addTest(.{ .root_module = interrupt_waiter_mod, .filters = &.{ "shootdown interrupt guard", "lifecycle admission", "process timer index", "PIT deadline", "copy window", "pager preflight", "poll item snapshot", "fd info copyout", "MMIO cache admission", "WC identity lease", "WC physical window leases" }, .use_llvm = true });
     interrupt_waiter_tests.stack_size = 512 * 1024 * 1024;
     const interrupt_waiter_run = b.addRunArtifact(interrupt_waiter_tests);
     test_step.dependOn(&interrupt_waiter_run.step);
@@ -447,7 +469,7 @@ pub fn build(b: *std.Build) void {
             } else &.{},
         }));
         test_step.dependOn(&run.step);
-        if (std.mem.eql(u8, source, "src/lapic.zig") or std.mem.eql(u8, source, "src/clockevent.zig")) test_clock.dependOn(&run.step);
+        if (std.mem.eql(u8, source, "src/hpet.zig") or std.mem.eql(u8, source, "src/lapic.zig") or std.mem.eql(u8, source, "src/clockevent.zig")) test_clock.dependOn(&run.step);
     }
     const vtd_test_mod = b.createModule(.{
         .root_source_file = b.path("src/vtd.zig"),
@@ -625,6 +647,27 @@ pub fn build(b: *std.Build) void {
     lock_test_step.dependOn(&ranked_scheduler_run.step);
     lock_test_step.dependOn(&b.addRunArtifact(lock_order_tests).step);
     lock_test_step.dependOn(&bsp_cpu_identity_run.step);
+    // Keep entry-path deadline fixtures in a focused root. Importing additional
+    // runtime handlers also discovers unrelated host concurrency tests whose
+    // CPU identities are not configured for the ranked scheduler runner.
+    const wait_deadline_mod = b.createModule(.{
+        .root_source_file = b.path("src/wait_deadline_test.zig"),
+        .target = b.graph.host, .optimize = .Debug,
+    });
+    wait_deadline_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
+    wait_deadline_mod.addImport("standard_test_runner", standard_test_runner);
+    addVerifiedSchedulerHostObject(b, wait_deadline_mod, "../verified/scheduling/src/pacha_eevdf.c", "pacha_eevdf_wait_deadline_test.o");
+    const wait_deadline_tests = b.addTest(.{
+        .root_module = wait_deadline_mod, .use_llvm = true,
+        .filters = &.{ "deadline K2a", "PI scheduler" },
+        .test_runner = .{ .path = b.path("src/lock_diagnostics_test_runner.zig"), .mode = .server },
+    });
+    wait_deadline_tests.stack_size = 512 * 1024 * 1024;
+    const wait_deadline_run = b.addRunArtifact(wait_deadline_tests);
+    test_step.dependOn(&wait_deadline_run.step);
+    scheduler_step.dependOn(&wait_deadline_run.step);
+    lock_test_step.dependOn(&wait_deadline_run.step);
+
     const ranked_kernel_mod = b.createModule(.{
         .root_source_file = b.path("src/lock_diagnostics_kernel_test.zig"),
         .target = b.graph.host,
@@ -651,7 +694,9 @@ pub fn build(b: *std.Build) void {
     const ranked_kernel_run = b.addRunArtifact(ranked_kernel_tests);
     test_step.dependOn(&ranked_kernel_run.step);
     lock_test_step.dependOn(&ranked_kernel_run.step);
-    b.step("test-lock-kernel", "Run lock ordering actual kernel lock callers").dependOn(&ranked_kernel_run.step);
+    const lock_kernel_step = b.step("test-lock-kernel", "Run lock ordering actual kernel lock callers");
+    lock_kernel_step.dependOn(&ranked_kernel_run.step);
+    lock_kernel_step.dependOn(&wait_deadline_run.step);
     const lock_boundary_check = addHostTestCommand(b, &.{"python3"});
     lock_boundary_check.addFileArg(b.path("../tests/check_kernel_lock_boundaries.py"));
     test_step.dependOn(&lock_boundary_check.step);
@@ -681,7 +726,21 @@ pub fn build(b: *std.Build) void {
     });
     const futex_runtime_run = b.addRunArtifact(futex_runtime_tests);
     test_step.dependOn(&futex_runtime_run.step);
-    b.step("test-pager-futex", "Test fault-free futex comparison under lock").dependOn(&futex_runtime_run.step);
+    const pager_futex_step = b.step("test-pager-futex", "Test fault-free futex comparison under lock");
+    pager_futex_step.dependOn(&futex_runtime_run.step);
+    const private_admission_check = addHostTestCommand(b, &.{ "python3" });
+    private_admission_check.addFileArg(b.path("../tests/check_futex_private_admission.py"));
+    test_step.dependOn(&private_admission_check.step);
+    pager_futex_step.dependOn(&private_admission_check.step);
+    const identity_lock_mod = b.createModule(.{ .root_source_file = b.path("src/futex_test.zig"), .target = target, .optimize = optimize });
+    identity_lock_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
+    identity_lock_mod.addImport("standard_test_runner", b.createModule(.{ .root_source_file = .{ .cwd_relative = b.pathJoin(&.{ b.graph.zig_lib_directory.path.?, "compiler/test_runner.zig" }) }, .target = target, .optimize = optimize }));
+    addVerifiedSchedulerHostObject(b, identity_lock_mod, "../verified/scheduling/src/pacha_eevdf.c", "pacha_eevdf_identity_lock_test.o");
+    const identity_lock_tests = b.addTest(.{ .root_module = identity_lock_mod, .use_llvm = true, .filters = &.{ "futex runtime coverage", "futex S2", "futex S3" }, .test_runner = .{ .path = b.path("src/lock_diagnostics_test_runner.zig"), .mode = .server } });
+    const identity_lock_run = b.addRunArtifact(identity_lock_tests);
+    b.step("test-futex-identity-lock", "Test S2 identity with actual ranked F/A/V locks").dependOn(&identity_lock_run.step);
+    test_step.dependOn(&identity_lock_run.step);
+
 
     const smp_test_mod = b.createModule(.{
         .root_source_file = b.path("src/smp.zig"),
@@ -708,6 +767,8 @@ pub fn build(b: *std.Build) void {
     const smp_profile_options = b.addOptions();
     const smp_profile_enabled = b.option(bool, "smp-profile", "Enable per-CPU SMP diagnostic counters") orelse false;
     smp_profile_options.addOption(bool, "enabled", smp_profile_enabled);
+    smp_profile_options.addOption(bool, "lock_detail", smp_profile_enabled and
+        (b.option(bool, "smp-lock-detail", "Collect per-operation lock histograms and nested stage timings") orelse true));
     const ipc_profile_options = b.addOptions();
     ipc_profile_options.addOption(bool, "b3_enabled", b.option(bool, "b3-profile", "Single CPU bounded syscall path experiment; no production ABI") orelse false);
     ipc_profile_options.addOption(bool, "ipc_enabled", b.option(bool, "ipc-profile", "Enable per-CPU native IPC diagnostic counters") orelse false);
@@ -718,10 +779,15 @@ pub fn build(b: *std.Build) void {
     ipc_profile_options.addOption(u8, "wake_test_affinity", wake_test_affinity);
     const normal_checkpoint_options = b.addOptions();
     normal_checkpoint_options.addOption([]const u8, "name", "off");
+    // The entry module delegates the kernel to a separate boot API module;
+    // optimizing only the entry would leave syscall/scheduler code unchanged.
+    // Diagnostic images share that API, so an explicit override also changes
+    // their backend optimization. All targets retain ReleaseSmall by default.
+    const limine_optimize = b.option(std.builtin.OptimizeMode, "limine-optimize", "Optimization for the Limine kernel and shared boot API (default: ReleaseSmall)") orelse .ReleaseSmall;
     const limine_mod = b.createModule(.{
         .root_source_file = b.path("../bootloader/limine/kernel_entry.zig"),
         .target = limine_target,
-        .optimize = .ReleaseSmall,
+        .optimize = limine_optimize,
         .code_model = .kernel,
         // Ring-0 IRQs push onto the interrupted stack, including its red zone.
         .red_zone = false,
@@ -732,7 +798,7 @@ pub fn build(b: *std.Build) void {
     const kernel_boot_api_mod = b.createModule(.{
         .root_source_file = b.path("src/bootloader_api.zig"),
         .target = limine_target,
-        .optimize = .ReleaseSmall,
+        .optimize = limine_optimize,
         .code_model = .kernel,
         .red_zone = false,
     });

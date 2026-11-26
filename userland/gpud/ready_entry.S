@@ -4,8 +4,9 @@
 .type gpud_ready_native_entry,@function
 gpud_ready_native_entry:
  pop %rdi
+ pop %rax
  and $-16,%rsp
- call gpud_ready_worker_run
+ call *%rax
  mov $12,%eax
  xor %edi,%edi
  syscall

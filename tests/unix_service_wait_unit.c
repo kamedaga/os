@@ -33,13 +33,6 @@ pacha_fd_t pacha_vmo_create(uint64_t bytes, uint64_t rights, uint32_t flags)
 void *pacha_mmap(pacha_fd_t fd,uint64_t bytes,uint64_t prot,uint64_t flags,uint64_t offset)
 { (void)fd;(void)prot;(void)flags;(void)offset;return calloc(1,bytes); }
 
-uint64_t pacha_service_wait_revents(const struct pacha_service_wait_set *set, pacha_fd_t fd)
-{
-    for (uint64_t i = 0; i < set->count; i++)
-        if (set->fds[i].fd == (uint64_t)fd) return set->fds[i].revents;
-    return 0;
-}
-
 int pacha_fd_table(uint64_t minimum, struct pacha_fd_table_info *out)
 {
     if (minimum > 256) return PACHA_ERR_ALLOC;
@@ -234,8 +227,11 @@ int main(void)
     const int exec_receiver = (int)response.capabilities[0].fd;
     assert(unix_wait_arm(&rx.rx->waiters, &rx.tx->changes, &rx.rx->changes,
         (uint32_t)request.result, 2, &registration) == 0);
-    const struct pacha_service_wait_set hangup = { .count = 1,
-        .fds = {{ .fd = service.waiters->notify_fd, .revents = PACHA_FD_EVENT_HANGUP }} };
+    const struct pacha_service_wait_set hangup = { .count = 2,
+        .fds = {{ .fd = service.admin }, { .fd = service.waiters->notify_fd, .revents = PACHA_FD_EVENT_HANGUP }} };
+    /* A newly created endpoint cannot inherit a result for a reused FD. */
+    assert(!wait_events(&hangup, service.waiters->wait_index, service.waiters->notify_fd));
+    service.waiters->wait_index = 1;
     (void)pacha_fd_close(exec_receiver);
     reap(&service, &hangup);
     assert(!service.waiters && service.threads == &thread);

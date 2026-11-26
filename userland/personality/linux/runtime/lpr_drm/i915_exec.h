@@ -19,9 +19,10 @@ static __attribute__((noinline)) int64_t lpr_i915_exec_ioctl(uint64_t handle,
     if(!kb2_i915_exec_header(header,sizeof(header),&bytes)) return -LPR_LINUX_EINVAL;
     if(!input.objects_pointer || (input.fence_count && !input.fences_pointer)) return -LPR_LINUX_EFAULT;
     void *page=0,*aux=0;pacha_fd_t aux_fd=-1;uint64_t aux_size=0;
-    const pacha_fd_t page_fd=lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd=lpr_create_drm_wire_page(&page);
     if(page_fd<0) return page_fd;
-    int64_t status=lpr_drm_aux_create(bytes,0,&aux_fd,&aux,&aux_size);
+    /* The acquired DRM page serializes this buffer through offset copyout. */
+    int64_t status=lpr_drm_aux_create(bytes,1,&aux_fd,&aux,&aux_size);
     if(status) goto done;
     for(uint32_t i=0;i<input.object_count;++i) {
         gpud_i915_exec_object_t source;
@@ -61,6 +62,6 @@ static __attribute__((noinline)) int64_t lpr_i915_exec_ioctl(uint64_t handle,
     }
 done:
     lpr_drm_aux_destroy(aux_fd,aux,aux_size);
-    lpr_destroy_tty_wire_page(page_fd,page);
+    lpr_destroy_drm_wire_page(page_fd,page);
     return status;
 }

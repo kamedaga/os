@@ -28,7 +28,7 @@ struct gpud_boot_config {
     struct kobox_linux_pci_topology pci_topology;
     char package_root[64];
     /* Optional SEND-only RAM log endpoint; zero preserves serial fallback. */
-    uint64_t log_endpoint_fd;
+    uint64_t log_endpoint_fd, netd_endpoint_fd;
     /* Supplied by the privileged package owner, never by the sandbox. */
     uint8_t firmware_sha256[32];
     /* Bind RAM-uploaded executable and closure to the trusted boot image. */
@@ -36,6 +36,6 @@ struct gpud_boot_config {
     uint8_t sandbox_sha256[32];
 };
 
-_Static_assert(sizeof(struct gpud_boot_config) == 768, "gpud private bootstrap config");
+_Static_assert(sizeof(struct gpud_boot_config) == 776, "gpud private bootstrap config");
 
 #endif

@@ -252,6 +252,8 @@ pub const ProcessObject = struct {
     generation: u32 = 0,
     state: TaskObjectState = .active,
     exit_code: u32 = 0,
+    // Final committed service survives descriptor retirement and principal reuse.
+    cpu_time_ns: u64 = 0,
 };
 
 pub const ThreadObject = struct {
@@ -1368,6 +1370,8 @@ pub const NativeVmoKind = enum(u8) {
     // Owned resident RAM, unlike the permanently borrowed clock page. Only
     // the matching AS incarnation may map it, shared RO and never inherited.
     thread_page = 6,
+    /// Capability identity only: no size, backing, or data authority.
+    identity = 7,
 };
 
 pub const PagerPortRef = struct {
@@ -1488,10 +1492,18 @@ pub const NativeCowTableRef = struct {
 };
 
 pub const NativeVmoSlot = struct {
+    pub fn supportsPagerFaults(self: *const NativeVmoSlot) bool {
+        return self.kind == .pager or (self.kind == .page_view and self.page_view_sparse);
+    }
+
     vma_alias_head: ?*VmaReferences = null,
     kernel_edges: u32 = 0,
     non_view_children: u32 = 0,
     parent_edge: references.Node = .{},
+    // Logical alias ownership is independent of physical page ownership.
+    logical_anchor: NativeVmoRef = .{},
+    logical_origin: u64 = 0,
+    anchor_edge: references.Node = .{},
     references: references.Root = .{},
     // Failure-path scratch is prepared with the body, under the backing-store lock.
     census_count: u32 = 0,
@@ -1637,6 +1649,9 @@ pub const VmaEntry = struct {
     vmo_offset: u64 = 0,
     cow_table: NativeCowTableRef = .{},
     cow_page_offset: u32 = 0,
+    // Private content no longer depends on the retained VMO identity. Never
+    // encode this in public flags: backing readers have different semantics.
+    private_zero_base: bool = false,
 
     pub fn endVa(self: *const VmaEntry) u64 {
         return self.start_va + self.size_bytes;
@@ -1765,6 +1780,7 @@ pub const NativeVmaFaultPlan = struct {
     cow_table: NativeCowTableRef = .{},
     cow_page_index: u32 = 0,
     source_paddr: u64 = 0,
+    private_zero_base: bool = false,
 };
 
 pub const backing_index = @import("../memory/vmo_backing.zig");
@@ -2115,9 +2131,10 @@ comptime {
     // reclaim candidate head (one VmaTable per process; body density, i.e.
     // block_slots, is unchanged because Block metadata is a separate grant).
     if (!builtin.is_test and !lock_diagnostics.enabled) {
-        // Measured after the shared-discard alias/counter extension: both
-        // four-body grants still occupy one physical page including headers.
-        if (@sizeOf(NativeVmoSlot) != 424 or slot_storage.SlotTable(NativeVmoSlot).block_slots != 4 or slot_storage.SlotTable(VmaReferences).block_slots != 4) @compileError("shared discard metadata layout changed: remeasure density");
+        // S2 adds 176 bytes (immutable logical binding + independent owning
+        // edge): production VMO 424 -> 600. Measured in the freestanding
+        // ReleaseFast build; four VMO/VMA-reference bodies still fit a grant.
+        if (@sizeOf(NativeVmoSlot) != 600 or slot_storage.SlotTable(NativeVmoSlot).block_slots != 4 or slot_storage.SlotTable(VmaReferences).block_slots != 4) @compileError("logical binding metadata layout changed: remeasure density");
         if (@sizeOf(ObjectReferences) != 184 or @sizeOf(VmaReferences) != 432 or @sizeOf(VmaTable) != 640) @compileError("pin metadata layout changed: remeasure pool density and memory overhead");
     }
 }

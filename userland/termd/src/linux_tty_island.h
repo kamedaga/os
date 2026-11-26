@@ -102,5 +102,6 @@ int termd_linux_tty_island_take_signal(
     uint64_t *out_result);
 size_t termd_linux_tty_island_collect_wait_sources(pacha_fd_t *out_fds, size_t capacity);
 size_t termd_linux_tty_island_reap_hangups(struct termd_linux_tty_island *island);
+void termd_linux_tty_island_session_info(uint64_t sid,uint64_t *device,uint64_t *pgrp);
 
 #endif

@@ -61,10 +61,21 @@ uint64_t lpr_pipe_poll_events_to_pacha(uint32_t events)
     return out;
 }
 
-uint32_t lpr_pipe_poll_events_from_pacha(uint64_t events)
+uint32_t lpr_pipe_poll_events_from_pacha(uint64_t native_fd, uint64_t events)
 {
     uint32_t out = 0;
-    if ((events & PACHA_FD_EVENT_READABLE) != 0) out |= 0x0001u;
+    if ((events & PACHA_FD_EVENT_READABLE) != 0) {
+        /* Native reads can complete at EOF. Linux POLLIN requires queued
+         * bytes even when the last writer has closed. */
+        if ((events & PACHA_FD_EVENT_HANGUP) != 0) {
+            struct pacha_fd_info info;
+            if (!lpr_native_fd_info(native_fd, &info))
+                return 0x0008u;
+            if (info.size != 0) out |= 0x0001u;
+        } else {
+            out |= 0x0001u;
+        }
+    }
     if ((events & PACHA_FD_EVENT_WRITABLE) != 0) out |= 0x0004u;
     if ((events & PACHA_FD_EVENT_ERROR) != 0) out |= 0x0008u;
     if ((events & PACHA_FD_EVENT_HANGUP) != 0) out |= 0x0010u;
@@ -95,7 +106,7 @@ uint32_t lpr_linux_pipe_poll_events(uint64_t fd, uint32_t events)
             (uint64_t)(uintptr_t)&pollfd, 1);
     }
     return status != 0 && pollfd.revents == 0 ?
-        0x0020u : lpr_pipe_poll_events_from_pacha(pollfd.revents);
+        0x0020u : lpr_pipe_poll_events_from_pacha(pollfd.fd, pollfd.revents);
 }
 
 int64_t lpr_pipe_wait(uint64_t fd, uint32_t events, uint64_t min_write_bytes, unsigned *wait_not_ready __attribute__((unused)))
@@ -118,9 +129,7 @@ int64_t lpr_pipe_wait(uint64_t fd, uint32_t events, uint64_t min_write_bytes, un
         status = lpr_wait_graph_block(&graph, &deadline, wait_not_ready);
     if (status != 0)
         return status;
-    const uint32_t revents = lpr_pipe_poll_events_from_pacha(
-        graph.leaves[0].revents);
-    if ((revents & 0x0008u) != 0) {
+    if ((graph.leaves[0].revents & PACHA_FD_EVENT_ERROR) != 0) {
         lpr_linux_raise_sigpipe();
         return -LPR_LINUX_EPIPE;
     }

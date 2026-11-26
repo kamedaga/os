@@ -520,8 +520,9 @@ fn writeFdSnapshot(h: anytype, state: *const kernel.KernelState, proc: kernel.Pr
         .platform_device => |device| {
             words[capsule_abi.snapshot_device_index] = @intFromEnum(device.grant.resource);
             words[capsule_abi.snapshot_object_id_index] = device.grant.generation;
-            words[capsule_abi.snapshot_index_index] = capsule_abi.platform_device_i8042;
-            words[capsule_abi.snapshot_flags_index] = capsule_abi.platform_flag_fadt_8042 |
+            const desc = platform_device.descriptorFor(device.grant) orelse return sc.syscall_err_invalid;
+            words[capsule_abi.snapshot_index_index] = desc.kind;
+            words[capsule_abi.snapshot_flags_index] = (desc.flags & ~capsule_abi.platform_flag_controller_write) |
                 (if (view.rights.controller_write) capsule_abi.platform_flag_controller_write else @as(u64, 0)) |
                 capsule_abi.snapshot_flag_platform_source;
         },
@@ -668,10 +669,10 @@ pub fn platformPortIo(state: *const kernel.KernelState, proc: kernel.PrincipalId
     };
     if (!platform_device.ioAllowed(grant, port, width, writing, view.rights.controller_write, value)) return invalid;
     if (writing) {
-        platform_device.ioWrite(@intCast(port), @intCast(value));
+        platform_device.ioWrite(grant, @intCast(port), @intCast(value));
         return sc.syscall_ok;
     }
-    return platform_device.ioRead(@intCast(port));
+    return platform_device.ioRead(grant, @intCast(port));
 }
 
 pub fn dispatch(
@@ -708,10 +709,15 @@ pub fn dispatch(
                 .query = true,
                 .read = true,
                 .write = true,
-                .controller_write = true,
-                .derive_irq = true,
-                .irq_wait = true,
-                .irq_ack = true,
+                .controller_write = grant.resource != .gpio,
+                .derive_mmio = grant.resource == .gpio,
+                .mmio_map_read = grant.resource == .gpio,
+                .mmio_map_write = grant.resource == .gpio,
+                .config_read = grant.resource == .acpi_ec,
+                .config_write = grant.resource == .acpi_ec,
+                .derive_irq = platform_device.hasIrq(grant),
+                .irq_wait = platform_device.hasIrq(grant),
+                .irq_ack = platform_device.hasIrq(grant),
             }, .{}, first_dynamic_fd) catch |err| {
                 platform_device.release(grant);
                 break :blk statusFromKernelError(err);
@@ -724,20 +730,32 @@ pub fn dispatch(
         sc.syscall_capsule_derive_mmio => blk: {
             const device_fd = u32Arg(frame.rdi) orelse break :blk sc.syscall_err_invalid;
             const view = state.fdPayloadWithRightsConst(proc, device_fd, deviceRequired(.{ .derive_mmio = true })) orelse break :blk sc.syscall_err_invalid;
-            const device = switch (view.payload.*) {
-                .device => |dev| dev,
-                else => break :blk sc.syscall_err_invalid,
-            };
             const bar_index = u32Arg(frame.rsi) orelse break :blk sc.syscall_err_invalid;
             const flags = flagsArg(frame.r8, capsule_abi.mmio_map_known_flags_mask) orelse break :blk sc.syscall_err_invalid;
-            if (iommu.deviceQuarantined(device.device)) break :blk sc.syscall_err_invalid;
             const write = (flags & capsule_abi.mmio_map_flag_read_only) == 0;
             if (!view.rights.mmio_map_read or (write and !view.rights.mmio_map_write)) break :blk sc.syscall_err_invalid;
-            if (bar_index >= capsule_abi.pci_bar_count) break :blk sc.syscall_err_invalid;
-            const bar = pci.authorizedBarInfo(device.device, @intCast(bar_index)) orelse break :blk sc.syscall_err_invalid;
+            var resource_id: u64 = undefined;
+            const bar: pci.BarInfo = switch (view.payload.*) {
+                .device => |dev| pci_bar: {
+                    resource_id = dev.device;
+                    if (iommu.deviceQuarantined(resource_id) or bar_index >= capsule_abi.pci_bar_count)
+                        break :blk sc.syscall_err_invalid;
+                    break :pci_bar pci.authorizedBarInfo(resource_id, @intCast(bar_index)) orelse break :blk sc.syscall_err_invalid;
+                },
+                .platform_device => |dev| gpio_window: {
+                    if (dev.grant.resource != .gpio or !platform_device.valid(dev.grant) or
+                        flags & ~(capsule_abi.mmio_map_flag_read_only | capsule_abi.mmio_map_flag_replace_existing |
+                            (@as(u64, @intFromEnum(capsule_abi.MmioCache.uc_minus)) << capsule_abi.mmio_map_cache_shift)) != 0)
+                        break :blk sc.syscall_err_invalid;
+                    const w = pci.gpioWindow(bar_index) orelse break :blk sc.syscall_err_invalid;
+                    resource_id = @intFromEnum(dev.grant.resource);
+                    break :gpio_window .{ .start = w.start, .size = w.bytes, .flags = pci.bar_flag_mem };
+                },
+                else => break :blk sc.syscall_err_invalid,
+            };
             if ((bar.flags & pci.bar_flag_mem) == 0) break :blk sc.syscall_err_invalid;
             if (flags & capsule_abi.mmio_map_flag_export_vmo != 0)
-                break :blk exportDeviceMemoryVmo(h, state, proc, frame, device.device, bar_index, flags, bar);
+                break :blk exportDeviceMemoryVmo(h, state, proc, frame, resource_id, bar_index, flags, bar);
             // An absent address space is not a failed MMIO PTE publication.
             // Keep it distinct from a caller-supplied, non-virgin VA below.
             // Cache admission excludes live kernel borrows and user leases.
@@ -785,7 +803,7 @@ pub fn dispatch(
                 // to other syscalls. user_va=0 makes failed admission cleanup
                 // inert; there must be no lock drop until publication ends.
                 const fd = state.createMmioRegionFd(proc, .{
-                    .device = device.device,
+                    .device = resource_id,
                     .bar_index = bar_index,
                     .paddr = paddr,
                     .user_va = 0,
@@ -807,7 +825,7 @@ pub fn dispatch(
             }
             if (!mapPciBarIntoUser(state, proc, frame.rdx, frame.r10, flags, bar, frame.r9)) break :blk sc.syscall_err_map;
             const fd = state.createMmioRegionFd(proc, .{
-                .device = device.device,
+                .device = resource_id,
                 .bar_index = bar_index,
                 .paddr = paddr,
                 .user_va = frame.rdx,
@@ -1117,7 +1135,7 @@ pub fn dispatch(
                 // enables the route only after its handler/worker is ready.
                 break :blk state.createIrqFd(proc, .{
                     .source = .{ .platform = grant },
-                    .vector = @intCast(platform_device.at(0).?.gsi),
+                    .vector = @intCast(platform_device.descriptorFor(grant.device).?.gsi),
                 }, rightsForIrq(view.rights), .{}, first_dynamic_fd) catch |err| {
                     platform_device.closeIrq(grant);
                     break :blk statusFromKernelError(err);
@@ -1134,7 +1152,7 @@ pub fn dispatch(
                 .auto => if (vector != 0) break :blk sc.syscall_err_invalid,
                 .msi, .msix => if (vector >= pci.interrupt_vectors_per_device)
                     break :blk sc.syscall_err_invalid,
-                .intx => break :blk sc.syscall_err_invalid,
+                .intx => if (vector != 0 or flags != 0) break :blk sc.syscall_err_invalid,
             }
             if (!pci.ensureInterruptRoute(device.device))
                 break :blk sc.syscall_err_not_ready;
@@ -1170,6 +1188,7 @@ pub fn dispatch(
                 break :blk capsule_abi.irq_route_word_count;
             }
             const device = irq.source.pci;
+            if (irq.kind == .intx) break :blk sc.syscall_err_invalid; // Wired FDs have no MSI message.
             if (!pci.interruptRouteLeased(device, @intFromEnum(irq.kind), irq.vector) or
                 frame.rdx < capsule_abi.irq_route_word_count) break :blk sc.syscall_err_invalid;
             const bsp = smp.cpuInfo(0) orelse break :blk sc.syscall_err_not_ready;
@@ -1185,8 +1204,17 @@ pub fn dispatch(
             if (frame.rsi > 1) break :blk sc.syscall_err_invalid;
             const irq = state.irqObjectForFd(proc, fd, .{ .irq_ack = true }) orelse break :blk sc.syscall_err_invalid;
             if (irq.retired) break :blk sc.syscall_err_closed;
+            if (irq.source == .pci and irq.kind == .intx) {
+                break :blk if (platform_device.maskWired(irq.source.pci, frame.rsi != 0, frame.rdx))
+                    sc.syscall_ok else sc.syscall_err_not_ready;
+            }
             if (irq.source != .platform) break :blk sc.syscall_err_invalid;
-            if (!platform_device.setMask(irq.source.platform, frame.rsi != 0)) break :blk sc.syscall_err_not_ready;
+            const source = irq.source.platform;
+            const applied = if (source.device.resource != .i8042 and frame.rsi == 0)
+                platform_device.rearmLevel(source, frame.rdx)
+            else
+                platform_device.setMask(source, frame.rsi != 0);
+            if (!applied) break :blk sc.syscall_err_not_ready;
             break :blk sc.syscall_ok;
         },
         sc.syscall_capsule_irq_quiesce, sc.syscall_capsule_irq_retire => blk: {
@@ -1268,6 +1296,12 @@ pub fn dispatch(
             const index: usize = @intCast(frame.rdi);
             const function = pci.bootFunctionAt(index) orelse break :blk sc.syscall_err_invalid;
             if (pci.bootFunctionClaimed(index)) break :blk sc.syscall_err_invalid;
+            // Only the bootstrap owner interprets host-bridge AML; ordinary
+            // device FDs cannot add physical ranges to the immutable catalog.
+            if (frame.rsi != 0) {
+                if (frame.rsi > 5 or !pci.prepareClaimWindow(index, @intCast(frame.rsi - 1), frame.rdx, frame.r10))
+                    break :blk sc.syscall_err_invalid;
+            }
             const fd = state.createDeviceFd(proc, function.resource_id, bootPciClaimRights(function.class_code), .{}, first_dynamic_fd) catch |err|
                 break :blk statusFromKernelError(err);
             pci.markBootFunctionClaimed(index);
@@ -1277,8 +1311,7 @@ pub fn dispatch(
             const device = requireDeviceFd(state, proc, @intCast(frame.rdi), deviceRequired(.{ .config_read = true })) orelse break :blk sc.syscall_err_invalid;
             const offset = u32Arg(frame.rsi) orelse break :blk sc.syscall_err_invalid;
             const len = u32Arg(frame.r10) orelse break :blk sc.syscall_err_invalid;
-            const loc = pci.locationFromResourceId(device.device) orelse break :blk sc.syscall_err_invalid;
-            const value = pci.readConfig(loc, offset, len) orelse break :blk sc.syscall_err_invalid;
+            const value = pci.readDeviceConfig(device.device, offset, len) orelse break :blk sc.syscall_err_invalid;
             var bytes: [4]u8 = undefined;
             std.mem.writeInt(u32, &bytes, value, .little);
             const len_usize: usize = @intCast(len);
@@ -1297,7 +1330,7 @@ pub fn dispatch(
             var bytes: [4]u8 = .{ 0, 0, 0, 0 };
             const len_usize: usize = @intCast(len);
             if (!h.copy_user_bytes_from_va(proc, frame.rdx, bytes[0..len_usize])) break :blk sc.syscall_err_invalid;
-            if (!pci.writeConfig(loc, offset, len, std.mem.readInt(u32, &bytes, .little)))
+            if (!pci.writeDeviceConfig(device.device, offset, len, std.mem.readInt(u32, &bytes, .little)))
                 break :blk sc.syscall_err_invalid;
             break :blk sc.syscall_ok;
         },

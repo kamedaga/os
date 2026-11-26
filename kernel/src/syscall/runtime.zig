@@ -77,18 +77,78 @@ const FutexSpinLock = struct {
 var futex_test_interrupt_ack: if (@import("builtin").is_test) ?*std.atomic.Value(bool) else void =
     if (@import("builtin").is_test) null else {};
 
+// Scalar keys carry no VMA/VMO loan. Public entries keep private keys until S5.
+const FutexKey = @import("../memory/futex_key.zig").FutexKey;
+
+// Until S5 the public adapters retain the old admission and copyout contracts.
+// VMA mode has stricter backing authority and needs separate preparation;
+// selecting it at S5 is a behavior change, not just entry decoding.
+pub const FutexMode = enum { private_only, vma };
+const futex_keys = @import("../memory/futex_key.zig");
+var test_resolver_calls: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
+fn resolveFutexLocked(h: anytype, proc: kernel.PrincipalId, va: u64, mode: FutexMode, access: futex_keys.Access) futex_keys.Error!FutexKey {
+    if (comptime @import("builtin").is_test) test_resolver_calls += 1;
+    const H = if (@typeInfo(@TypeOf(h)) == .pointer) @typeInfo(@TypeOf(h)).pointer.child else @TypeOf(h);
+    if (comptime @hasField(H, "state"))
+        return futex_keys.resolveLocked(h.state, proc, va, mode == .private_only, access);
+    // Legacy host mocks model a checked resident word, with no real VM. New
+    // concurrency coverage supplies state and takes the production resolver.
+    if (comptime !@import("builtin").is_test) @compileError("futex state missing");
+    if (mode != .private_only or va == 0 or va & 3 != 0) return error.InvalidAddress;
+    return privateFutexKey(proc, va);
+}
+fn futexKeyHasPi(key: FutexKey) bool {
+    return switch (key) {
+        .private => |p| scheduler.futexPiHasAddress(p.principal, p.va),
+        .shared => false, // Shared PI admission is explicitly unsupported.
+    };
+}
+
+fn privateFutexKey(proc: kernel.PrincipalId, va: u64) FutexKey {
+    // Preserve the old ABI, including flags=0 and key-only unmapped WAKE.
+    return .{ .private = .{ .principal = proc, .va = va } };
+}
+
 const FutexWaiter = struct {
     active: bool = false,
     principal: kernel.PrincipalId = @enumFromInt(0),
     thread_index: usize = 0,
     thread_generation: u32 = 0,
-    user_va: u64 = 0,
+    // Key migration must not change completion ownership: a shared key can
+    // name waiters in different principals, and REQUEUE changes only identity.
+    key: FutexKey = privateFutexKey(@enumFromInt(0), 0),
     wait_token: u64 = 0,
     key_prev: ?*FutexWaiter = null,
     key_next: ?*FutexWaiter = null,
+    owner_prev: ?*FutexWaiter = null,
+    owner_next: ?*FutexWaiter = null,
 };
 
-var futex_waiters: slot_storage.SlotTable(FutexWaiter) = .{};
+// F owns this exact owner index. Hints never authorize lifecycle cleanup.
+var futex_owner_buckets: [1024]?*FutexWaiter = @splat(null);
+fn ownerBucket(proc: kernel.PrincipalId, thread: usize) *?*FutexWaiter {
+    return &futex_owner_buckets[(@as(usize, @intFromEnum(proc)) *% 0x9e3779b1 ^ thread) % futex_owner_buckets.len];
+}
+fn linkFutexOwner(waiter: *FutexWaiter) void {
+    const head = ownerBucket(waiter.principal, waiter.thread_index);
+    waiter.owner_prev = null;
+    waiter.owner_next = head.*;
+    if (head.*) |old| old.owner_prev = waiter;
+    head.* = waiter;
+}
+fn unlinkFutexOwner(waiter: *FutexWaiter) void {
+    if (waiter.owner_prev) |prev| prev.owner_next = waiter.owner_next else ownerBucket(waiter.principal, waiter.thread_index).* = waiter.owner_next;
+    if (waiter.owner_next) |next| next.owner_prev = waiter.owner_prev;
+    waiter.owner_prev = null;
+    waiter.owner_next = null;
+}
+
+var futex_waiters: slot_storage.PrivateSlotTable(FutexWaiter) = .{ .return_queue = &futex_retired };
+var futex_growth_inflight: usize = 0;
+var futex_retired: @import("../memory/owned_storage.zig").RetiredQueue = .{};
+pub fn retiredFutexStorage() *@import("../memory/owned_storage.zig").RetiredQueue {
+    return &futex_retired;
+}
 var futex_directory_leaf: slot_storage.Leaf = .{};
 var futex_waiters_lock: FutexSpinLock = .{};
 const FutexThreadCacheEntry = struct {
@@ -102,8 +162,7 @@ const FutexThreadCacheEntry = struct {
 // waiter table; an eviction only restores the thread-identity directory search.
 var futex_thread_cache: [64]FutexThreadCacheEntry = [_]FutexThreadCacheEntry{.{}} ** 64;
 const FutexKeyHint = struct {
-    principal: kernel.PrincipalId = @enumFromInt(0),
-    user_va: u64 = 0,
+    key: FutexKey = privateFutexKey(@enumFromInt(0), 0),
     count: usize = 0,
     conflicted: bool = false,
 };
@@ -116,45 +175,57 @@ var futex_key_hints: [256]FutexKeyHint = [_]FutexKeyHint{.{}} ** 256;
 var futex_key_buckets: [1024]?*FutexWaiter = [_]?*FutexWaiter{null} ** 1024;
 var futex_test_key_visits: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {};
 
-fn futexKeyHash(proc: kernel.PrincipalId, user_va: u64) u64 {
+fn futexKeyHash(key: FutexKey) u64 {
     const hash_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     defer if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_key_hash, hash_stage);
-    const mixed = (@as(u64, @intFromEnum(proc)) *% 0x9e3779b97f4a7c15) ^
-        (user_va >> 2) ^ (user_va >> 17);
-    return mixed ^ (mixed >> 33);
+    // Hash fields explicitly: union padding is not identity, and byte offsets
+    // must retain their low bits so adjacent words do not collapse to a page.
+    var hash = std.hash.Wyhash.init(@intFromEnum(std.meta.activeTag(key)));
+    switch (key) {
+        .private => |v| {
+            hash.update(std.mem.asBytes(&@intFromEnum(v.principal)));
+            hash.update(std.mem.asBytes(&v.va));
+        },
+        .shared => |v| {
+            hash.update(std.mem.asBytes(&v.vmo_index));
+            hash.update(std.mem.asBytes(&v.generation));
+            hash.update(std.mem.asBytes(&v.offset_bytes));
+        },
+    }
+    return hash.final();
 }
 
-fn futexKeyHint(proc: kernel.PrincipalId, user_va: u64) *FutexKeyHint {
-    return &futex_key_hints[@as(usize, @truncate(futexKeyHash(proc, user_va))) & (futex_key_hints.len - 1)];
+fn futexKeyHint(key: FutexKey) *FutexKeyHint {
+    return &futex_key_hints[@as(usize, @truncate(futexKeyHash(key))) & (futex_key_hints.len - 1)];
 }
 
-fn futexKeyBucket(proc: kernel.PrincipalId, user_va: u64) *?*FutexWaiter {
-    return &futex_key_buckets[@as(usize, @truncate(futexKeyHash(proc, user_va))) & (futex_key_buckets.len - 1)];
+fn futexKeyBucket(key: FutexKey) *?*FutexWaiter {
+    return &futex_key_buckets[@as(usize, @truncate(futexKeyHash(key))) & (futex_key_buckets.len - 1)];
 }
 
 const FutexKeyIterator = struct {
     cursor: ?*FutexWaiter,
-    proc: kernel.PrincipalId,
-    user_va: u64,
+    key: FutexKey,
 
     fn next(self: *FutexKeyIterator) ?*FutexWaiter {
         while (self.cursor) |waiter| {
             // Advance before the caller may retire or requeue this record.
             self.cursor = waiter.key_next;
             if (comptime @import("builtin").is_test) futex_test_key_visits += 1;
-            if (waiter.active and waiter.principal == self.proc and waiter.user_va == self.user_va) return waiter;
+            if (waiter.active and waiter.key.eql(self.key)) return waiter;
         }
         return null;
     }
 };
 
-fn futexKeyIterator(proc: kernel.PrincipalId, user_va: u64) FutexKeyIterator {
-    return .{ .cursor = futexKeyBucket(proc, user_va).*, .proc = proc, .user_va = user_va };
+fn futexKeyIterator(key: FutexKey) FutexKeyIterator {
+    return .{ .cursor = futexKeyBucket(key).*, .key = key };
 }
 
 fn addFutexKeyHint(waiter: *FutexWaiter) void {
+    linkFutexOwner(waiter);
     std.debug.assert(waiter.active and waiter.key_prev == null and waiter.key_next == null);
-    const bucket = futexKeyBucket(waiter.principal, waiter.user_va);
+    const bucket = futexKeyBucket(waiter.key);
     const index = @TypeOf(futex_waiters).indexOf(waiter);
     var link = bucket;
     var previous: ?*FutexWaiter = null;
@@ -168,26 +239,26 @@ fn addFutexKeyHint(waiter: *FutexWaiter) void {
     waiter.key_next = link.*;
     if (link.*) |next| next.key_prev = waiter;
     link.* = waiter;
-    const hint = futexKeyHint(waiter.principal, waiter.user_va);
+    const hint = futexKeyHint(waiter.key);
     if (hint.count == 0) {
-        hint.* = .{ .principal = waiter.principal, .user_va = waiter.user_va,
-            .count = 1 };
+        hint.* = .{ .key = waiter.key, .count = 1 };
         return;
     }
     hint.count += 1;
-    if (hint.principal != waiter.principal or hint.user_va != waiter.user_va)
+    if (!hint.key.eql(waiter.key))
         hint.conflicted = true;
 }
 
 fn removeFutexKeyHint(waiter: *FutexWaiter) void {
     if (!waiter.active) return;
+    unlinkFutexOwner(waiter);
     // Unlink before SlotTable can retire or reuse the body. Keeping an old
     // pointer here could wake a different thread through a recycled slot.
     if (waiter.key_prev) |previous| {
         std.debug.assert(previous.key_next == waiter);
         previous.key_next = waiter.key_next;
     } else {
-        const bucket = futexKeyBucket(waiter.principal, waiter.user_va);
+        const bucket = futexKeyBucket(waiter.key);
         std.debug.assert(bucket.* == waiter);
         bucket.* = waiter.key_next;
     }
@@ -197,7 +268,7 @@ fn removeFutexKeyHint(waiter: *FutexWaiter) void {
     }
     waiter.key_prev = null;
     waiter.key_next = null;
-    const hint = futexKeyHint(waiter.principal, waiter.user_va);
+    const hint = futexKeyHint(waiter.key);
     // Every active waiter, including test fixtures, is published under F.
     // An absent count would let the empty-key fast path lose a wake.
     std.debug.assert(hint.count != 0);
@@ -205,11 +276,11 @@ fn removeFutexKeyHint(waiter: *FutexWaiter) void {
     if (hint.count == 0) hint.* = .{};
 }
 
-fn futexKeyKnownEmpty(proc: kernel.PrincipalId, user_va: u64) bool {
-    const hint = futexKeyHint(proc, user_va);
+fn futexKeyKnownEmpty(key: FutexKey) bool {
+    const hint = futexKeyHint(key);
     return hint.count == 0 or
         (hint.count == 1 and !hint.conflicted and
-        (hint.principal != proc or hint.user_va != user_va));
+            !hint.key.eql(key));
 }
 
 // The table stays fully available, but short waits must not scan its unused
@@ -233,6 +304,9 @@ pub fn kernelStaticStorageEndAddr() usize {
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_thread_cache), &futex_thread_cache));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_key_hints), &futex_key_hints));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_key_buckets), &futex_key_buckets));
+    end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_owner_buckets), &futex_owner_buckets));
+    end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_retired), &futex_retired));
+    end = maxStaticEnd(end, staticStorageEnd(@TypeOf(futex_growth_inflight), &futex_growth_inflight));
     end = maxStaticEnd(end, realtime_clock.kernelStaticStorageEndAddr());
     return end;
 }
@@ -277,6 +351,18 @@ fn readUserU32UnderFutexAndAddressSpaceLocks(h: anytype, proc: kernel.PrincipalI
     // install the locked resident reader. F -> AS never faults or allocates.
     if (comptime !@import("builtin").is_test) unreachable;
     return readUserU32(h, proc, user_va);
+}
+
+// Private admission must remain the old F -> A resident read: even a
+// successful canonical resolver adds V/lookup work and narrows acceptance.
+fn readFutexWaitWordLocked(h: anytype, proc: kernel.PrincipalId, va: u64, mode: FutexMode) ?u32 {
+    if (mode == .private_only) return readUserU32UnderFutexAndAddressSpaceLocks(h, proc, va);
+    const H = if (@typeInfo(@TypeOf(h)) == .pointer) @typeInfo(@TypeOf(h)).pointer.child else @TypeOf(h);
+    if (comptime @hasField(H, "resident_read_futex_vma_u32_with_address_space_locked")) {
+        if (h.resident_read_futex_vma_u32_with_address_space_locked) |read| return read(proc, va);
+    }
+    if (comptime !@import("builtin").is_test) unreachable;
+    return readUserU32UnderFutexAndAddressSpaceLocks(h, proc, va);
 }
 
 fn writeTimespec(h: anytype, proc: kernel.PrincipalId, out_va: u64, sec: u64, nsec: u64) u64 {
@@ -351,6 +437,28 @@ fn monotonicTicksAsTimespec() struct { sec: u64, nsec: u64 } {
     };
 }
 
+fn executionCpuSlot(clock_id: u64) ?usize {
+    if (clock_id < runtime_abi.clock_cpu_execution_base or clock_id >= runtime_abi.clock_cpu_execution_limit) return null;
+    var ordinal = clock_id - runtime_abi.clock_cpu_execution_base;
+    const online = smp.onlineCpuSet();
+    for (0..online.capacity) |slot| {
+        if (!online.contains(slot)) continue;
+        if (ordinal == 0) return slot;
+        ordinal -= 1;
+    }
+    return null;
+}
+
+fn executionClockRead(clock_id: u64, out_ns: *u64) u64 {
+    const value = switch (clock_id) {
+        runtime_abi.clock_process_execution => scheduler.selfExecutionNs(true),
+        runtime_abi.clock_thread_execution => scheduler.selfExecutionNs(false),
+        else => scheduler.cpuExecutionNs(executionCpuSlot(clock_id) orelse return sc.syscall_err_invalid),
+    };
+    out_ns.* = value orelse return sc.syscall_err_not_ready;
+    return sc.syscall_ok;
+}
+
 fn clockGettime(h: anytype, proc: kernel.PrincipalId, clock_id: u64, out_va: u64) u64 {
     const body_start = perf.runtimeTimestamp(.clock);
     defer {
@@ -366,7 +474,12 @@ fn clockGettime(h: anytype, proc: kernel.PrincipalId, clock_id: u64, out_va: u64
             const ts = monotonicTicksAsTimespec();
             break :blk writeTimespec(h, proc, out_va, ts.sec, ts.nsec);
         },
-        else => sc.syscall_err_invalid,
+        else => blk: {
+            var ns: u64 = 0;
+            const status = executionClockRead(clock_id, &ns);
+            if (status != sc.syscall_ok) break :blk status;
+            break :blk writeTimespec(h, proc, out_va, ns / 1_000_000_000, ns % 1_000_000_000);
+        },
     };
 }
 
@@ -423,7 +536,12 @@ fn tryClockReadWithSource(comptime Source: type, frame: *TrapFrame) ?u64 {
             const seconds = Source.publishedUnixTimeSeconds() orelse return null;
             break :blk seconds *| 1_000_000_000;
         },
-        else => return sc.syscall_err_invalid,
+        else => if (comptime Source == ClockReadSource) blk: {
+            var ns: u64 = 0;
+            const status = executionClockRead(frame.rdi, &ns);
+            if (status != sc.syscall_ok) return status;
+            break :blk ns;
+        } else return sc.syscall_err_invalid,
     };
     frame.rdx = value;
     return sc.syscall_ok;
@@ -516,6 +634,11 @@ fn clockGetres(h: anytype, proc: kernel.PrincipalId, clock_id: u64, out_va: u64)
         if (realtime_clock.resolutionNs()) |resolution|
             return writeTimespec(h, proc, out_va, 0, resolution);
     }
+    if (clock_id == runtime_abi.clock_process_execution or clock_id == runtime_abi.clock_thread_execution or
+        (clock_id >= runtime_abi.clock_cpu_execution_base and clock_id < runtime_abi.clock_cpu_execution_limit)) {
+        if (clock_id >= runtime_abi.clock_cpu_execution_base and executionCpuSlot(clock_id) == null) return sc.syscall_err_invalid;
+        return writeTimespec(h, proc, out_va, 0, runtime_abi.clock_monotonic_resolution_nsec);
+    }
     return switch (clock_id) {
         runtime_abi.clock_realtime => writeTimespec(
             h,
@@ -583,19 +706,15 @@ fn systemInfo(h: anytype, proc: kernel.PrincipalId, out_va: u64) u64 {
     return sc.syscall_ok;
 }
 
-fn nanosToTicks(nsec: u64) u64 {
-    const tick_nsec: u64 = 1_000_000;
-    return (nsec + tick_nsec - 1) / tick_nsec;
-}
-
-fn timespecToTicks(sec: u64, nsec: u64) ?u64 {
+fn timespecToDurationNs(sec: u64, nsec: u64) ?u64 {
     if (nsec >= 1_000_000_000) return null;
+    // Preserve the former ABI rejection range even though ns arithmetic now
+    // saturates. Validation must not silently accept formerly invalid input.
     const sec_ticks, const sec_overflow = @mulWithOverflow(sec, 1000);
     if (sec_overflow != 0) return null;
-    const extra = nanosToTicks(nsec);
-    const ticks, const add_overflow = @addWithOverflow(sec_ticks, extra);
+    const add_overflow = @addWithOverflow(sec_ticks, (nsec + 999_999) / 1_000_000)[1];
     if (add_overflow != 0) return null;
-    return ticks;
+    return sec *| 1_000_000_000 +| nsec;
 }
 
 fn nanosleep(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
@@ -603,9 +722,10 @@ fn nanosleep(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
     if (req_va == 0) return sc.syscall_err_invalid;
     const sec = h.read_user_u64(proc, req_va + runtime_abi.timespec_sec_offset) orelse return sc.syscall_err_invalid;
     const nsec = h.read_user_u64(proc, req_va + runtime_abi.timespec_nsec_offset) orelse return sc.syscall_err_invalid;
-    const ticks = timespecToTicks(sec, nsec) orelse return sc.syscall_err_invalid;
-    if (ticks == 0) return sc.syscall_ok;
-    if (h.block_current_thread_for_event(frame, false, false, 0, ticks, sc.syscall_ok, h.before_current_thread_leave)) return frame.rax;
+    const duration_ns = timespecToDurationNs(sec, nsec) orelse return sc.syscall_err_invalid;
+    if (duration_ns == 0) return sc.syscall_ok;
+    const deadline = scheduler.waitDeadlineAfterNs(duration_ns);
+    if (h.block_current_thread_for_event(frame, false, false, 0, deadline, sc.syscall_ok, h.before_current_thread_leave)) return frame.rax;
     return sc.syscall_err_not_ready;
 }
 
@@ -661,7 +781,7 @@ test "yield result preserves the selected frame and saves caller success" {
     // Production yield passes no K release callback once its scheduler-only
     // handoff is K-free. The explicit callback probe above still checks that
     // a handoff never drops a supplied lock on the no-switch branch.
-    try std.testing.expect(!@import("lock_policy.zig").needsKernelStateLock(sc.syscall_yield));
+    try std.testing.expect(!@import("lock_policy.zig").needsKernelStateLock(sc.syscall_yield, 0));
 }
 
 fn scalarIdentity(nr: u64, proc: kernel.PrincipalId, thread: usize) ?u64 {
@@ -730,11 +850,18 @@ fn growFutexStorage(h: anytype) bool {
         slot_storage.hostTestAllocator()
     else
         @import("../memory/identity_allocator.zig").allocator(h.free_list);
+    futex_waiters_lock.lock();
+    futex_growth_inflight += 1;
+    futex_waiters_lock.unlock();
     var draft = @TypeOf(futex_waiters).Prepared.init(&futex_waiters, allocator);
     const reserved = draft.reserve();
+    defer _ = futex_retired.reclaim();
     futex_waiters_lock.lock();
     defer futex_waiters_lock.unlock();
-    defer draft.finish();
+    defer {
+        draft.finishDeferred(&futex_retired);
+        futex_growth_inflight -= 1;
+    }
     reserved catch return false;
     const flags = futex_directory_leaf.lock();
     const result = futex_waiters.commitPrepared(&draft, std.math.maxInt(u32));
@@ -779,6 +906,18 @@ fn recordFutexWaiterWithTokenCheckLocked(
     user_va: u64,
     wait_token: u64,
 ) bool {
+    return recordFutexKeyWithTokenCheckLocked(is_current, proc, thread_index, thread_generation, privateFutexKey(proc, user_va), wait_token);
+}
+
+fn recordFutexKeyWithTokenCheckLocked(
+    comptime is_current: anytype,
+    proc: kernel.PrincipalId,
+    thread_index: usize,
+    thread_generation: u32,
+    key: FutexKey,
+    wait_token: u64,
+) bool {
+    @import("../state/vm_reset.zig").registerNormal(futexQueuesEmptyQuiescent);
     const cache = &futex_thread_cache[thread_index % futex_thread_cache.len];
     var reusable: ?*FutexWaiter = null;
     const matches = cache.thread_index == thread_index and
@@ -789,9 +928,7 @@ fn recordFutexWaiterWithTokenCheckLocked(
                 waiter.thread_index == thread_index and waiter.thread_generation == thread_generation)
             {
                 removeFutexKeyHint(waiter);
-                waiter.* = .{ .active = true, .principal = proc,
-                    .thread_index = thread_index, .thread_generation = thread_generation,
-                    .user_va = user_va, .wait_token = wait_token };
+                waiter.* = .{ .active = true, .principal = proc, .thread_index = thread_index, .thread_generation = thread_generation, .key = key, .wait_token = wait_token };
                 addFutexKeyHint(waiter);
                 cache.retired = false;
                 return true;
@@ -809,9 +946,9 @@ fn recordFutexWaiterWithTokenCheckLocked(
     cache.* = .{};
     // An earlier hole must not hide this thread's registration at a higher
     // slot. Finish the replacement search before inserting into a free slot.
-    var iterator = futex_waiters.iteratorLocked(&futex_directory_leaf);
-    while (iterator.next()) |item| {
-        const waiter = item.value;
+    var cursor = ownerBucket(proc, thread_index).*;
+    while (cursor) |waiter| {
+        cursor = waiter.owner_next;
         if (waiter.active and waiter.principal == proc and waiter.thread_index == thread_index) {
             if (reusable) |old| futex_waiters.remove(old, &futex_directory_leaf);
             removeFutexKeyHint(waiter);
@@ -820,7 +957,7 @@ fn recordFutexWaiterWithTokenCheckLocked(
                 .principal = proc,
                 .thread_index = thread_index,
                 .thread_generation = thread_generation,
-                .user_va = user_va,
+                .key = key,
                 .wait_token = wait_token,
             };
             addFutexKeyHint(waiter);
@@ -830,23 +967,19 @@ fn recordFutexWaiterWithTokenCheckLocked(
         }
     }
     if (reusable) |waiter| {
-        waiter.* = .{ .active = true, .principal = proc,
-            .thread_index = thread_index, .thread_generation = thread_generation,
-            .user_va = user_va, .wait_token = wait_token };
+        waiter.* = .{ .active = true, .principal = proc, .thread_index = thread_index, .thread_generation = thread_generation, .key = key, .wait_token = wait_token };
         addFutexKeyHint(waiter);
         cache.* = .{ .principal = proc, .thread_index = thread_index,
             .thread_generation = thread_generation, .waiter = waiter };
         return true;
     }
-    if (recordFutexWaiterInFreeSlot(proc, thread_index, thread_generation, user_va, wait_token)) |waiter| {
-        cache.* = .{ .principal = proc, .thread_index = thread_index,
-            .thread_generation = thread_generation, .waiter = waiter };
+    if (recordFutexWaiterInFreeSlot(proc, thread_index, thread_generation, key, wait_token)) |waiter| {
+        cache.* = .{ .principal = proc, .thread_index = thread_index, .thread_generation = thread_generation, .waiter = waiter };
         return true;
     }
     reclaimStaleFutexWaitersLocked(is_current);
-    if (recordFutexWaiterInFreeSlot(proc, thread_index, thread_generation, user_va, wait_token)) |waiter| {
-        cache.* = .{ .principal = proc, .thread_index = thread_index,
-            .thread_generation = thread_generation, .waiter = waiter };
+    if (recordFutexWaiterInFreeSlot(proc, thread_index, thread_generation, key, wait_token)) |waiter| {
+        cache.* = .{ .principal = proc, .thread_index = thread_index, .thread_generation = thread_generation, .waiter = waiter };
         return true;
     }
     return false;
@@ -856,7 +989,7 @@ fn recordFutexWaiterInFreeSlot(
     proc: kernel.PrincipalId,
     thread_index: usize,
     thread_generation: u32,
-    user_va: u64,
+    key: FutexKey,
     wait_token: u64,
 ) ?*FutexWaiter {
     const flags = futex_directory_leaf.lock();
@@ -868,11 +1001,51 @@ fn recordFutexWaiterInFreeSlot(
         .principal = proc,
         .thread_index = thread_index,
         .thread_generation = thread_generation,
-        .user_va = user_va,
+        .key = key,
         .wait_token = wait_token,
     };
     addFutexKeyHint(slot.value);
     return slot.value;
+}
+
+// Caller has stopped new tokens and invalidated the retiring token under T.
+// F is acquired only after T drops; slot generation cannot advance until this
+// synchronous drain returns. Unrelated principals sharing a key survive.
+pub fn drainFutexThread(proc: kernel.PrincipalId, thread: usize, generation: u32) void {
+    futex_waiters_lock.lock();
+    var cursor = ownerBucket(proc, thread).*;
+    while (cursor) |waiter| {
+        cursor = waiter.owner_next;
+        if (waiter.principal == proc and waiter.thread_index == thread and waiter.thread_generation == generation) retireFutexWaiterLocked(waiter);
+    }
+    for (&futex_thread_cache) |*cache| {
+        if (cache.principal != proc or cache.thread_index != thread or cache.thread_generation != generation) continue;
+        if (cache.waiter) |waiter| {
+            cache.waiter = null;
+            cache.retired = false;
+            if (!waiter.active) futex_waiters.remove(waiter, &futex_directory_leaf);
+        }
+        cache.* = .{};
+    }
+    futex_waiters.return_queue = &futex_retired;
+    if (futex_growth_inflight == 0) {
+        // No token or scalar key refers to an F slot generation. Empty blocks
+        // have no record/cache borrowers, so their generation history and
+        // paths can go; live blocks stay fixed. Excluding drafts keeps their
+        // unpublished allocation transaction from observing a rewritten root.
+        futex_waiters.forgetEmptyPrivateBlocks();
+    } else futex_waiters.reclaimEmptyBodies();
+    futex_waiters_lock.unlock();
+    // Returning detached storage can call the allocator. It must never occur
+    // under F or T; SlotTable owns its retirement queue synchronization.
+    _ = futex_retired.reclaim();
+}
+
+fn finishFutexInvocation() void {
+    futex_waiters_lock.lock();
+    if (futex_growth_inflight == 0) futex_waiters.forgetEmptyPrivateBlocks();
+    futex_waiters_lock.unlock();
+    _ = futex_retired.reclaim();
 }
 
 fn clearFutexWaiter(
@@ -881,8 +1054,10 @@ fn clearFutexWaiter(
     thread_generation: u32,
     wait_token: u64,
 ) void {
+    defer _ = futex_retired.reclaim();
     futex_waiters_lock.lock();
     defer futex_waiters_lock.unlock();
+    defer if (futex_growth_inflight == 0) futex_waiters.forgetEmptyPrivateBlocks();
     var iterator = futex_waiters.iteratorLocked(&futex_directory_leaf);
     while (iterator.next()) |item| {
         const waiter = item.value;
@@ -953,7 +1128,7 @@ fn futexPiAttempt(h: anytype, state: *kernel.KernelState, proc: kernel.Principal
     // (musl probes exactly this form). PRIVATE explicitly scopes any mapping.
     if ((frame.r10 & runtime_abi.futex_pi_private_key) == 0 and vma.flags.shared)
         return .{ .done = .unsupported };
-    var iterator = futexKeyIterator(proc, va);
+    var iterator = futexKeyIterator(privateFutexKey(proc, va));
     while (iterator.next()) |waiter| {
         if (scheduler.waitTokenIsCurrent(proc, waiter.thread_index, waiter.thread_generation, waiter.wait_token))
             return .{ .done = .invalid };
@@ -973,10 +1148,10 @@ fn futexPi(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fra
     const operation = std.enums.fromInt(runtime_abi.FutexPiOperation, frame.rsi) orelse return @intFromEnum(runtime_abi.FutexPiResult.invalid);
     if (frame.rdi == 0 or (frame.rdi & 3) != 0 or (frame.r10 & ~runtime_abi.futex_pi_private_key) != 0)
         return @intFromEnum(runtime_abi.FutexPiResult.invalid);
-    const deadline_ms = frame.rdx;
+    const deadline = scheduler.waitDeadlineFromPiMs(frame.rdx);
     while (true) {
-        const now_ms = if (realtime_clock.monotonicNs()) |ns| ns / 1_000_000 else scheduler.lapic_tick_count;
-        const expired = operation == .lock and deadline_ms != 0 and now_ms >= deadline_ms;
+        const now_ns = realtime_clock.monotonicNs() orelse scheduler.lapic_tick_count *| 1_000_000;
+        const expired = operation == .lock and deadline != .forever and now_ns >= deadline.encoded();
         // A past deadline still permits immediate ownership. Never publish a
         // waiter once expired, and never turn zero remaining into infinity.
         const attempt_op = if (expired) runtime_abi.FutexPiOperation.try_lock else operation;
@@ -993,18 +1168,12 @@ fn futexPi(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fra
                 if (!scheduler.prepareFutexPiStorage(allocator)) return @intFromEnum(runtime_abi.FutexPiResult.allocation);
             },
             .wait => |wait| {
-                var remaining: u64 = 0;
-                if (deadline_ms != 0) {
-                    const park_ms = if (realtime_clock.monotonicNs()) |ns| ns / 1_000_000 else scheduler.lapic_tick_count;
-                    if (park_ms >= deadline_ms) {
-                        scheduler.expireFutexPiWait(wait.generation, wait.token);
-                        // Consume the claimed timeout or an earlier handoff.
-                        // A nonzero fallback also avoids an infinite park if
-                        // a pending signal rejects this completed reservation.
-                        remaining = 1;
-                    } else remaining = deadline_ms - park_ms;
-                }
-                if (h.block_current_thread_for_event(frame, true, false, wait.token, remaining, @intFromEnum(runtime_abi.FutexPiResult.timed_out), h.before_current_thread_leave)) return frame.rax;
+                // Reuse the original absolute deadline after reservation. Expiry
+                // claims the token before park; even a rejected claim retains a
+                // finite past deadline for normal BSP delivery, never infinity.
+                if (deadline != .forever and (realtime_clock.monotonicNs() orelse scheduler.lapic_tick_count *| 1_000_000) >= deadline.encoded())
+                    scheduler.expireFutexPiWait(wait.generation, wait.token);
+                if (h.block_current_thread_for_event(frame, true, false, wait.token, deadline, @intFromEnum(runtime_abi.FutexPiResult.timed_out), h.before_current_thread_leave)) return frame.rax;
                 scheduler.cancelCurrentWaitToken(wait.generation, wait.token);
                 return @intFromEnum(runtime_abi.FutexPiResult.interrupted_or_busy);
             },
@@ -1013,6 +1182,11 @@ fn futexPi(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fra
 }
 
 fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
+    return futexWaitMode(h, proc, frame, .private_only);
+}
+fn futexWaitMode(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame, mode: FutexMode) u64 {
+    var storage_prepared = false;
+    defer if (storage_prepared) finishFutexInvocation();
     if (comptime lock_profile.enabled) lock_profile.futexCall(.wait, @intFromEnum(proc), kernel.principalLabel(proc));
     const validation_profile = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     const user_va = frame.rdi;
@@ -1038,6 +1212,7 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
     // the lock across the comparison and waiter publication therefore gives
     // the two operations a single order: the waiter either observes the new
     // value or the subsequent wake observes the waiter.
+    const deadline: scheduler.WaitDeadline = if (timeout_ticks == 0) .forever else scheduler.waitDeadlineAfterTicks(timeout_ticks);
     var wait_token: u64 = 0;
     var claim_start: u64 = 0;
     while (true) {
@@ -1045,7 +1220,9 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
         futex_waiters_lock.lock();
         if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_lock, lock_stage);
         wake_trace.record(.futex_lock, user_va, 0, thread_index);
-        if (scheduler.futexPiHasAddress(proc, user_va)) {
+        // Public private PI rejection precedes A and any user read: INVALID
+        // must win over a mismatching word or an inaccessible mapping.
+        if (mode == .private_only and scheduler.futexPiHasAddress(proc, user_va)) {
             futex_waiters_lock.unlock();
             return sc.syscall_err_invalid;
         }
@@ -1056,9 +1233,14 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
             futex_waiters_lock.unlock();
             return sc.syscall_err_invalid;
         }
+        const key = if (mode == .private_only) privateFutexKey(proc, user_va) else resolveFutexLocked(h, proc, user_va, mode, .wait_read) catch {
+            unlockFutexUserAddressSpace(h, proc);
+            futex_waiters_lock.unlock();
+            return sc.syscall_err_invalid;
+        };
         const word_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
         const copy_start = perf.runtimeTimestamp(.futex_wait);
-        const current = readUserU32UnderFutexAndAddressSpaceLocks(h, proc, user_va) orelse {
+        const current = readFutexWaitWordLocked(h, proc, user_va, mode) orelse {
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_user_word, word_stage);
             perf.runtimeAdd(.futex_wait, .invalid, 1);
             perf.runtimeAdd(.futex_wait, .copy_calls, 1);
@@ -1082,12 +1264,23 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
             futex_waiters_lock.unlock();
             return sc.syscall_err_not_ready;
         }
+        if (mode == .vma and futexKeyHasPi(key)) {
+            unlockFutexUserAddressSpace(h, proc);
+            futex_waiters_lock.unlock();
+            return sc.syscall_err_invalid;
+        }
         const registration_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
+        if (!futexHasPreparedFree()) reclaimStaleFutexWaitersLocked(scheduler.waitTokenIsCurrent);
         if (!futexHasPreparedFree()) {
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_registration, registration_stage);
             unlockFutexUserAddressSpace(h, proc);
             futex_waiters_lock.unlock();
+            storage_prepared = true;
             if (!growFutexStorage(h)) return sc.syscall_err_alloc;
+            if (comptime @import("builtin").is_test) {
+                const H = if (@typeInfo(@TypeOf(h)) == .pointer) @typeInfo(@TypeOf(h)).pointer.child else @TypeOf(h);
+                if (comptime @hasField(H, "after_futex_growth")) if (h.after_futex_growth) |after| after();
+            }
             continue;
         }
         claim_start = perf.runtimeTimestamp(.futex_wait);
@@ -1099,7 +1292,7 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
             return sc.syscall_err_invalid;
         };
         wake_trace.record(.futex_token, user_va, wait_token, thread_index);
-        if (!recordFutexWaiterLocked(proc, thread_index, thread_generation, user_va, wait_token)) {
+        if (!recordFutexKeyWithTokenCheckLocked(scheduler.waitTokenIsCurrent, proc, thread_index, thread_generation, key, wait_token)) {
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_registration, registration_stage);
             perf.runtimeAdd(.futex_wait, .invalid, 1);
             unlockFutexUserAddressSpace(h, proc);
@@ -1116,6 +1309,7 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
     perf.runtimeAdd(.futex_wait, .claim_calls, 1);
     perf.runtimeElapsed(.futex_wait, .claim_cycles, claim_start);
     wake_trace.record(.futex_wait_reserved, user_va, wait_token, thread_index);
+
 
     const timeout_result = if (timeout_ticks == 0)
         sc.syscall_err_not_ready
@@ -1140,7 +1334,7 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
         true,
         (flags & runtime_abi.wait_uninterruptible) != 0,
         wait_token,
-        timeout_ticks,
+        deadline,
         timeout_result,
         before_block,
     );
@@ -1153,6 +1347,9 @@ fn futexWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
     }
     if (blocked) {
         wake_trace.record(.futex_wait_return, user_va, wait_token, thread_index);
+        // A successful park can return with another thread's frame while
+        // this token is still live. Leave retirement to wake, stale-token
+        // reclamation, or teardown so a peer can still find the waiter.
         return frame.rax;
     }
     const cleanup_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
@@ -1187,31 +1384,36 @@ const WakeWaitPeerResult = struct {
     transfer: ?bool = null,
 };
 
-fn wakeWaitPeerLocked(comptime Ops: type, proc: kernel.PrincipalId, wake_va: u64, frame: *TrapFrame, caller_id: usize, caller_generation: u32, caller_token: u64, registered: bool, timeout_ticks: u64, resume_rax: u64, wait_uninterruptible: bool) WakeWaitPeerResult {
+fn wakeWaitPeerLocked(comptime Ops: type, proc: kernel.PrincipalId, wake_va: u64, frame: *TrapFrame, caller_id: usize, caller_generation: u32, caller_token: u64, registered: bool, deadline: scheduler.WaitDeadline, resume_rax: u64, wait_uninterruptible: bool) WakeWaitPeerResult {
+    return wakeWaitKeyPeerLocked(Ops, proc, privateFutexKey(proc, wake_va), frame, caller_id, caller_generation, caller_token, registered, deadline, resume_rax, wait_uninterruptible);
+}
+
+fn wakeWaitKeyPeerLocked(comptime Ops: type, proc: kernel.PrincipalId, key: FutexKey, frame: *TrapFrame, caller_id: usize, caller_generation: u32, caller_token: u64, registered: bool, deadline: scheduler.WaitDeadline, resume_rax: u64, wait_uninterruptible: bool) WakeWaitPeerResult {
     const hint_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
-    const empty = futexKeyKnownEmpty(proc, wake_va);
+    const empty = futexKeyKnownEmpty(key);
     if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_hint, hint_stage);
     if (empty) return .{};
     const scan_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     defer if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_scan, scan_stage);
-    var iterator = futexKeyIterator(proc, wake_va);
+    var iterator = futexKeyIterator(key);
     while (iterator.next()) |waiter| {
         // Conceptual wake-before-own-wait ordering must survive alias keys:
         // registering the caller early cannot let it consume its own wake.
-        if (caller_token != 0 and waiter.thread_index == caller_id and
+        if (caller_token != 0 and waiter.principal == proc and waiter.thread_index == caller_id and
             waiter.thread_generation == caller_generation and waiter.wait_token == caller_token) continue;
-        if (registered) {
+        // Direct transfer assumes one principal; cross-AS peers use ordinary wake.
+        if (registered and waiter.principal == proc) {
             if (comptime perf.enabled) perf.runtimeAdd(.futex_wake_wait, .claim_calls, 1);
             const transfer_start = perf.runtimeTimestamp(.futex_wake_wait);
             const wake_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
             const transferred = Ops.tryTransfer(frame, .{
                 .peer = waiter.thread_index,
                 .peer_generation = waiter.thread_generation,
-                .owner = proc,
+                .owner = waiter.principal,
                 .peer_token = waiter.wait_token,
                 .caller_token = caller_token,
                 .wait_uninterruptible = wait_uninterruptible,
-                .timeout_ticks = timeout_ticks,
+                .deadline = deadline,
                 .resume_rax = resume_rax,
             });
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_wake_dispatch, wake_stage);
@@ -1226,7 +1428,7 @@ fn wakeWaitPeerLocked(comptime Ops: type, proc: kernel.PrincipalId, wake_va: u64
             if (comptime perf.enabled) perf.runtimeAdd(.futex_wake_wait, .no_claim, 1);
         }
         const wake_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
-        const wake_result = Ops.wake(waiter.thread_index, waiter.thread_generation, proc, waiter.wait_token, sc.syscall_ok);
+        const wake_result = Ops.wake(waiter.thread_index, waiter.thread_generation, waiter.principal, waiter.wait_token, sc.syscall_ok);
         if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_wake_dispatch, wake_stage);
         switch (wake_result) {
             .woke => {
@@ -1243,6 +1445,13 @@ fn wakeWaitPeerLocked(comptime Ops: type, proc: kernel.PrincipalId, wake_va: u64
 }
 
 fn futexWakeWaitWithOps(comptime Ops: type, h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
+    return futexWakeWaitMode(Ops, h, proc, frame, .private_only, null);
+}
+// Preflight can retain a terminal wait failure locally. S5 will route the
+// dispatch probe result here; current public dispatch keeps its old adapter.
+fn futexWakeWaitMode(comptime Ops: type, h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame, mode: FutexMode, preflight_failure: ?u64) u64 {
+    var storage_prepared = false;
+    defer { if (storage_prepared) finishFutexInvocation() else _ = futex_retired.reclaim(); }
     if (comptime lock_profile.enabled) lock_profile.futexCall(.wake_wait, @intFromEnum(proc), kernel.principalLabel(proc));
     const validation_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     // This denominator precedes every possible non-returning AP block tail.
@@ -1279,57 +1488,78 @@ fn futexWakeWaitWithOps(comptime Ops: type, h: anytype, proc: kernel.PrincipalId
     var caller_token: u64 = 0;
     var registered = false;
     var wait_status = sc.syscall_err_invalid;
+    const deadline: scheduler.WaitDeadline = if (timeout_ticks == 0) .forever else scheduler.waitDeadlineAfterTicks(timeout_ticks);
     const resume_rax = if (timeout_ticks == 0) sc.syscall_err_not_ready else runtime_abi.futex_wait_timed_out_status;
 
     // Comparison, registration and outbound selection share the existing
     // futex order. A concurrent wake either sees the new record or changes
     // the checked word before publication; no transport/user bytes are reused.
     var capacity_failed = false;
+    var wake_key = privateFutexKey(proc, wake_va);
     while (true) {
         const lock_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
         futex_waiters_lock.lock();
         if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_lock, lock_stage);
-        // Reject both keys before either outbound wake or inbound wait can
-        // change state. PI handoff must never be consumed by ordinary WAKE.
-        if (scheduler.futexPiHasAddress(proc, wake_va) or
-            scheduler.futexPiHasAddress(proc, wait_va))
-        {
+        var address_locked = false;
+        if (mode == .vma) {
+            if (!lockFutexUserAddressSpace(h, proc)) {
+                futex_waiters_lock.unlock();
+                return sc.syscall_err_map;
+            }
+            address_locked = true;
+            wake_key = resolveFutexLocked(h, proc, wake_va, mode, .key_only) catch {
+                unlockFutexUserAddressSpace(h, proc);
+                futex_waiters_lock.unlock();
+                return sc.syscall_err_map;
+            };
+        }
+        if (futexKeyHasPi(wake_key) or (mode == .private_only and scheduler.futexPiHasAddress(proc, wait_va))) {
+            if (address_locked) unlockFutexUserAddressSpace(h, proc);
             futex_waiters_lock.unlock();
             return sc.syscall_err_invalid;
         }
-        if (wait_va != 0 and (wait_va & 3) == 0 and generation != null) {
-            // Keep A under F until this waiter's token and key are published.
-            // The outbound scheduler transfer below runs only after A drops.
-            if (!lockFutexUserAddressSpace(h, proc)) break;
-            const word_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
-            const copy_start = perf.runtimeTimestamp(.futex_wake_wait);
-            const user_word = readUserU32UnderFutexAndAddressSpaceLocks(h, proc, wait_va);
-            perf.runtimeElapsed(.futex_wake_wait, .copy_cycles, copy_start);
-            if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_user_word, word_stage);
-            if (user_word) |current| {
-                if (current != expected) {
-                    if (comptime lock_profile.enabled) {
-                        const mismatch_stage = lock_profile.stageBegin();
-                        lock_profile.stageEnd(.futex_wait_mismatch, mismatch_stage);
+        if (preflight_failure) |failure| {
+            wait_status = failure;
+        } else if (wait_va != 0 and (wait_va & 3) == 0 and generation != null) {
+            if (!address_locked) address_locked = lockFutexUserAddressSpace(h, proc);
+            if (address_locked) {
+                const wait_key: ?FutexKey = if (mode == .private_only) privateFutexKey(proc, wait_va) else resolveFutexLocked(h, proc, wait_va, mode, .wait_read) catch null;
+                const word_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
+                const copy_start = perf.runtimeTimestamp(.futex_wake_wait);
+                const user_word = if (wait_key != null) readFutexWaitWordLocked(h, proc, wait_va, mode) else null;
+                perf.runtimeElapsed(.futex_wake_wait, .copy_cycles, copy_start);
+                if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_user_word, word_stage);
+                if (user_word) |current| {
+                    if (!futexHasPreparedFree()) reclaimStaleFutexWaitersLocked(Ops.waitTokenIsCurrent);
+                    if (current != expected) {
+                        if (comptime lock_profile.enabled) {
+                            const mismatch_stage = lock_profile.stageBegin();
+                            lock_profile.stageEnd(.futex_wait_mismatch, mismatch_stage);
+                        }
+                        wait_status = sc.syscall_err_not_ready;
+                    } else if (mode == .vma and futexKeyHasPi(wait_key.?)) {
+                        unlockFutexUserAddressSpace(h, proc);
+                        futex_waiters_lock.unlock();
+                        return sc.syscall_err_invalid;
+                    } else if (!capacity_failed and !futexHasPreparedFree()) {
+                        unlockFutexUserAddressSpace(h, proc);
+                        futex_waiters_lock.unlock();
+                        capacity_failed = !growFutexStorage(h);
+                        storage_prepared = true;
+                        continue;
+                    } else if (capacity_failed) {
+                        wait_status = sc.syscall_err_alloc;
+                    } else if (Ops.reserveCurrentWaitToken(caller_generation)) |token| {
+                        const registration_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
+                        caller_token = token;
+                        registered = recordFutexKeyWithTokenCheckLocked(Ops.waitTokenIsCurrent, proc, caller_id, caller_generation, wait_key.?, token);
+                        if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_registration, registration_stage);
+                        wait_status = if (registered) sc.syscall_ok else sc.syscall_err_alloc;
                     }
-                    wait_status = sc.syscall_err_not_ready;
-                } else if (!capacity_failed and !futexHasPreparedFree()) {
-                    unlockFutexUserAddressSpace(h, proc);
-                    futex_waiters_lock.unlock();
-                    capacity_failed = !growFutexStorage(h);
-                    continue;
-                } else if (capacity_failed) {
-                    wait_status = sc.syscall_err_alloc;
-                } else if (Ops.reserveCurrentWaitToken(caller_generation)) |token| {
-                    const registration_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
-                    caller_token = token;
-                    registered = recordFutexWaiterWithTokenCheckLocked(Ops.waitTokenIsCurrent, proc, caller_id, caller_generation, wait_va, token);
-                    if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_registration, registration_stage);
-                    wait_status = if (registered) sc.syscall_ok else sc.syscall_err_alloc;
-                }
+                } else if (mode == .vma) wait_status = sc.syscall_err_map;
             }
-            unlockFutexUserAddressSpace(h, proc);
         }
+        if (address_locked) unlockFutexUserAddressSpace(h, proc);
         break;
     }
     if (comptime perf.enabled) {
@@ -1340,7 +1570,7 @@ fn futexWakeWaitWithOps(comptime Ops: type, h: anytype, proc: kernel.PrincipalId
     perf.runtimeElapsed(.futex_wake_wait, .claim_cycles, registration_start);
     // Wait-side failure must not suppress a valid outbound wake, nor invite a
     // retry of this compound operation. Wake0 is a successful outbound step.
-    const peer = wakeWaitPeerLocked(Ops, proc, wake_va, frame, caller_id, caller_generation, caller_token, registered, timeout_ticks, resume_rax, wait_uninterruptible);
+    const peer = wakeWaitKeyPeerLocked(Ops, proc, wake_key, frame, caller_id, caller_generation, caller_token, registered, deadline, resume_rax, wait_uninterruptible);
     futex_waiters_lock.unlock();
     if (peer.transfer) |installed| {
         // A transfer has saved the caller's result and may have replaced the
@@ -1365,7 +1595,9 @@ fn futexWakeWaitWithOps(comptime Ops: type, h: anytype, proc: kernel.PrincipalId
     const timer_park_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     lock_profile.parkBegin();
     defer lock_profile.parkEnd();
-    if (h.block_current_thread_for_event(frame, true, wait_uninterruptible, caller_token, timeout_ticks, resume_rax, h.before_current_thread_leave)) return frame.rax;
+    // Like direct transfer, the fallback can return a replacement frame.
+    // The parked caller's waiter stays indexed until its token is retired.
+    if (h.block_current_thread_for_event(frame, true, wait_uninterruptible, caller_token, deadline, resume_rax, h.before_current_thread_leave)) return frame.rax;
     if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_timer_park, timer_park_stage);
     const cleanup_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     Ops.cancelCurrentWaitToken(caller_generation, caller_token);
@@ -1382,13 +1614,20 @@ fn futexWakeWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
 
 fn resetFutexTestStorage() void {
     futex_waiters.deinit();
+    _ = futex_retired.reclaim();
+    futex_waiters.return_queue = &futex_retired;
     @memset(&futex_thread_cache, .{});
     @memset(&futex_key_hints, .{});
     @memset(&futex_key_buckets, null);
+    @memset(&futex_owner_buckets, null);
     futex_test_key_visits = 0;
     futex_test_fail_growth = false;
     _ = futex_waiters.prepareFree(slot_storage.hostTestAllocator()) catch unreachable;
 }
+
+// These older queue fixtures publish synthetic tokens without scheduler
+// contexts. Their explicit oracle supplies liveness; production always uses T.
+fn testFutexTokenCurrent(_: kernel.PrincipalId, _: usize, _: u32, _: u64) bool { return true; }
 
 fn testFutexSlot(index: u32) *FutexWaiter {
     futex_waiters.prepareIndex(index, slot_storage.hostTestAllocator()) catch unreachable;
@@ -1402,12 +1641,15 @@ fn testFutexValue(index: u32) FutexWaiter {
         // A value snapshot must not recursively compare another live record.
         snapshot.key_prev = null;
         snapshot.key_next = null;
+        snapshot.owner_prev = null;
+        snapshot.owner_next = null;
         return snapshot;
     }
     return .{};
 }
 
 fn testSetFutexSlot(index: u32, value: FutexWaiter) void {
+    @import("../state/vm_reset.zig").registerNormal(futexQueuesEmptyQuiescent);
     // These fixtures need the same publication invariant as production:
     // a live slot without its hint makes the empty-key fast path lose wakes.
     if (futex_waiters.get(index)) |old| removeFutexKeyHint(old);
@@ -1445,8 +1687,8 @@ const WakeWaitProbe = struct {
     fn reset() TrapFrame {
         resetFutexTestStorage();
 
-        testSetFutexSlot(@intCast(1), .{ .active = true, .principal = owner, .thread_index = 9, .thread_generation = 17, .user_va = 0x1000, .wait_token = 55 });
-        testSetFutexSlot(@intCast(2), .{ .active = true, .principal = @enumFromInt(45), .thread_index = 99, .thread_generation = 18, .user_va = 0x1000, .wait_token = 56 });
+        testSetFutexSlot(@intCast(1), .{ .active = true, .principal = owner, .thread_index = 9, .thread_generation = 17, .key = privateFutexKey(owner, 0x1000), .wait_token = 55 });
+        testSetFutexSlot(@intCast(2), .{ .active = true, .principal = @enumFromInt(45), .thread_index = 99, .thread_generation = 18, .key = privateFutexKey(@enumFromInt(45), 0x1000), .wait_token = 56 });
         word = 0;
         copy_ok = true;
         generation = 7;
@@ -1546,13 +1788,13 @@ const WakeWaitProbe = struct {
         frame.rax = 0x9988;
         frame.rdx = 0xabcd;
     }
-    fn block(frame: *TrapFrame, mailbox: bool, _: bool, token: u64, _: u64, _: u64, callback: ?scheduler.BeforeCurrentThreadLeaveCallback) bool {
+    fn block(frame: *TrapFrame, mailbox: bool, _: bool, token: u64, _: scheduler.WaitDeadline, _: u64, callback: ?scheduler.BeforeCurrentThreadLeaveCallback) bool {
         std.debug.assert(futex_waiters_lock.value == 0 and mailbox and token == 101);
         blocks += 1;
         observed_count = frame.rdx;
         if (requeue_on_block) {
-            std.debug.assert(futexRequeueWithWake(wake, owner, 0x2000, 0, 1, 0x7000) == 1);
-            std.debug.assert(testFutexValue(@intCast(0)).user_va == 0x7000);
+            std.debug.assert(futexRequeueWithTokenCheck(wake, waitTokenIsCurrent, owner, 0x2000, 0, 1, 0x7000) == 1);
+            std.debug.assert(testFutexValue(@intCast(0)).key.private.va == 0x7000);
         }
         switch (block_mode) {
             .interrupt => return false,
@@ -1647,9 +1889,9 @@ test "futex wake wait frontend record exhaustion wakes once and cancels unpublis
     resetFutexTestStorage();
     defer resetFutexTestStorage();
     var frame = WakeWaitProbe.reset();
-    for (0..futex_waiters.capacity) |index| testSetFutexSlot(@intCast(index), .{ .active = true, .principal = WakeWaitProbe.owner, .thread_index = 10 + index, .thread_generation = 17, .user_va = 0x3000, .wait_token = 55 });
+    for (0..futex_waiters.capacity) |index| testSetFutexSlot(@intCast(index), .{ .active = true, .principal = WakeWaitProbe.owner, .thread_index = 10 + index, .thread_generation = 17, .key = privateFutexKey(WakeWaitProbe.owner, 0x3000), .wait_token = 55 });
     var first = testFutexValue(0);
-    first.user_va = frame.rdi;
+    first.key = privateFutexKey(first.principal, frame.rdi);
     testSetFutexSlot(0, first);
 
     futex_test_fail_growth = true;
@@ -1717,6 +1959,10 @@ test "futex wake wait frontend early completion fallback wake0 and stale peer pr
 }
 
 fn futexWakeOpWithWake(comptime wake: anytype, h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
+    return futexWakeOpMode(wake, h, proc, frame, .private_only);
+}
+fn futexWakeOpMode(comptime wake: anytype, h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame, mode: FutexMode) u64 {
+    defer _ = futex_retired.reclaim();
     const first = frame.rdi;
     const second = frame.rsi;
     if (first == 0 or second == 0 or ((first | second) & 3) != 0)
@@ -1741,12 +1987,27 @@ fn futexWakeOpWithWake(comptime wake: anytype, h: anytype, proc: kernel.Principa
         // selections also orders competing WAKE_OP and REQUEUE operations.
         futex_waiters_lock.lock();
         defer futex_waiters_lock.unlock();
-        if (scheduler.futexPiHasAddress(proc, first) or scheduler.futexPiHasAddress(proc, second))
-            return 0 -% sc.syscall_err_invalid;
-        const old = blk: {
+        var first_key: FutexKey = undefined;
+        var second_key: FutexKey = undefined;
+        // Private admission is the historical atomic backend contract, not
+        // canonical VMA authority. PI must win over mapping errors, and first
+        // is only an aligned queue address (it need not have a mapping).
+        if (mode == .private_only) {
+            first_key = privateFutexKey(proc, first);
+            second_key = privateFutexKey(proc, second);
+            if (futexKeyHasPi(first_key) or futexKeyHasPi(second_key)) return 0 -% sc.syscall_err_invalid;
+        }
+        const old = commit: {
             if (!lockFutexUserAddressSpace(h, proc)) return 0 -% sc.syscall_err_map;
             defer unlockFutexUserAddressSpace(h, proc);
-            break :blk atomic(proc, second, operation, operand) orelse return 0 -% sc.syscall_err_map;
+            if (mode == .vma) {
+                first_key = resolveFutexLocked(h, proc, first, mode, .key_only) catch return 0 -% sc.syscall_err_map;
+                second_key = resolveFutexLocked(h, proc, second, mode, .rmw_write) catch return 0 -% sc.syscall_err_map;
+                if (futexKeyHasPi(first_key) or futexKeyHasPi(second_key)) return 0 -% sc.syscall_err_invalid;
+            }
+            // F orders the single commit before both wake selections; A
+            // protects the resident PTE and is released before waking.
+            break :commit atomic(proc, second, operation, operand) orelse return 0 -% sc.syscall_err_map;
         };
         const signed_old: i32 = @bitCast(old);
         const signed_compare: i32 = @bitCast(compare_operand);
@@ -1758,10 +2019,15 @@ fn futexWakeOpWithWake(comptime wake: anytype, h: anytype, proc: kernel.Principa
             .signed_greater => signed_old > signed_compare,
             .signed_greater_equal => signed_old >= signed_compare,
         };
-        const first_count = futexWakeCollectLocked(wake, proc, first, frame.rdx);
-        // Equal keys are valid: phase two visits the still-queued remainder.
-        return first_count + if (condition) futexWakeCollectLocked(wake, proc, second, frame.r10) else @as(u64, 0);
+        return futexWakeOpKeysLocked(wake, first_key, second_key, frame.rdx, frame.r10, condition);
     }
+}
+
+// Both phases use the same owner-aware collector while F remains held.
+fn futexWakeOpKeysLocked(comptime wake: anytype, first: FutexKey, second: FutexKey, first_count: u64, second_count: u64, condition: bool) u64 {
+    const woke = futexWakeKeyCollectLocked(wake, first, first_count);
+    // Equal keys are valid: phase two visits the still-queued remainder.
+    return woke + if (condition) futexWakeKeyCollectLocked(wake, second, second_count) else @as(u64, 0);
 }
 
 fn futexWakeCollect(
@@ -1770,6 +2036,7 @@ fn futexWakeCollect(
     user_va: u64,
     max_count: u64,
 ) u64 {
+    defer _ = futex_retired.reclaim();
     const validation_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     if (user_va == 0 or (user_va & 0x3) != 0) {
         if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_validate, validation_stage);
@@ -1789,6 +2056,44 @@ fn futexWakeCollect(
     defer futex_waiters_lock.unlock();
     wake_trace.record(.futex_lock, user_va, 0, scheduler.currentThread());
     return futexWakeCollectLocked(wake, proc, user_va, max_count);
+}
+
+fn futexWakeMode(comptime wake: anytype, h: anytype, proc: kernel.PrincipalId, va: u64, count: u64, mode: FutexMode) u64 {
+    defer _ = futex_retired.reclaim();
+    if (mode == .private_only) return futexWakeCollect(wake, proc, va, count);
+    futex_waiters_lock.lock();
+    defer futex_waiters_lock.unlock();
+    if (!lockFutexUserAddressSpace(h, proc)) return 0 -% sc.syscall_err_map;
+    defer unlockFutexUserAddressSpace(h, proc);
+    const key = resolveFutexLocked(h, proc, va, mode, .key_only) catch return 0 -% sc.syscall_err_map;
+    if (futexKeyHasPi(key)) return 0 -% sc.syscall_err_invalid;
+    return futexWakeKeyCollectLocked(wake, key, count);
+}
+
+fn futexRequeueMode(comptime wake: anytype, h: anytype, proc: kernel.PrincipalId, source_va: u64, max_wake: u64, max_move: u64, target_va: u64, mode: FutexMode) u64 {
+    defer _ = futex_retired.reclaim();
+    if (mode == .private_only) {
+        // Both operands are key-only: an explicit private operation must not
+        // wait for A or consult mappings, including a valid unmapped key.
+        if (source_va == 0 or target_va == 0 or (source_va | target_va) & 3 != 0 or
+            !user_vm.validUserRange(source_va, 4) or !user_vm.validUserRange(target_va, 4))
+            return 0 -% sc.syscall_err_invalid;
+        const source = privateFutexKey(proc, source_va);
+        const target = privateFutexKey(proc, target_va);
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        if (futexKeyHasPi(source) or futexKeyHasPi(target)) return 0 -% sc.syscall_err_invalid;
+        return futexRequeueKeysWithTokenCheckLocked(wake, scheduler.waitTokenIsCurrent, source, max_wake, max_move, target);
+    }
+    futex_waiters_lock.lock();
+    defer futex_waiters_lock.unlock();
+    if (!lockFutexUserAddressSpace(h, proc)) return 0 -% sc.syscall_err_map;
+    defer unlockFutexUserAddressSpace(h, proc);
+    const source = resolveFutexLocked(h, proc, source_va, mode, .key_only) catch return 0 -% sc.syscall_err_map;
+    const target = resolveFutexLocked(h, proc, target_va, mode, .key_only) catch return 0 -% sc.syscall_err_map;
+    if (std.meta.activeTag(source) != std.meta.activeTag(target)) return 0 -% sc.syscall_err_invalid;
+    if (futexKeyHasPi(source) or futexKeyHasPi(target)) return 0 -% sc.syscall_err_invalid;
+    return futexRequeueKeysWithTokenCheckLocked(wake, scheduler.waitTokenIsCurrent, source, max_wake, max_move, target);
 }
 
 const WakeOpProbe = struct {
@@ -1839,11 +2144,13 @@ const WakeOpProbe = struct {
         resetFutexTestStorage();
         word = 0xfffffffe;
         expected_word = 1;
-        updates = 0; wakes = 0; copy_ok = true; mapping_ok = true; as_locked = false;
-        descriptor = .{ .operation = @intFromEnum(runtime_abi.FutexAtomicOperation.add), .operand = 3,
-            .comparison = @intFromEnum(runtime_abi.FutexComparison.not_equal), .compare_operand = 0 };
-        for (0..4) |i| testSetFutexSlot(@intCast(i), .{ .active = true, .principal = owner,
-            .thread_index = i + 1, .thread_generation = 1, .user_va = if (i < 2) 0x1000 else 0x2000, .wait_token = i + 1 });
+        updates = 0;
+        wakes = 0;
+        copy_ok = true;
+        mapping_ok = true;
+        as_locked = false;
+        descriptor = .{ .operation = @intFromEnum(runtime_abi.FutexAtomicOperation.add), .operand = 3, .comparison = @intFromEnum(runtime_abi.FutexComparison.not_equal), .compare_operand = 0 };
+        for (0..4) |i| testSetFutexSlot(@intCast(i), .{ .active = true, .principal = owner, .thread_index = i + 1, .thread_generation = 1, .key = privateFutexKey(owner, if (i < 2) 0x1000 else 0x2000), .wait_token = i + 1 });
         var frame = std.mem.zeroes(TrapFrame);
         frame.rdi = 0x1000; frame.rsi = 0x2000; frame.rdx = 1; frame.r10 = 1; frame.r8 = 0x3000;
         return frame;
@@ -1879,9 +2186,9 @@ test "futex wake op validates snapshot and orders word update with both wake pha
         try std.testing.expectEqual(@as(u64, if (condition) 2 else 1), WakeOpProbe.run(&frame));
     }
     var frame = WakeOpProbe.reset();
-    frame.rsi = frame.rdi; frame.r10 = 2;
-    testSetFutexSlot(2, .{ .active = true, .principal = WakeOpProbe.owner, .thread_index = 3,
-        .thread_generation = 1, .user_va = frame.rdi, .wait_token = 3 });
+    frame.rsi = frame.rdi;
+    frame.r10 = 2;
+    testSetFutexSlot(2, .{ .active = true, .principal = WakeOpProbe.owner, .thread_index = 3, .thread_generation = 1, .key = privateFutexKey(WakeOpProbe.owner, frame.rdi), .wait_token = 3 });
     try std.testing.expectEqual(@as(u64, 3), WakeOpProbe.run(&frame));
     frame = WakeOpProbe.reset(); frame.rdx = 0; frame.r10 = 0;
     try std.testing.expectEqual(@as(u64, 0), WakeOpProbe.run(&frame));
@@ -1921,8 +2228,13 @@ fn futexWakeCollectLocked(
     // The public collector preserves its existing valid-key count=0 fast exit.
     if (scheduler.futexPiHasAddress(proc, user_va)) return 0 -% sc.syscall_err_invalid;
     if (max_count == 0) return 0;
+    return futexWakeKeyCollectLocked(wake, privateFutexKey(proc, user_va), max_count);
+}
+
+fn futexWakeKeyCollectLocked(comptime wake: anytype, key: FutexKey, max_count: u64) u64 {
+    if (max_count == 0) return 0;
     const hint_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
-    const empty = futexKeyKnownEmpty(proc, user_va);
+    const empty = futexKeyKnownEmpty(key);
     if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_hint, hint_stage);
     if (empty) {
         // This second stage is an outcome count. Its inclusive time overlaps
@@ -1936,23 +2248,25 @@ fn futexWakeCollectLocked(
     const scan_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     defer if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_scan, scan_stage);
     var woke: u64 = 0;
-    var iterator = futexKeyIterator(proc, user_va);
+    var iterator = futexKeyIterator(key);
     while (iterator.next()) |waiter| {
         const thread_index = waiter.thread_index;
         const thread_generation = waiter.thread_generation;
         const wait_token = waiter.wait_token;
         const wake_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
+        // The key selects the word; only the waiter owns the scheduler token.
+        // Using the waker principal would lose cross-principal shared wakes.
         const wake_result = wake(
             thread_index,
             thread_generation,
-            proc,
+            waiter.principal,
             wait_token,
             sc.syscall_ok,
         );
         if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_wake_dispatch, wake_stage);
         switch (wake_result) {
             .woke => {
-                wake_trace.record(.futex_wake_claim, user_va, wait_token, thread_index);
+                wake_trace.record(.futex_wake_claim, key.traceAddress(), wait_token, thread_index);
                 // Keep the exact record under F through publication and
                 // retirement: a remote waiter may already run, but cannot
                 // register/recycle this slot until F is released (F -> T).
@@ -2002,10 +2316,10 @@ test "futex plain collector preserves failed publication and retires exact token
     defer resetFutexTestStorage();
     resetFutexTestStorage();
     const owner: kernel.PrincipalId = @enumFromInt(7);
-    testSetFutexSlot(@intCast(0), .{ .active = true, .principal = @enumFromInt(8), .user_va = 0x1000, .wait_token = 2 });
-    testSetFutexSlot(@intCast(1), .{ .active = true, .principal = owner, .user_va = 0x2000, .wait_token = 2 });
-    testSetFutexSlot(@intCast(2), .{ .active = true, .principal = owner, .user_va = 0x1000, .wait_token = 1 });
-    testSetFutexSlot(@intCast(3), .{ .active = true, .principal = owner, .thread_index = 5, .thread_generation = 17, .user_va = 0x1000, .wait_token = 2 });
+    testSetFutexSlot(@intCast(0), .{ .active = true, .principal = @enumFromInt(8), .key = privateFutexKey(@enumFromInt(8), 0x1000), .wait_token = 2 });
+    testSetFutexSlot(@intCast(1), .{ .active = true, .principal = owner, .key = privateFutexKey(owner, 0x2000), .wait_token = 2 });
+    testSetFutexSlot(@intCast(2), .{ .active = true, .principal = owner, .key = privateFutexKey(owner, 0x1000), .wait_token = 1 });
+    testSetFutexSlot(@intCast(3), .{ .active = true, .principal = owner, .thread_index = 5, .thread_generation = 17, .key = privateFutexKey(owner, 0x1000), .wait_token = 2 });
 
     const pending = testFutexValue(@intCast(3));
     Probe.calls = 0;
@@ -2093,7 +2407,7 @@ test "futex known-empty hint cannot skip a registered wake" {
     defer resetFutexTestStorage();
     const owner: kernel.PrincipalId = @enumFromInt(72);
     try std.testing.expect(recordFutexWaiterWithTokenCheckLocked(Probe.current, owner, 6, 2, 0x5000, 91));
-    try std.testing.expect(!futexKeyKnownEmpty(owner, 0x5000));
+    try std.testing.expect(!futexKeyKnownEmpty(privateFutexKey(owner, 0x5000)));
     try std.testing.expectEqual(@as(u64, 1), futexWakeCollect(Probe.wake, owner, 0x5000, 1));
 }
 
@@ -2113,13 +2427,10 @@ test "futex key index visits only its bucket and wakes in slot order" {
     // Insert in reverse order to prove selection follows the old directory
     // iterator's slot order, not registration order.
     for ([_]u32{ 401, 301, 201, 101 }) |index|
-        testSetFutexSlot(index, .{ .active = true, .principal = owner,
-            .thread_index = index, .user_va = 0x8000, .wait_token = index });
+        testSetFutexSlot(index, .{ .active = true, .principal = owner, .thread_index = index, .key = privateFutexKey(owner, 0x8000), .wait_token = index });
     for (0..512) |i| {
         if (i == 101 or i == 201 or i == 301 or i == 401) continue;
-        testSetFutexSlot(@intCast(i), .{ .active = true, .principal = owner,
-            .thread_index = i + 1000, .user_va = 0x10000 + @as(u64, @intCast(i)) * 4,
-            .wait_token = i + 1000 });
+        testSetFutexSlot(@intCast(i), .{ .active = true, .principal = owner, .thread_index = i + 1000, .key = privateFutexKey(owner, 0x10000 + @as(u64, @intCast(i)) * 4), .wait_token = i + 1000 });
     }
     futex_test_key_visits = 0;
     Probe.count = 0;
@@ -2133,6 +2444,7 @@ test "futex concurrent registration and removal retain exact key membership" {
     const Worker = struct {
         fn current(_: kernel.PrincipalId, _: usize, _: u32, _: u64) bool { return true; }
         fn run(thread: usize) void {
+            if (comptime lock_diagnostics.enabled) @import("root").setTestLockDiagnosticsCpu(thread);
             const owner: kernel.PrincipalId = @enumFromInt(74);
             const key = 0x20000 + @as(u64, @intCast(thread)) * 4;
             for (0..128) |round| {
@@ -2148,15 +2460,14 @@ test "futex concurrent registration and removal retain exact key membership" {
     defer resetFutexTestStorage();
     // Keep the prepared body alive while workers repeatedly retire their
     // records; otherwise this fixture would require unrelated PMM growth.
-    testSetFutexSlot(0, .{ .active = true, .principal = @enumFromInt(75),
-        .thread_index = 100, .user_va = 0x30000, .wait_token = 1 });
-    var workers: [4]std.Thread = undefined;
+    testSetFutexSlot(0, .{ .active = true, .principal = @enumFromInt(75), .thread_index = 100, .key = privateFutexKey(@enumFromInt(75), 0x30000), .wait_token = 1 });
+    var workers: [if (lock_diagnostics.enabled) @min(4, @import("root").kernel_lock_cpu_count) else 4]std.Thread = undefined;
     for (&workers, 0..) |*worker, i| worker.* = try std.Thread.spawn(.{}, Worker.run, .{i});
     for (&workers) |*worker| worker.join();
     for (0..4) |i| {
         const key = 0x20000 + @as(u64, @intCast(i)) * 4;
-        try std.testing.expect(futexKeyKnownEmpty(@enumFromInt(74), key));
-        var iterator = futexKeyIterator(@enumFromInt(74), key);
+        try std.testing.expect(futexKeyKnownEmpty(privateFutexKey(@enumFromInt(74), key)));
+        var iterator = futexKeyIterator(privateFutexKey(@enumFromInt(74), key));
         try std.testing.expect(iterator.next() == null);
     }
 }
@@ -2185,14 +2496,14 @@ test "futex active extent requeue and wake all preserve failed publication" {
     }
     Probe.calls = 0;
     Probe.fail = true;
-    try std.testing.expectEqual(@as(u64, 8), futexRequeueWithWake(Probe.wake, owner, 0x1000, 2, 6, 0x2000));
+    try std.testing.expectEqual(@as(u64, 8), futexRequeueWithTokenCheck(Probe.wake, testFutexTokenCurrent, owner, 0x1000, 2, 6, 0x2000));
     try std.testing.expectEqual(@as(usize, 2), Probe.calls);
     try std.testing.expectEqual(@as(u64, 0), futexWakeCollect(Probe.wake, owner, 0x1000, runtime_abi.futex_wake_all));
     clearFutexWaiter(owner, 6, 3, 7);
     try std.testing.expectEqual(@as(u64, 4), futexWakeCollect(Probe.wake, owner, 0x2000, runtime_abi.futex_wake_all));
     try std.testing.expect(testFutexValue(@intCast(7)).active);
     Probe.fail = false;
-    try std.testing.expectEqual(@as(u64, 1), futexRequeueWithWake(Probe.wake, owner, 0x2000, 1, 0, 0x3000));
+    try std.testing.expectEqual(@as(u64, 1), futexRequeueWithTokenCheck(Probe.wake, testFutexTokenCurrent, owner, 0x2000, 1, 0, 0x3000));
     // Capture a nonempty slice, then retire every record while its bound shrinks.
     for (0..8) |thread| {
         if (!futexHasPreparedFree()) try std.testing.expect(growFutexStorage(.{}));
@@ -2220,14 +2531,19 @@ fn futexRequeue(
     return futexRequeueWithWake(scheduler.wakeIfWaitingTokenGenerationWithRax, proc, source_va, max_wake, max_requeue, target_va);
 }
 
-fn futexRequeueWithWake(
+fn futexRequeueWithWake(comptime wake: anytype, proc: kernel.PrincipalId, source_va: u64, max_wake: u64, max_requeue: u64, target_va: u64) u64 {
+    return futexRequeueWithTokenCheck(wake, scheduler.waitTokenIsCurrent, proc, source_va, max_wake, max_requeue, target_va);
+}
+fn futexRequeueWithTokenCheck(
     comptime wake: anytype,
+    comptime is_current: anytype,
     proc: kernel.PrincipalId,
     source_va: u64,
     max_wake: u64,
     max_requeue: u64,
     target_va: u64,
 ) u64 {
+    defer _ = futex_retired.reclaim();
     const validation_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     if (source_va == 0 or target_va == 0 or
         (source_va & 0x3) != 0 or (target_va & 0x3) != 0 or
@@ -2247,10 +2563,18 @@ fn futexRequeueWithWake(
     futex_waiters_lock.lock();
     if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_lock, lock_stage);
     defer futex_waiters_lock.unlock();
-    const hint_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     if (scheduler.futexPiHasAddress(proc, source_va) or scheduler.futexPiHasAddress(proc, target_va))
         return 0 -% sc.syscall_err_invalid;
-    const empty = futexKeyKnownEmpty(proc, source_va);
+    return futexRequeueKeysWithTokenCheckLocked(wake, is_current, privateFutexKey(proc, source_va), max_wake, max_requeue, privateFutexKey(proc, target_va));
+}
+
+// F serializes selection and migration; completion ownership never migrates.
+fn futexRequeueKeysLocked(comptime wake: anytype, source: FutexKey, max_wake: u64, max_requeue: u64, target: FutexKey) u64 {
+    return futexRequeueKeysWithTokenCheckLocked(wake, scheduler.waitTokenIsCurrent, source, max_wake, max_requeue, target);
+}
+fn futexRequeueKeysWithTokenCheckLocked(comptime wake: anytype, comptime is_current: anytype, source: FutexKey, max_wake: u64, max_requeue: u64, target: FutexKey) u64 {
+    const hint_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
+    const empty = futexKeyKnownEmpty(source);
     if (comptime lock_profile.enabled) lock_profile.stageEnd(.futex_hint, hint_stage);
     if (empty) return 0;
     const scan_stage = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
@@ -2258,13 +2582,13 @@ fn futexRequeueWithWake(
 
     var woke: u64 = 0;
     var requeued: u64 = 0;
-    var iterator = futexKeyIterator(proc, source_va);
+    var iterator = futexKeyIterator(source);
     while (iterator.next()) |waiter| {
         if (woke < max_wake) {
             switch (wake(
                 waiter.thread_index,
                 waiter.thread_generation,
-                proc,
+                waiter.principal,
                 waiter.wait_token,
                 sc.syscall_ok,
             )) {
@@ -2278,8 +2602,16 @@ fn futexRequeueWithWake(
             continue;
         }
         if (requeued < max_requeue) {
+            if (!is_current(waiter.principal, waiter.thread_index, waiter.thread_generation, waiter.wait_token)) {
+                retireFutexWaiterLocked(waiter);
+                continue;
+            }
+            if (source.eql(target)) {
+                requeued += 1;
+                continue;
+            }
             removeFutexKeyHint(waiter);
-            waiter.user_va = target_va;
+            waiter.key = target;
             addFutexKeyHint(waiter);
             requeued += 1;
         }
@@ -2289,10 +2621,33 @@ fn futexRequeueWithWake(
 }
 
 pub fn clearTidAndWake(h: anytype, proc: kernel.PrincipalId, user_va: u64) void {
-    if (user_va == 0 or (user_va & 0x3) != 0) return;
+    if (user_va == 0 or (user_va & 3) != 0) return;
+    // THREAD_EXIT has no write preflight. Copyout must resolve write faults
+    // and fork COW before wake, including write-only VMAs. PI guards belong
+    // to wake admission and must never suppress the old zero side effect.
     const zero = [_]u8{ 0, 0, 0, 0 };
-    if (!h.copy_bytes_to_user_va(proc, user_va, zero[0..])) return;
+    if (!h.copy_bytes_to_user_va(proc, user_va, &zero)) return;
     _ = futexWake(proc, user_va, 1);
+}
+fn clearTidAndWakeMode(h: anytype, proc: kernel.PrincipalId, user_va: u64, mode: FutexMode) void {
+    if (mode == .private_only) return clearTidAndWake(h, proc, user_va);
+    if (user_va == 0 or user_va & 3 != 0) return;
+    // Fault/COW preparation can allocate or rendezvous: it must precede F.
+    // Preparation grants no lasting authority; revalidate under F -> A below.
+    const populate = h.populate_user_range orelse return;
+    if (populate(proc, user_va, 4, true) != .resident) return;
+    const H = if (@typeInfo(@TypeOf(h)) == .pointer) @typeInfo(@TypeOf(h)).pointer.child else @TypeOf(h);
+    if (comptime @hasField(H, "resident_atomic_user_u32_with_address_space_locked")) {
+        const atomic = h.resident_atomic_user_u32_with_address_space_locked orelse return;
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        if (!lockFutexUserAddressSpace(h, proc)) return;
+        defer unlockFutexUserAddressSpace(h, proc);
+        const key = resolveFutexLocked(h, proc, user_va, mode, .rmw_write) catch return;
+        if (futexKeyHasPi(key)) return;
+        _ = atomic(proc, user_va, .set, 0) orelse return;
+        _ = futexWakeKeyCollectLocked(scheduler.wakeIfWaitingTokenGenerationWithRax, key, 1);
+    }
 }
 
 fn getRandom(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
@@ -2379,6 +2734,7 @@ test "lock ordering futex actual lock constrains IPI waiting" {
 test "contended futex lock acknowledges a pending IPI before its owner releases" {
     const Worker = struct {
         fn run(lock_state: *FutexSpinLock) void {
+            if (comptime lock_diagnostics.enabled) @import("root").setTestLockDiagnosticsCpu(1);
             lock_state.lock();
             lock_state.unlock();
         }
@@ -2415,6 +2771,8 @@ test "uninterruptible wait invalid futex flags have no outbound or copy side eff
 // Host tests enter the actual frontend without compiling unrelated dispatch arms.
 pub const WaitTestSupport = if (@import("builtin").is_test) struct {
     pub const wait = futexWait;
+    pub const wake = futexWake;
+    pub const sleep = nanosleep;
     pub fn wakeWait(h: anytype, p: kernel.PrincipalId, f: *TrapFrame) u64 {
         return futexWakeWaitWithOps(WakeWaitScheduler, h, p, f);
     }
@@ -2427,9 +2785,11 @@ pub const WaitTestSupport = if (@import("builtin").is_test) struct {
 // futex domains enter the production functions under the real F/T locks.
 pub const PiFrontendTestSupport = if (@import("builtin").is_test) struct {
     pub const attempt = futexPiAttempt;
+    pub const pi = futexPi;
     pub const wake = futexWakeCollect;
     pub const requeue = futexRequeueWithWake;
     pub const normal = testSetFutexSlot;
+    pub const privateKey = privateFutexKey;
     pub const normalValue = testFutexValue;
     pub const reset = resetFutexTestStorage;
     pub fn locked() bool {
@@ -2467,9 +2827,9 @@ test "futex plain WAKE dispatch preserves running caller and completes exact tok
         try Fixture.secondPeer();
         const owner = scheduler.currentPrincipal();
         // A stale token before two valid records must not count as a wake.
-        testSetFutexSlot(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 16, .user_va = 0x1000, .wait_token = 99 });
-        testSetFutexSlot(1, .{ .active = true, .principal = owner, .thread_index = 5, .thread_generation = 17, .user_va = 0x1000, .wait_token = 11 });
-        testSetFutexSlot(2, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .user_va = 0x1000, .wait_token = 12 });
+        testSetFutexSlot(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 16, .key = privateFutexKey(owner, 0x1000), .wait_token = 99 });
+        testSetFutexSlot(1, .{ .active = true, .principal = owner, .thread_index = 5, .thread_generation = 17, .key = privateFutexKey(owner, 0x1000), .wait_token = 11 });
+        testSetFutexSlot(2, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .key = privateFutexKey(owner, 0x1000), .wait_token = 12 });
         var frame = std.mem.zeroes(TrapFrame);
         frame.rax = sc.syscall_futex_wake; frame.rdi = 0x1000; frame.rsi = count;
         frame.rip = 0x5555; frame.rsp = 0x7777; frame.rbx = 0x1234;
@@ -2514,7 +2874,7 @@ test "futex plain WAKE dispatch PI address count and invalid key contract" {
     const old_word = Fixture.word;
     const caller = scheduler.currentThread();
     const context = scheduler.threadContext(caller).?.*;
-    testSetFutexSlot(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .user_va = address, .wait_token = 88 });
+    testSetFutexSlot(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .key = privateFutexKey(owner, address), .wait_token = 88 });
     var h: @import("../syscalls.zig").Hooks = undefined;
     h.before_current_thread_leave = null;
     var state: kernel.KernelState = undefined;
@@ -2535,4 +2895,380 @@ test "futex plain WAKE dispatch PI address count and invalid key contract" {
         frame.rax = sc.syscall_futex_wake; frame.rdi = bad; frame.rsi = count;
         try std.testing.expectEqual(@as(?u64, sc.syscall_err_invalid), dispatch(h, &state, owner, &frame));
     };
+}
+
+// Host-only construction never resolves a mapping or exposes a shared syscall.
+const S1FutexProbe = if (@import("builtin").is_test) struct {
+    var calls: usize = 0;
+    var transfers: usize = 0;
+    var bad_owner: bool = false;
+
+    fn shared(index: u32, generation: u32, offset: u64) FutexKey {
+        return .{ .shared = .{ .vmo_index = index, .generation = generation, .offset_bytes = offset } };
+    }
+    fn owner(token: u64) kernel.PrincipalId {
+        return @enumFromInt(41 + token % 2);
+    }
+    fn current(_: kernel.PrincipalId, _: usize, _: u32, _: u64) bool {
+        return true;
+    }
+    fn wake(id: usize, generation: u32, principal: kernel.PrincipalId, token: u64, result: u64) scheduler.KeyedWakeResult {
+        std.debug.assert(futex_waiters_lock.value == 1 and result == sc.syscall_ok);
+        calls += 1;
+        if (principal != owner(token) or id != token or generation != 17) {
+            bad_owner = true;
+            return .stale;
+        }
+        return .woke;
+    }
+    fn tryTransfer(_: *TrapFrame, _: anytype) ?bool {
+        transfers += 1;
+        return null;
+    }
+    fn reset() void {
+        resetFutexTestStorage();
+        calls = 0;
+        transfers = 0;
+        bad_owner = false;
+    }
+    fn record(key: FutexKey, token: u64) !void {
+        if (!futexHasPreparedFree()) try std.testing.expect(growFutexStorage(.{}));
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        try std.testing.expect(recordFutexKeyWithTokenCheckLocked(current, owner(token), @intCast(token), 17, key, token));
+    }
+    fn collect(key: FutexKey, count: u64) u64 {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        return futexWakeKeyCollectLocked(wake, key, count);
+    }
+    fn requeue(source: FutexKey, wake_count: u64, move_count: u64, target: FutexKey) u64 {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        return futexRequeueKeysWithTokenCheckLocked(wake, testFutexTokenCurrent, source, wake_count, move_count, target);
+    }
+} else struct {};
+
+test "futex S1 full equality distinguishes every field despite real bucket and hint collisions" {
+    const P = S1FutexProbe;
+    // Search deterministic pairs differing in exactly the field under test.
+    // No fixed hash or fake index is used: both hints and buckets are real.
+    for (0..7) |field| {
+        P.reset();
+        defer resetFutexTestStorage();
+        var found = false;
+        for (1..200_000) |candidate| {
+            const n: u32 = @intCast(candidate);
+            const a = if (field >= 5) privateFutexKey(@enumFromInt(41), @as(u64, n) * 4096) else P.shared(n, 9, 0x1200);
+            const b = switch (field) {
+                0 => P.shared(n, 10, 0x1200), // slot generation
+                1 => P.shared(n, 9, 0x1204), // adjacent word, page-low byte offset
+                2 => P.shared(n, 9, 0x2200), // upper offset
+                3 => P.shared(n + 1, 9, 0x1200), // VMO slot
+                4 => privateFutexKey(@enumFromInt(n), 0x1200), // tag
+                5 => privateFutexKey(@enumFromInt(42), @as(u64, n) * 4096),
+                else => privateFutexKey(@enumFromInt(41), @as(u64, n) * 4096 + 4),
+            };
+            if (futexKeyBucket(a) != futexKeyBucket(b)) continue;
+            found = true;
+            try std.testing.expect(futexKeyHint(a) == futexKeyHint(b));
+            try std.testing.expect(futexKeyHash(a) != futexKeyHash(b));
+            try P.record(a, 1);
+            // Single-record hint must use full equality, then a conflicted
+            // hint must force bucket equality for the same pair.
+            try std.testing.expect(futexKeyKnownEmpty(b));
+            try P.record(b, 2);
+            try std.testing.expect(futexKeyHint(a).conflicted);
+            try std.testing.expectEqual(@as(u64, 1), P.collect(a, runtime_abi.futex_wake_all));
+            try std.testing.expectEqual(@as(u64, 1), P.collect(b, runtime_abi.futex_wake_all));
+            try std.testing.expect(!P.bad_owner);
+            break;
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "futex S1 shared cross-principal owners and counts zero one MAX beyond 1024" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const key = P.shared(71, 8, 0x104);
+    const count = 1057;
+    for (1..count + 1) |token| try P.record(key, token);
+    try std.testing.expectEqual(@as(usize, count), futex_waiters.live);
+    try std.testing.expectEqual(@as(u64, 0), P.collect(key, 0));
+    try std.testing.expectEqual(@as(usize, 0), P.calls);
+    try std.testing.expectEqual(@as(u64, 1), P.collect(key, 1));
+    try std.testing.expectEqual(@as(u64, count - 1), P.collect(key, runtime_abi.futex_wake_all));
+    try std.testing.expectEqual(@as(usize, count), P.calls);
+    try std.testing.expect(!P.bad_owner);
+    try std.testing.expect(futexKeyKnownEmpty(key));
+}
+
+test "futex S1 private key cannot reach another principal at identical VA" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const key = privateFutexKey(P.owner(1), 0x3000);
+    try P.record(key, 1);
+    // Enter the existing private collector with the other principal.
+    try std.testing.expectEqual(@as(u64, 0), futexWakeCollect(P.wake, P.owner(2), 0x3000, runtime_abi.futex_wake_all));
+    try std.testing.expectEqual(@as(usize, 0), P.calls);
+    try std.testing.expectEqual(@as(u64, 1), futexWakeCollect(P.wake, P.owner(1), 0x3000, 1));
+}
+
+test "futex S1 requeue preserves owner and cleanup follows token after key migration" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const source = P.shared(93, 1, 0);
+    const target = P.shared(93, 1, 4);
+    for (1..5) |token| try P.record(source, token);
+    try std.testing.expectEqual(@as(u64, 4), P.requeue(source, 1, 3, target));
+    // Wrong token/generation/principal must leave the moved owner intact.
+    clearFutexWaiter(P.owner(2), 2, 17, 999);
+    clearFutexWaiter(P.owner(2), 2, 18, 2);
+    clearFutexWaiter(P.owner(1), 2, 17, 2);
+    try std.testing.expectEqual(@as(u64, 0), P.collect(source, runtime_abi.futex_wake_all));
+    clearFutexWaiter(P.owner(2), 2, 17, 2);
+    try std.testing.expectEqual(@as(u64, 2), P.collect(target, runtime_abi.futex_wake_all));
+    try std.testing.expectEqual(@as(usize, 3), P.calls);
+    try std.testing.expect(!P.bad_owner);
+    try std.testing.expect(futexKeyKnownEmpty(target));
+}
+
+test "futex S1 slot reuse replaces shared key generation and owner token" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const old = P.shared(88, 6, 0x800);
+    const new = P.shared(88, 7, 0x800);
+    try P.record(old, 1);
+    try std.testing.expectEqual(@as(u64, 1), P.collect(old, 1));
+    const retained = futex_thread_cache[1].waiter.?;
+    // Reuse the retained slot for the same owner with a new token/generation.
+    futex_waiters_lock.lock();
+    const recorded = recordFutexKeyWithTokenCheckLocked(P.current, P.owner(1), 1, 18, new, 99);
+    futex_waiters_lock.unlock();
+    try std.testing.expect(recorded);
+    try std.testing.expect(futex_thread_cache[1].waiter.? == retained);
+    clearFutexWaiter(P.owner(1), 1, 17, 1);
+    try std.testing.expectEqual(@as(u64, 0), P.collect(old, runtime_abi.futex_wake_all));
+    try std.testing.expect(retained.active and retained.key.eql(new));
+    clearFutexWaiter(P.owner(1), 1, 18, 99);
+    try std.testing.expect(futexKeyKnownEmpty(new));
+}
+
+test "futex S1 WAKE_OP two-phase selection wakes shared waiter principals" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const first = P.shared(8, 2, 0);
+    const second = P.shared(8, 2, 4);
+    try P.record(first, 1);
+    try P.record(second, 2);
+    try P.record(second, 3);
+    futex_waiters_lock.lock();
+    const count = futexWakeOpKeysLocked(P.wake, first, second, 1, runtime_abi.futex_wake_all, true);
+    futex_waiters_lock.unlock();
+    try std.testing.expectEqual(@as(u64, 3), count);
+    try std.testing.expect(!P.bad_owner);
+    // Same-key phase two consumes only the remaining record.
+    try P.record(first, 1);
+    try P.record(first, 2);
+    futex_waiters_lock.lock();
+    const same = futexWakeOpKeysLocked(P.wake, first, first, 1, 1, true);
+    futex_waiters_lock.unlock();
+    try std.testing.expectEqual(@as(u64, 2), same);
+}
+
+test "futex S1 WAKE_WAIT shared peer uses waiter owner without cross-principal transfer" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const key = P.shared(22, 3, 0x18);
+    try P.record(key, 1);
+    var frame: TrapFrame = std.mem.zeroes(TrapFrame);
+    futex_waiters_lock.lock();
+    // Numeric id/generation/token match the caller, but principal differs.
+    const peer = wakeWaitKeyPeerLocked(P, @enumFromInt(44), key, &frame, 1, 17, 1, true, .forever, sc.syscall_ok, false);
+    futex_waiters_lock.unlock();
+    try std.testing.expectEqual(@as(u64, 1), peer.count);
+    try std.testing.expect(peer.transfer == null and !peer.failed);
+    try std.testing.expectEqual(@as(usize, 0), P.transfers);
+    try std.testing.expectEqual(@as(usize, 1), P.calls);
+    try std.testing.expect(!P.bad_owner);
+}
+
+test "futex S1 same-bucket requeue visits each source once for zero one MAX" {
+    const P = S1FutexProbe;
+    P.reset();
+    defer resetFutexTestStorage();
+    const source = P.shared(1, 3, 0x200);
+    var target = source;
+    for (2..200_000) |index| {
+        const candidate = P.shared(@intCast(index), 3, 0x200);
+        if (futexKeyBucket(source) == futexKeyBucket(candidate)) {
+            target = candidate;
+            break;
+        }
+    }
+    try std.testing.expect(!source.eql(target));
+    for (1..7) |token| try P.record(source, token);
+    try std.testing.expectEqual(@as(u64, 0), P.requeue(source, 0, 0, target));
+    try std.testing.expectEqual(@as(u64, 2), P.requeue(source, 1, 1, target));
+    clearFutexWaiter(P.owner(2), 2, 17, 2);
+    try std.testing.expectEqual(@as(u64, 4), P.requeue(source, 0, runtime_abi.futex_wake_all, target));
+    try std.testing.expectEqual(@as(u64, 0), P.collect(source, runtime_abi.futex_wake_all));
+    try std.testing.expectEqual(@as(u64, 4), P.collect(target, runtime_abi.futex_wake_all));
+    try std.testing.expectEqual(@as(usize, 5), P.calls);
+    try std.testing.expect(!P.bad_owner);
+}
+
+// Admission is stopped by the reset coordinator. Inspect real indices/hints,
+// including inactive cache pointers, before losing VMO slot generations.
+fn futexQueuesEmptyQuiescent() bool {
+    if (@atomicLoad(u8, &futex_waiters_lock.value, .acquire) != 0) return false;
+    if (futex_waiters.live != 0 or futex_growth_inflight != 0) return false;
+    for (futex_key_buckets) |bucket| if (bucket != null) return false;
+    for (futex_owner_buckets) |bucket| if (bucket != null) return false;
+    for (futex_key_hints) |hint| if (hint.count != 0) return false;
+    for (futex_thread_cache) |cached| if (cached.waiter != null) return false;
+    return true;
+}
+
+pub const CanonicalTestSupport = if (@import("builtin").is_test) struct {
+    pub fn resolverCalls() usize { return test_resolver_calls; }
+    pub fn seedPrivate(owner: kernel.PrincipalId, va: u64, id: usize) void {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        testSetFutexSlot(@intCast(id), .{ .active = true, .principal = owner, .thread_index = id + 1, .thread_generation = 17, .key = privateFutexKey(owner, va), .wait_token = id + 1 });
+    }
+    pub const publicWakeOp = futexWakeOpWithWake;
+    pub const publicWait = futexWait;
+    pub const publicWakeWait = futexWakeWait;
+    pub const prepare = growFutexStorage;
+    pub fn setGrowthFailure(fail: bool) void { futex_test_fail_growth = fail; }
+    pub const wait = futexWaitMode;
+    pub const wake = futexWakeMode;
+    pub const requeue = futexRequeueMode;
+    pub const wakeOp = futexWakeOpMode;
+    pub fn wakeWait(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame, mode: FutexMode, failure: ?u64) u64 {
+        return futexWakeWaitMode(WakeWaitScheduler, h, proc, frame, mode, failure);
+    }
+    pub const clearTid = clearTidAndWakeMode;
+    pub const reset = resetFutexTestStorage;
+    pub fn seed(h: anytype, owner: kernel.PrincipalId, id: usize, generation: u32, va: u64, token: u64) !void {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        if (!lockFutexUserAddressSpace(h, owner)) return error.BadMapping;
+        defer unlockFutexUserAddressSpace(h, owner);
+        const key = try resolveFutexLocked(h, owner, va, .vma, .key_only);
+        if (!recordFutexKeyWithTokenCheckLocked(scheduler.waitTokenIsCurrent, owner, id, generation, key, token)) return error.OutOfMemory;
+    }
+    pub fn transferWakeWait(h: anytype, owner: kernel.PrincipalId, frame: *TrapFrame) u64 {
+        const Ops = struct {
+            const currentThread = scheduler.currentThread;
+            const currentThreadGeneration = scheduler.currentThreadGeneration;
+            const reserveCurrentWaitToken = scheduler.reserveCurrentWaitToken;
+            const cancelCurrentWaitToken = scheduler.cancelCurrentWaitToken;
+            const waitTokenIsCurrent = scheduler.waitTokenIsCurrent;
+            const tryTransfer = scheduler.PlainWakeTestSupport.transfer;
+            const wake = scheduler.wakeIfWaitingTokenGenerationWithRax;
+            const reselectBlocked = scheduler.resumeAfterWakeWaitInstallFailure;
+        };
+        return futexWakeWaitMode(Ops, h, owner, frame, .vma, null);
+    }
+    pub fn census() struct { active: usize, slots: usize, cached: usize, capacity: u64, drafts: usize } {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        var active: usize = 0;
+        for (futex_owner_buckets) |head| {
+            var cursor = head;
+            while (cursor) |waiter| : (cursor = waiter.owner_next) active += 1;
+        }
+        var cached: usize = 0;
+        for (futex_thread_cache) |cache| if (cache.waiter != null) { cached += 1; };
+        return .{ .active = active, .slots = futex_waiters.live, .cached = cached, .capacity = futex_waiters.capacity, .drafts = futex_growth_inflight };
+    }
+} else struct {};
+
+pub const ResolverTestSupport = if (@import("builtin").is_test) struct {
+    pub fn resolve(state: *const kernel.KernelState, caller: kernel.PrincipalId, va: u64, access: @import("../memory/futex_key.zig").Access) !FutexKey {
+        futex_waiters_lock.lock();
+        defer futex_waiters_lock.unlock();
+        return @import("../memory/futex_key.zig").resolve(state, caller, va, false, access);
+    }
+} else struct {};
+
+test "futex S2 independent logical views and fork aliases use full identity" {
+    try @import("../futex_identity_test.zig").aliases();
+}
+test "futex S2 anonymous shared COW private and checked VMA bounds" {
+    try @import("../futex_identity_test.zig").privateAndBounds();
+}
+test "futex S2 RO wait versus write sparse EOF and device authority" { try @import("../futex_identity_test.zig").permissions(); }
+test "futex S2 binding refresh rollback last edge and stale generation" { try @import("../futex_identity_test.zig").bindingLifetime(); }
+test "futex S2 identity capability rights attenuation and data rejection" { try @import("../futex_identity_test.zig").identityRights(); }
+test "futex S2 failed binding retain and FD publication restore reference census" { try @import("../futex_identity_test.zig").rollbackCensus(); }
+test "futex S2 K-free AS borrow survives concurrent retirement" { try @import("../futex_identity_test.zig").borrowRetirement(); }
+
+test "futex S2 actual VMO table generation exhaustion never wraps" { try @import("../futex_identity_test.zig").generationExhaustion(); }
+test "futex S2 generation reset guard rejects actual F records and caches" {
+    resetFutexTestStorage();
+    defer resetFutexTestStorage();
+    futex_waiters_lock.lock();
+    futex_waiters_lock.unlock();
+    try std.testing.expect(@import("../state/vm_reset.zig").queuesEmpty());
+    testSetFutexSlot(0, .{ .active = true, .principal = @enumFromInt(1), .key = .{ .shared = .{ .vmo_index = 1, .generation = 3, .offset_bytes = 0 } }, .wait_token = 7 });
+    try std.testing.expect(!@import("../state/vm_reset.zig").queuesEmpty());
+    resetFutexTestStorage();
+    try std.testing.expect(@import("../state/vm_reset.zig").queuesEmpty());
+    // Exercise the existing real PI fixture solely as a reset guard input;
+    // the graph, handoff and public PI admission remain unchanged.
+    {
+        try scheduler.PiTestSupport.start();
+        defer scheduler.PiTestSupport.end();
+        _ = try scheduler.PiTestSupport.queue(6);
+        try std.testing.expect(!@import("../state/vm_reset.zig").queuesEmpty());
+    }
+    try std.testing.expect(@import("../state/vm_reset.zig").queuesEmpty());
+}
+
+test "futex S2 dirty COW overrides anonymous hole and matches resident PTE" {
+    try @import("../futex_identity_test.zig").dirtyCowResident();
+}
+
+test "futex S2 actual shared to private replacement changes resolver domain" {
+    try @import("../futex_identity_test.zig").sharedToPrivateResident();
+}
+
+test "futex S2 anchor final drop normal free-list and pending completion" {
+    try @import("../futex_identity_test.zig").finalDropBranches();
+}
+
+test "futex S3 production canonical frontend cross AS early wake and private isolation" {
+    try @import("../futex_identity_test.zig").canonicalFrontend();
+}
+
+test "futex S3 same-principal shared aliases self-exclude before actual scheduler transfer" {
+    try @import("../futex_identity_test.zig").canonicalSharedTransfer();
+}
+
+test "futex S3 process release drains canonical records before owner reuse" {
+    try @import("../futex_identity_test.zig").canonicalProcessDrain();
+}
+
+test "futex S3 public private admission retains old reader without V or resolver" {
+    try @import("../futex_identity_test.zig").privateAdmission();
+}
+test "futex S3 public clear_tid real copy PTE and THREAD_EXIT regression" {
+    try @import("../futex_identity_test.zig").clearTidCopy();
+}
+test "futex S3 public exec prepare failure preserves real WAIT and retry reopens admission" {
+    try @import("../futex_identity_test.zig").publicExecFailures();
+}
+
+test "futex S3F2 public WAKE_OP production atomic and private PI precedence" {
+    try @import("../futex_identity_test.zig").privateWakeOpPi();
 }

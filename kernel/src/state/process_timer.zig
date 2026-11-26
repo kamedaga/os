@@ -7,6 +7,7 @@ const types = @import("types.zig");
 pub const State = struct { signo: u32 = 0, remaining_ticks: u64 = 0, interval_ticks: u64 = 0 };
 pub const Expired = struct { principal: types.PrincipalId, generation: u32, signo: u32 };
 pub const Record = struct {
+    cpu: @import("../resource_accounting.zig").Process = .{},
     node: deadlines.Node = .{},
     principal: types.PrincipalId = @enumFromInt(0),
     generation: u32 = 0,
@@ -20,13 +21,16 @@ pub const Store = struct {
     pub fn reserve(self: *Store, allocator: @import("../memory/owned_storage.zig").Allocator, principal: types.PrincipalId, generation: u32) !slots.Ref {
         const allocation = try self.records.allocate(allocator, null, std.math.maxInt(u32));
         allocation.value.* = .{ .principal = principal, .generation = generation };
+        if (!@import("builtin").is_test) allocation.value.cpu.started_ns = @import("../realtime_clock.zig").monotonicNs();
         return allocation.ref;
     }
     pub fn release(self: *Store, ref: slots.Ref) void {
         const record = self.records.resolve(ref) orelse unreachable;
+        record.cpu.assertUnborrowed();
         self.cancel(record);
         self.records.release(ref) catch unreachable;
-        // K excludes every timer borrower; no IRQ retains node pointers.
+        // K excludes timer borrowers. CPU accounting additionally requires all
+        // scheduler node borrows to end after their final service charge.
         self.records.reclaimEmptyBodies();
     }
     pub fn cancel(self: *Store, record: *Record) void {

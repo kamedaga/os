@@ -34,6 +34,7 @@ int gpud_ready_os_signal(pacha_fd_t);
 int gpud_ready_os_drain(pacha_fd_t);
 int gpud_ready_os_wait(struct pacha_fd_wait_retained *, struct pacha_pollfd *, size_t, uint64_t);
 int gpud_ready_os_start(struct gpud_ready_worker *, void (*)(struct gpud_ready_worker *), void **);
+int gpud_native_worker_start(void *, void (*)(void *), void **);
 int gpud_ready_os_join(void *);
 int gpud_ready_os_ack(void *, pacha_fd_t);
 int gpud_ready_os_close(pacha_fd_t);

@@ -35,8 +35,9 @@ def main():
     if not link.exists():
         link.symlink_to(archive)
     lpr = serve / "lpr.so"
-    if not lpr.exists():
-        lpr.symlink_to(repo / ".artifacts/lpr-linux-x86_64.so")
+    # Always repoint: a link left by an earlier run may name a retired runtime.
+    lpr.unlink(missing_ok=True)
+    lpr.symlink_to(repo / ".artifacts/lpr/default.so")
     with tarfile.open(serve / "probe.tar.gz", "w:gz") as tar:
         for path in sorted((out / "classes").glob("*.class")):
             tar.add(path, arcname="opt/java25-tests/" + path.name)
@@ -87,7 +88,7 @@ def main():
         console.sendall(b"\n")
         receive_until(rb"bash-[0-9.]+# ", 45)
         if os.environ.get("JAVA25_UPDATE_LPR") == "1":
-            run("/bin/busybox wget -q -O /tmp/java25-lpr.so " + base + "/lpr.so && chmod 755 /tmp/java25-lpr.so && mv /tmp/java25-lpr.so /lib/pacha/lpr-linux-x86_64.so")
+            run("/bin/busybox wget -q -O /tmp/java25-lpr.so " + base + "/lpr.so && chmod 755 /tmp/java25-lpr.so && mv /tmp/java25-lpr.so /lib/pacha/lpr/default.so")
         if os.environ.get("JAVA25_INSTALL") == "1":
             run("/bin/busybox wget -q -O /tmp/java25.tar.gz " + base + "/jdk.tar.gz", 120)
             run("mkdir -p /opt/java25 && /bin/busybox tar -xzf /tmp/java25.tar.gz --strip-components=1 -C /opt/java25 && rm /tmp/java25.tar.gz", 180)

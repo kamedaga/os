@@ -108,10 +108,15 @@ static void control(int defect) {
     unsigned char bytes[256], reply[256];
     size_t size = 777;
     assert(!gpud_drm_files_init(&files, 9, 2));
-    gpud_drm_open_request_t request = {.device_minor = 128, .flags = 2 | 04000 | 02000000};
+    gpud_drm_open_request_t request = {.device_minor = 128, .flags = 2 | 0400 | 04000 | 02000000};
     assert(gpud_drm_open_prepare(&files, 9, 100, 1, &request,
                &pending, bytes, 1, &size) == -EMSGSIZE);
     assert(!pending.handle && !files.handle_sequence && size == 777);
+    request.flags |= 0100; /* O_CREAT still is not a device-open request. */
+    assert(gpud_drm_open_prepare(&files, 9, 100, 1, &request,
+        &pending, bytes, sizeof(bytes), &size) == -EOPNOTSUPP);
+    assert(!pending.handle && !files.handle_sequence);
+    request.flags &= ~0100ull;
     request.device_minor = 0;
     assert(!gpud_drm_open_prepare(&files, 9, 100, 1, &request,
         &pending, bytes, sizeof(bytes), &size));

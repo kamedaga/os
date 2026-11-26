@@ -123,7 +123,6 @@ int ph_gpu_query_prepare_snapshot(struct ph_gpu_query *query, size_t size,
     if (!query || query->aux ||
         size < KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE || size > sizeof(query->request))
         return -EPROTO;
-    memset(query->output, 0, sizeof(query->output));
     memset(query->reply, 0, sizeof(query->reply));
     query->result = (struct kobox_drm_query_result){0};
     query->terminal_after_completion = 0;
@@ -142,6 +141,13 @@ int ph_gpu_query_prepare_snapshot(struct ph_gpu_query *query, size_t size,
         query->request + KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE,
         envelope.payload_length, &region);
     if (result) return result;
+    if (query->plan.output_size > sizeof(query->output))
+        return -EPROTO;
+    /* The single-VMO transport publishes its full output page. Ring requests
+     * expose only the output range described by the validated plan. */
+    size_t output_bytes = query->mapping ? sizeof(query->output) : query->plan.output_size;
+    if (output_bytes)
+        memset(query->output, 0, output_bytes);
     query->plan.fence_correlation = envelope.correlation_id;
     if (query->plan.aux_size) {
         result = allocate_aux(query, query->plan.aux_size);
@@ -557,6 +563,9 @@ int ph_gpu_query_init_profile(struct ph_gpu_query *query, uint64_t generation,
     symbol = ph_image_lookup(&ph_core, "kobox_linux_drm_add_fb");
     if (!symbol) return -ENOENT;
     memcpy(&api.add_fb, &symbol, sizeof(api.add_fb));
+    symbol = ph_image_lookup(&ph_core, "kobox_linux_drm_close_fb");
+    if (!symbol) return -ENOENT;
+    memcpy(&api.close_fb, &symbol, sizeof(api.close_fb));
     symbol = ph_image_lookup(&ph_core, "kobox_linux_drm_remove_fb");
     if (!symbol) return -ENOENT;
     memcpy(&api.remove_fb, &symbol, sizeof(api.remove_fb));

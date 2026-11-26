@@ -108,6 +108,22 @@ int filed_client_credentials(filed_runtime_t *rt,const kb2_fs_request_t *input,
     }
     return status;
 }
+static int client_release_finish(filed_runtime_t *rt,struct filed_client *client)
+{
+    int status=filed_sessions_release_finish(rt,client);
+    if (status<=0) return status;
+    status=pacha_fd_close(client->fd);
+    /* Sessions retain this pointer. Lost ACK or failed CLOSE keeps both the
+     * client and its exact remaining inventory; it is not successful release. */
+    if (status) { rt->storage_generation=0; return status; }
+    client->fd=-1;
+    struct filed_client **cursor=&rt->clients;
+    while (*cursor && *cursor!=client) cursor=&(*cursor)->next;
+    if (*cursor) *cursor=client->next;
+    if (client->releasing) --rt->releasing_clients;
+    free(client);
+    return 1;
+}
 int filed_client_release(filed_runtime_t *rt,struct filed_client *client)
 {
     if (!rt || !client) return -22;
@@ -125,15 +141,38 @@ int filed_client_release(filed_runtime_t *rt,struct filed_client *client)
         if (status) { rt->storage_generation=0; return status; }
         client->revoked=1;
     }
-    int status=filed_sessions_release_client(rt,client);
-    if (!status) status=pacha_fd_close(client->fd);
-    /* Sessions retain this pointer. Lost ACK or failed CLOSE keeps both the
-     * client and its exact remaining inventory; it is not successful release. */
+    /* Storage answers RELEASED only after the queue's accepted jobs finish.
+     * Waiting here would stop every other client and the owner's own calls
+     * (fork's TRANSFER_DUP, the power transition's root sync) behind one
+     * dead process. The reaper completes the release when the ACK arrives. */
+    if (!client->releasing) {
+        int status=filed_sessions_release_begin(rt,client);
+        if (status) return status;
+        client->releasing=1;
+        ++rt->releasing_clients;
+    }
+    int status=client_release_finish(rt,client);
+    return status<0 ? status : 0;
+}
+int filed_clients_reap(filed_runtime_t *rt)
+{
+    if (!rt) return -22;
+    if (!rt->releasing_clients && !rt->detaching_sessions) return 0;
+    if (!rt->storage_generation) return -5;
+    filed_mutex_lock(&rt->storage_exchange_lock);
+    int status=filed_storage_owner_receive_pending(rt->storage);
+    filed_mutex_unlock(&rt->storage_exchange_lock);
     if (status) { rt->storage_generation=0; return status; }
-    client->fd=-1;
-    struct filed_client **cursor=&rt->clients;
-    while (*cursor && *cursor!=client) cursor=&(*cursor)->next;
-    if (*cursor) *cursor=client->next;
-    free(client);
+    status=filed_sessions_reap_detached(rt);
+    if (status) return status;
+    struct filed_client *client=rt->clients;
+    while (client) {
+        struct filed_client *next=client->next;
+        if (client->releasing) {
+            status=client_release_finish(rt,client);
+            if (status<0) return status;
+        }
+        client=next;
+    }
     return 0;
 }

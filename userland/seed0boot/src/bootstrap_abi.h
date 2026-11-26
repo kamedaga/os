@@ -53,7 +53,9 @@ struct seed0_init_descriptor_page {
     uint64_t size;
     uint64_t spawn_page_count;
     uint64_t boot_image_count;
-    uint64_t reserved_counts[3];
+    uint64_t acpi_tables_fd;
+    uint64_t acpi_tables_bytes;
+    uint64_t reserved_counts;
     struct seed0_boot_archive_descriptor bootfs_archive;
     struct seed0_display_descriptor primary_display;
     struct seed0_spawn_page_descriptor spawn_pages[8];

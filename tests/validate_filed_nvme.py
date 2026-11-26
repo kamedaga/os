@@ -125,7 +125,7 @@ def summarize(current, native, old, clocks):
 def validate_producers(base, frozen=None):
     selected = {entry['path']: entry['sha256']
                 for entry in base['installs'] + base['bootfs_inputs']}
-    required = ('/lib/pacha/lpr-linux-x86_64.so', '/sbin/filed.elf',
+    required = ('/lib/pacha/lpr/default.so', '/sbin/filed.elf',
                 '/srv/kobox2/storage/core.so', '/srv/kobox2/storage/manifest.bin',
                 '/srv/kobox2/storage/sandbox.elf')
     if any(path not in selected for path in required):
@@ -136,7 +136,7 @@ def validate_producers(base, frozen=None):
             raise RuntimeError('selected base artifact changed: ' + entry['source'])
     if frozen is None:
         return
-    if (selected['/lib/pacha/lpr-linux-x86_64.so'] != frozen['lpr_normal']['sha256'] or
+    if (selected['/lib/pacha/lpr/default.so'] != frozen['lpr_normal']['sha256'] or
             selected.get('/sbin/lpr_supervisor.elf') != frozen['apps']['lpr_supervisor']['sha256'] or
             selected['/sbin/filed.elf'] != frozen['apps']['filed']['sha256'] or
             base['kernel']['sha256'] != frozen['kernel']['sha256']):

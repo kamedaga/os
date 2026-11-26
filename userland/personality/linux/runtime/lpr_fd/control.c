@@ -135,6 +135,7 @@ uint64_t lpr_backend_state_bytes_for_ops(uint8_t ops_id)
 {
     switch (ops_id) {
     case LPR_FD_OPS_FILED: return sizeof(lpr_filed_backend_t);
+    case LPR_FD_OPS_CGROUP: return sizeof(lpr_cgroup_backend_t);
     case LPR_FD_OPS_DEVICE: return sizeof(lpr_device_backend_t);
     case LPR_FD_OPS_INSTALL_DISK: return sizeof(lpr_block_backend_t);
     case LPR_FD_OPS_TTY: return sizeof(lpr_tty_backend_t);
@@ -166,6 +167,8 @@ static uint32_t lpr_backend_rights(uint8_t ops_id, uint64_t linux_flags)
         if (linux_flags & LPR_LINUX_O_PATH)
             return common;
         return common | readable | writable | LPR_FD_RIGHT_MMAP | LPR_FD_RIGHT_IOCTL;
+    case LPR_FD_OPS_CGROUP:
+        return (linux_flags & LPR_LINUX_O_PATH) ? common : common | readable | writable | LPR_FD_RIGHT_IOCTL;
     case LPR_FD_OPS_DEVICE:
     case LPR_FD_OPS_INSTALL_DISK:
     case LPR_FD_OPS_TTY:
@@ -827,6 +830,7 @@ void lpr_control_sync_backend_flags(uint64_t fd)
     }
     uint32_t *backend_flags = 0;
     switch (pin.ops_id) {
+    case LPR_FD_OPS_CGROUP: backend_flags = &((lpr_cgroup_backend_t *)pin.state)->flags; break;
     case LPR_FD_OPS_FILED: backend_flags = &((lpr_filed_backend_t *)pin.state)->flags; break;
     case LPR_FD_OPS_DEVICE: backend_flags = &((lpr_device_backend_t *)pin.state)->flags; break;
     case LPR_FD_OPS_INSTALL_DISK: backend_flags = &((lpr_block_backend_t *)pin.state)->flags; break;
@@ -1119,6 +1123,8 @@ static int lpr_manifest_install_first(
     void *state = lpr_backend_state_alloc(ofd->record_bytes);
     if (state == 0) return 0;
     lpr_memcpy(state, record, ofd->record_bytes);
+    if (ofd->backend_id == LPR_FD_OPS_CGROUP)
+        ((lpr_cgroup_backend_t *)state)->description_map = 0;
     if (ofd->backend_id == LPR_FD_OPS_DEVICE) {
         lpr_device_backend_t *device = state;
         /* A manifest belongs to the old address space, not this mapping. */

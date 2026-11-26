@@ -5,6 +5,7 @@
 #include "native_syscall_retry.h"
 /* Shared FD_POLL / FD_WAIT_MANY wire record. Minimum is input-only;
  * zero requests one writable byte. revents is output-only. */
+enum { PACHA_POLL_MAX_FDS = 256, PACHA_PERSISTENT_POLL_MAX_FDS = 1024 };
 struct pacha_pollfd {
     uint64_t fd, events, min_write_bytes, revents;
 };
@@ -17,7 +18,10 @@ static inline long pacha_poll_registers(uint64_t nr, uint64_t address,
     struct pacha_pollfd *fds = (void *)(uintptr_t)address;
     const int poll = nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY;
     if (!poll) return pacha_native_syscall_retry6(nr, address, count, timeout, flags, 0, 0).status;
-    if (poll && fds && count <= 256)
+    const uint64_t op = flags & ~PACHA_WAIT_UNINTERRUPTIBLE;
+    const int persistent = nr == PACHA_FD_SYSCALL_WAIT_MANY &&
+        (op == PACHA_FD_WAIT_SET_REPLACE || op == PACHA_FD_WAIT_SET_REUSE);
+    if (fds && count <= (persistent ? PACHA_PERSISTENT_POLL_MAX_FDS : PACHA_POLL_MAX_FDS))
         for (uint64_t i = 0; i < count; ++i) fds[i].revents = 0;
     uint64_t index = 0, events = 0, status = 0;
     for (;;) {

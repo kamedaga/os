@@ -43,6 +43,12 @@ def check(files):
         if required not in fast: errors.append('authority check lost: ' + required)
     scalar = body('syscalls.zig', 'syscallIpcScalarDispatch')
     if not scalar.index('fastRegistersAdmit(frame)') < scalar.index('fastDispatchAfterRegisterAdmission('): errors.append('scalar register admission')
+    if 'if (nr != sc.syscall_ipc_call and nr != sc.syscall_ipc_reply_recv) return 0;' not in scalar:
+        errors.append('SEND can take K twice on scalar fallback')
+    compact = body('syscalls.zig', 'dispatchCompactSyscallBody')
+    send = 'if (frame.rax == sc.syscall_ipc_send)\n        return native_ipc_syscalls.dispatch(h, state, proc, frame).?;'
+    if send not in compact or compact.index(send) < compact.index('state.cancelFdWaitGroupsForThread('):
+        errors.append('SEND fast and slow delivery must share ordinary admission')
     return errors
 
 if __name__ == '__main__':
@@ -56,6 +62,8 @@ if __name__ == '__main__':
         ('scheduler_connection.zig', '&ipc_cancel_head, node.next, .release', '&ipc_cancel_head, node.next, .monotonic'),
         ('syscall/native_ipc.zig', 'and !state.ipc_cancel_writable_pending', ''),
         ('syscall/native_ipc.zig', 'borrowed.queue', 'unvalidated.queue'),
+        ('syscalls.zig', 'if (nr != sc.syscall_ipc_call and nr != sc.syscall_ipc_reply_recv) return 0;', 'if (nr != sc.syscall_ipc_send and nr != sc.syscall_ipc_call and nr != sc.syscall_ipc_reply_recv) return 0;'),
+        ('syscalls.zig', 'return native_ipc_syscalls.dispatch(h, state, proc, frame).?;', 'return native_ipc_syscalls.dispatchAfterScalarMiss(h, state, proc, frame).?;'),
         ('syscall/capsule.zig', 'if (state.pending_device_retirements == 0) return;', ''),
         ('syscall/ram_cache.zig', 'if (state.pending_ram_cache_retirements == 0)', 'if (false)'),
         ('memory/user_vm.zig', 'if (h.user_spaces.retired_head == null and h.user_spaces.body_storage.retired == null) return;', ''),
@@ -64,4 +72,4 @@ if __name__ == '__main__':
         assert old in files[path]
         changed = dict(files); changed[path] = changed[path].replace(old, new)
         assert check(changed), old
-    print('IPC 2a cost boundaries: PASS (9 mutation controls)')
+    print(f'IPC 2a cost boundaries: PASS ({len(mutations)} mutation controls)')

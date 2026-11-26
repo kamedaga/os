@@ -4,6 +4,46 @@ const kernel = @import("kernel.zig");
 var invocation_allocator = kernel.InvocationStorageTestAllocator{};
 const mtrr = @import("arch/x86_64/mtrr.zig");
 
+test "MMIO overlay dense page-view mmap preserves offsets and rejects incomplete backing" {
+    const sc = @import("syscall/numbers.zig");
+    const abi = @import("kernel_abi_root").vm_abi;
+    var f = try MmioRetirementFixture.start();
+    defer f.end();
+    const k = @import("syscalls.zig").KernelLockTestSupport;
+    k.lock();
+    defer k.unlock();
+    try f.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 8 * 4096 }});
+    try f.free_list.seedContiguousRange(physical, 8);
+    const backing = try sharedResident(&f, 4);
+    const view = try f.state.createNativePageView(backing, 4);
+    try f.state.installNativeVmoPageViewPages(view, 0, &.{ 2, 0, 3, 0 }, f.free_list);
+    f.state.nativeVmoSlot(view).?.page_view_max_prot = .{ .read = true };
+    const object = try f.state.createKernelObject(.vmo, .{ .vmo = view });
+    const fd = try f.state.installFd(owner, object, .{ .close = true, .map_read = true }, .{}, 16);
+    try std.testing.expectEqual(base, try f.syscall(sc.syscall_mmap, .{ fd, base, 3 * 4096, abi.prot_read, abi.mmap_shared, 4096 }));
+    for ([_]usize{ 0, 3, 0 }, 0..) |index, page| {
+        try std.testing.expectEqual(f.state.nativeVmoPagePaddr(backing, index), vm.lookupUserMappedPaddrForVa(owner, base + page * 4096));
+    }
+    const inaccessible = base + 3 * 4096;
+    try std.testing.expectEqual(inaccessible, try f.syscall(sc.syscall_mmap, .{ fd, inaccessible, 3 * 4096, 0, abi.mmap_shared, 4096 }));
+    for (0..3) |page|
+        try std.testing.expectEqual(@as(?u64, null), vm.lookupUserMappedPaddrForVa(owner, inaccessible + page * 4096));
+
+    const incomplete = try f.state.createNativePageView(backing, 3);
+    try f.state.installNativeVmoPageViewPages(incomplete, 0, &.{ 2, 1 }, f.free_list);
+    f.state.nativeVmoSlot(incomplete).?.page_view_max_prot = .{ .read = true };
+    const incomplete_object = try f.state.createKernelObject(.vmo, .{ .vmo = incomplete });
+    const incomplete_fd = try f.state.installFd(owner, incomplete_object, .{ .close = true, .map_read = true }, .{}, 16);
+    const vacant = inaccessible + 3 * 4096;
+    try std.testing.expectEqual(sc.syscall_err_map, try f.syscall(sc.syscall_mmap, .{ incomplete_fd, vacant, 3 * 4096, abi.prot_read, abi.mmap_shared, 0 }));
+    try std.testing.expect(f.state.vmaEntryForVaConst(owner, vacant) == null);
+    for (0..3) |page|
+        try std.testing.expectEqual(@as(?u64, null), vm.lookupUserMappedPaddrForVa(owner, vacant + page * 4096));
+
+    vm.clearUserAddressSpace(owner);
+    f.state.releasePrincipalNativeMemory(owner, f.free_list);
+}
+
 test "MMIO overlay pager admission survives unrelated RAM cache policy" {
     const copy = @import("user_copy.zig");
     const policy = @import("memory/ram_cache_policy.zig");
@@ -279,6 +319,26 @@ test "MMIO overlay RAM aliases contain only user leaves and reject copied superv
     sources.count = 0;
     try std.testing.expectError(error.UnknownTopology, vm.visitRamCacheProcessAliases(&.{physical}, &sources, RamAliasSources.visit));
     try std.testing.expectEqual(@as(usize, 0), sources.count);
+}
+
+test "MMIO overlay RAM alias bounds follow same-slot PFN replacements" {
+    init();
+    defer cleanup();
+    const nx: u64 = @as(u64, 1) << 63;
+    const other = physical + 4096;
+    spaces[0].cr3 = @intFromPtr(&spaces[0].pml4);
+    const slot = vm.ensureUserPtSlotForPd(&spaces[0], 0, 2, 0).?;
+    var sources = RamAliasSources{};
+    try vm.visitRamCacheProcessAliases(&.{other}, &sources, RamAliasSources.visit);
+    vm.PlacementTestSupport.writePte(&spaces[0], slot, 0, physical | nx | 7);
+    try vm.visitRamCacheProcessAliases(&.{physical}, &sources, RamAliasSources.visit);
+    try std.testing.expectEqual(@as(usize, 1), sources.count);
+    vm.PlacementTestSupport.writePte(&spaces[0], slot, 0, other | 7);
+    try std.testing.expectError(error.ExecutableAlias, vm.visitRamCacheProcessAliases(&.{other}, &sources, RamAliasSources.visit));
+    vm.PlacementTestSupport.writePte(&spaces[0], slot, 0, other | nx | 7);
+    sources.count = 0;
+    try vm.visitRamCacheProcessAliases(&.{other}, &sources, RamAliasSources.visit);
+    try std.testing.expectEqual(@as(usize, 1), sources.count);
 }
 
 test "MMIO overlay RAM refuses untracked large user branches without modifying them" {
@@ -811,7 +871,9 @@ fn flushPage(principal: kernel.PrincipalId, va: u64) void {
     retirement.flushed(principal, va & ~@as(u64, 4095), 4096);
 }
 var shared_ack_check: ?struct { state: *kernel.KernelState, ref: kernel.NativeVmoRef, pa: u64 } = null;
+var late_dirty_leaf: ?*u64 = null;
 fn flushRange(principal: kernel.PrincipalId, va: u64, bytes: usize) void {
+    if (late_dirty_leaf) |leaf| leaf.* |= 1 << 6;
     if (shared_ack_check) |check| std.debug.assert(check.state.nativeVmoPagePaddr(check.ref, 0) == check.pa);
     if (expect_full_context) std.debug.assert(va == 4096 and bytes == (1 << 47) - 4096);
     if (g3_retirement) |probe| probe.acknowledge(principal);
@@ -882,6 +944,7 @@ fn init() void {
     teardown_check = null;
     table.initializeFreshStorage(&spaces);
     flushes = 0;
+    late_dirty_leaf = null;
     table_retire_hooks = 0;
     translations = 0;
     fail_translation = 0;
@@ -913,6 +976,40 @@ fn init() void {
         .kernel_pointer_paddr = translate,
         .seed_user_pml4_with_kernel = seed,
     });
+}
+
+test "MMIO overlay dirty collection flushes only cleared bits and retains late writes" {
+    init();
+    defer cleanup();
+    defer late_dirty_leaf = null;
+    const space = &spaces[0];
+    const slot = vm.ensureUserPtSlotForPd(space, 1, 0, 0).?;
+    const leaves = space.ptPage(slot);
+    const dirty: u64 = 1 << 6;
+    leaves[0] = physical | 7;
+    leaves[1] = (physical + 4096) | 7;
+    leaves[2] = dirty; // Software state in an absent entry is outside the harvest.
+    const Visitor = struct {
+        seen: *u64,
+        pub fn record(self: @This(), page: u64, _: u64) void {
+            self.seen.* |= @as(u64, 1) << @intCast(page);
+        }
+    };
+    var seen: u64 = 0;
+    vm.lockAllVmTransactions();
+    defer vm.unlockAllVmTransactions();
+    try std.testing.expect(vm.collectUserPteDirty(owner, base, 3 * 4096, 0, Visitor{ .seen = &seen }));
+    try std.testing.expectEqual(@as(usize, 0), flushes);
+    try std.testing.expectEqual(@as(u64, 0), seen);
+    try std.testing.expectEqual(dirty, leaves[2]);
+
+    leaves[0] |= dirty;
+    late_dirty_leaf = &leaves[1];
+    try std.testing.expect(vm.collectUserPteDirty(owner, base, 3 * 4096, 0, Visitor{ .seen = &seen }));
+    try std.testing.expectEqual(@as(usize, 1), flushes);
+    try std.testing.expectEqual(@as(u64, 3), seen);
+    try std.testing.expectEqual(@as(u64, 0), leaves[0] & dirty);
+    try std.testing.expectEqual(dirty, leaves[1] & dirty);
 }
 
 test "MMIO overlay PT storage accessors grow without moving existing pages" {
@@ -1089,6 +1186,13 @@ test "MMIO overlay COW invalidates before releasing shared dirty backing" {
     try std.testing.expectEqual(pristine_free, free_list.len);
     try state.setVmaProtRange(owner, base, 4096, .{ .read = true, .write = true });
     const initial = state.ensureNativeVmaCowMappingLockedSlow(owner, base, true, false, &free_list) orelse return error.TestUnexpectedResult;
+    // G1 preserves the existing permission-policy difference: direct dirty
+    // mapping uses table uniqueness, while prepared read mapping uses flags.
+    try std.testing.expect(state.nativeVmaInitialMapping(owner, base).?.prot.write);
+    const dirty_ready = state.prepareNativeVmaFaultMapping(owner, base, false, false);
+    try std.testing.expect(dirty_ready.kind == .ready);
+    try std.testing.expectEqual(initial.paddr, dirty_ready.mapping.paddr);
+    try std.testing.expect(!dirty_ready.mapping.prot.write);
     const old_ref = state.vmaEntryForVaConst(owner, base).?.cow_table;
     const child = kernel.processPrincipalFromIndex(1).?;
     const before_fork = free_list.len;
@@ -1096,6 +1200,8 @@ test "MMIO overlay COW invalidates before releasing shared dirty backing" {
     state.markForkCowVmasCommitted(owner);
     try std.testing.expectEqual(before_fork, free_list.len);
     try std.testing.expect(!state.dirtyCowMappingProt(state.vmaEntryForVaConst(child, base).?).write);
+    try std.testing.expect(!state.nativeVmaInitialMapping(owner, base).?.prot.write);
+    try std.testing.expect(state.prepareNativeVmaCowMapping(owner, base, true, false).kind == .locked_slow_path);
     try std.testing.expectEqual(initial.paddr, state.entryDirtyPagePaddr(state.vmaEntryForVaConst(child, base).?, base).?);
     try std.testing.expect(vm.mapLazyUserPaddrsWithProt(owner, base, &.{initial.paddr}, .{ .read = true }));
     retirement.capture();
@@ -2155,6 +2261,28 @@ test "MMIO overlay page iterator spans PT boundaries and exceeds former PFN arra
     }
 }
 
+test "MMIO overlay page iterator crosses an unaligned PT and retires only its first leaf" {
+    init();
+    defer cleanup();
+    try std.testing.expect(vm.lockVmTransaction(owner));
+    defer vm.unlockVmTransaction(owner);
+    const start = base + 511 * 4096;
+    const before = vm.userPtUsage(&spaces[0]);
+    var source = SequenceFixture{ .count = 3 };
+    try std.testing.expect(vm.mapTrustedUserPageSequence(owner, start, 3, &source, SequenceFixture.at, .{ .read = true }, false));
+    try std.testing.expectEqual(@as(usize, 6), source.calls);
+    const mapped = vm.userPtUsage(&spaces[0]);
+    try std.testing.expectEqual(before.user_tables + 2, mapped.user_tables);
+    try std.testing.expectEqual(before.user_entries + 3, mapped.user_entries);
+    try std.testing.expect(vm.unmapUserLinearRegion(owner, start, 4096));
+    const remaining = vm.userPtUsage(&spaces[0]);
+    try std.testing.expectEqual(before.user_tables + 1, remaining.user_tables);
+    try std.testing.expectEqual(before.user_entries + 2, remaining.user_entries);
+    try std.testing.expectEqual(@as(?u64, null), vm.lookupUserMappedPaddrForVa(owner, start));
+    for (1..3) |page|
+        try std.testing.expectEqual(@as(?u64, physical + page * 4096), vm.lookupUserMappedPaddrForVa(owner, start + page * 4096));
+}
+
 test "MMIO overlay page iterator late failure and preparation failure publish nothing" {
     for (0..4) |failure| {
         init();
@@ -2333,12 +2461,12 @@ test "MMIO overlay scratch returned PMM page backs VMO and supports UC WC restor
     defer k.unlock();
     try T.begin();
     defer T.end();
-    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.tail}));
+    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.tail}, &.{}));
     try T.withdraw();
     try T.ack();
     try std.testing.expectError(error.InvalidState, T.giveBack(f.free_list));
     try std.testing.expectEqual(@as(usize, 0), f.free_list.pageCount());
-    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.tail}));
+    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.tail}, &.{}));
     try f.free_list.installRegions(&.{.{ .id = 0, .start = T.pa, .end = T.pa + 3 * 4096 }});
     try T.giveBack(f.free_list);
     try std.testing.expectEqual(@as(usize, 2), f.free_list.pageCount());
@@ -2352,14 +2480,18 @@ test "MMIO overlay scratch returned PMM page backs VMO and supports UC WC restor
     const persistent_leaf = T.leaf(T.pa).*;
     const adjacent_leaf = T.leaf(T.pa + 3 * 4096).*;
     for ([_]u3{ 3, 0, 4, 0 }) |pat| {
-        const requirements = try plan.measure(&.{pa});
+        var captured: [4]paging.AliasSource = undefined;
+        const requirements = try plan.measure(&.{pa}, &captured);
         try std.testing.expect(requirements.leaves >= 2);
         try std.testing.expectEqual(@as(usize, 0), requirements.splits);
         const sources = try std.testing.allocator.alloc(paging.AliasSource, requirements.sources);
         defer std.testing.allocator.free(sources);
         const leaves = try std.testing.allocator.alloc(paging.Leaf, requirements.leaves);
         defer std.testing.allocator.free(leaves);
-        var prepared = try plan.prepare(&.{pa}, try plan.collect(&.{pa}, sources), leaves, &.{});
+        const collected = try plan.collect(&.{pa}, sources);
+        try std.testing.expect(requirements.sources <= captured.len);
+        try std.testing.expectEqualDeep(collected, captured[0..requirements.sources]);
+        var prepared = try plan.prepare(&.{pa}, captured[0..requirements.sources], leaves, &.{});
         defer prepared.release();
         prepared.withdraw();
         try std.testing.expectEqual(@as(u64, 0), T.leaf(pa).* & 1);
@@ -2375,8 +2507,8 @@ test "MMIO overlay scratch returned PMM page backs VMO and supports UC WC restor
         try std.testing.expectEqual(persistent_leaf, T.leaf(T.pa).*);
         try std.testing.expectEqual(adjacent_leaf, T.leaf(T.pa + 3 * 4096).*);
     }
-    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.pa}));
-    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.pa + 3 * 4096}));
+    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.pa}, &.{}));
+    try std.testing.expectError(error.KernelImageAlias, plan.measure(&.{T.pa + 3 * 4096}, &.{}));
 }
 
 test "MMIO overlay G3 PDP PD and PT banks exceed old limits through fault lookup unmap" {
@@ -2472,7 +2604,7 @@ test "MMIO overlay G3 footprint observation" {
     defer cleanup();
     std.debug.print("G3 sizeof_AS={d} initial_grants={d} initial_table_zero_bytes={d}\n", .{ @sizeOf(vm.UserAddressSpace), pt_live_pages, @sizeOf(@TypeOf(spaces[0].pml4)) });
     try std.testing.expect(@sizeOf(vm.UserAddressSpace) < 64 * 1024);
-    try vm.buildEmptyUserAddressSpace(owner);
+    try vm.buildEmptyUserAddressSpace(owner, .none);
     std.debug.print("G3 empty_AS_grants={d}\n", .{pt_live_pages});
     try std.testing.expect(vm.mapNativeVmaFaultPage(owner, base, .{ .paddr = physical, .prot = .{ .read = true } }));
     std.debug.print("G3 one_fault_grants={d}\n", .{pt_live_pages});
@@ -2615,7 +2747,7 @@ test "MMIO overlay G3 shootdown counts for unmap clear and reset" {
             0 => try std.testing.expect(vm.unmapPresentRemoteUserRegion(owner, base, 4096)),
             1 => try std.testing.expect(vm.unmapUserMmioOverlay(owner, base, physical, 4096)),
             2 => vm.clearUserAddressSpace(owner),
-            3 => try vm.buildEmptyUserAddressSpace(owner),
+            3 => try vm.buildEmptyUserAddressSpace(owner, .none),
             4 => try vm.cloneAddressSpaceMetadataForFork(kernel.processPrincipalFromIndex(1).?, owner),
             else => unreachable,
         }
@@ -2787,6 +2919,11 @@ test "MMIO overlay high window maps high PA independently and keeps failed mappi
     _ = try window.map(pa + 0x10000, 4096, nx | 1);
     try std.testing.expect(!window.deviceCacheAllowed(pa + 0x10000, 4096, false));
     try window.validate(0x1000);
+    const newest = window.records.?;
+    const saved_va = newest.virtual;
+    newest.virtual = newest.next.?.virtual;
+    try std.testing.expectError(error.UnknownTable, window.validate(0x1000));
+    newest.virtual = saved_va;
     // A user bit at any kernel parent or leaf invalidates the ownership proof.
     root[0] |= 4;
     try std.testing.expectError(error.UnknownTable, window.validate(0x1000));
@@ -4911,4 +5048,774 @@ test "shared discard leaf prune sparse unaligned multiple ranges matches per-pag
     }
     try std.testing.expectEqual(oracle.used, slot.page_store.used);
     backing.reclaimDeferred();
+}
+
+test "MMIO overlay VMA content resolver owned precedence offsets holes and materialize errors" {
+    try @import("state/vma.zig").testNativeVmaContentResolver();
+}
+
+test "MMIO overlay G1 call-site lookup trace matches before" {
+    try @import("state/vma_content_trace_test.zig").run();
+}
+
+test "G2 private zero read and EXEC install into private store" {
+    for ([_]bool{ false, true }) |exec| {
+        var f = try MmioRetirementFixture.start();
+        defer { _ = kernel.discard_pages.global.reclaim(); f.end(); }
+        const k = @import("syscalls.zig").KernelLockTestSupport;
+        k.lock();
+        defer k.unlock();
+        try f.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 128 * 4096 }});
+        try f.free_list.seedContiguousRange(physical, 128);
+        const ref = try f.state.createAnonymousVmaWithPages(owner, base, 4096, .{ .read = true, .exec = exec }, .{ .read = true, .exec = exec }, .{ .private = true, .anonymous = true }, f.free_list);
+        defer f.state.releasePrincipalNativeMemory(owner, f.free_list);
+        f.state.zero_physical_page_hook = sharedZeroPage;
+        const original = (try f.state.allocPhysicalPage(f.free_list)).paddr;
+        @memset(G2.data(original), 0x6a);
+        var pages = [_]u64{original};
+        try f.state.installNativeVmoPages(ref, 0, &pages, f.free_list);
+        const entry = f.state.getVmaTable(owner).?.entryForVa(base).?;
+        entry.private_zero_base = true;
+        try std.testing.expect(f.state.nativeVmaInitialMapping(owner, base) == null);
+        const plan = f.state.prepareNativeVmaFaultMapping(owner, base, false, exec);
+        try std.testing.expectEqual(kernel.NativeVmaPrepareKind.allocate_zero, plan.kind);
+        const mapping = try f.state.commitFreshNativeVmaFaultMapping(owner, plan, f.free_list);
+        try std.testing.expect(mapping.paddr != original);
+        try G2.expectPattern(mapping.paddr, 0);
+        try G2.expectPattern(original, 0x6a);
+        try std.testing.expectEqual(@as(?u64, mapping.paddr), f.state.entryDirtyPagePaddr(entry, base));
+        try std.testing.expectEqual(@as(?u64, original), f.state.nativeVmoPagePaddr(ref, 0));
+        try std.testing.expect(!mapping.prot.write);
+        try std.testing.expectEqual(exec, mapping.prot.exec);
+    }
+}
+
+// This fixture creates zero views only in host tests. All reads, faults,
+// clones, remaps and key validations below call the production helpers.
+const G2 = struct {
+    f: MmioRetirementFixture,
+    const copy = @import("user_copy.zig");
+    const bytes = @import("memory/physical_access_test.zig");
+    fn start() !@This() {
+        var f = try MmioRetirementFixture.startPages(1024);
+        errdefer f.end();
+        const k = @import("syscalls.zig").KernelLockTestSupport;
+        k.lock();
+        errdefer k.unlock();
+        try f.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 1024 * 4096 }});
+        try f.free_list.seedContiguousRange(physical, 1024);
+        f.state.zero_physical_page_hook = sharedZeroPage;
+        return .{ .f = f };
+    }
+    fn end(g: *@This()) void {
+        for (0..5) |i| {
+            const p = kernel.processPrincipalFromIndex(i).?;
+            vm.clearUserAddressSpace(p);
+            g.f.state.releasePrincipalNativeMemory(p, g.f.free_list);
+        }
+        // Both data and metadata callbacks borrow the state's cache/free list.
+        // No queue pointer may survive destruction of either fixture owner.
+        _ = kernel.discard_pages.global.reclaim();
+        g.f.state.drainPendingDataReturns();
+        @import("memory/vmo_backing.zig").reclaimDeferred();
+        @import("syscalls.zig").KernelLockTestSupport.unlock();
+        g.f.end();
+    }
+    fn data(pa: u64) []u8 {
+        return bytes.slice(u8, pa, 4096).?;
+    }
+    fn expectPattern(pa: u64, value: u8) !void {
+        for (data(pa)) |byte| try std.testing.expectEqual(value, byte);
+    }
+    fn map(g: *@This(), pages: usize, prot: kernel.VmaProt, max: kernel.VmaProt) !kernel.NativeVmoRef {
+        const ref = try g.f.state.createAnonymousVmaWithPages(owner, base, pages * 4096, prot, max, .{ .private = true, .anonymous = true }, g.f.free_list);
+        for (0..pages) |i| {
+            const pa = (try g.f.state.allocPhysicalPage(g.f.free_list)).paddr;
+            @memset(data(pa), @as(u8, @intCast(0x51 + i)));
+            try g.f.state.installNativeVmoPages(ref, i, &.{pa}, g.f.free_list);
+        }
+        return ref;
+    }
+    fn entry(g: *@This(), p: kernel.PrincipalId, va: u64) *kernel.VmaEntry {
+        return g.f.state.getVmaTable(p).?.entryForVa(va).?;
+    }
+    fn zero(g: *@This(), p: kernel.PrincipalId, va: u64) !void {
+        try std.testing.expect(vm.lockVmTransaction(p));
+        defer vm.unlockVmTransaction(p);
+        const e = g.entry(p, va);
+        try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(p, e.start_va, @intCast(e.size_bytes)));
+        g.f.state.releaseVmaCowResources(e, g.f.free_list);
+        e.cow_table = .{};
+        e.cow_page_offset = 0;
+        e.private_zero_base = true;
+        g.f.state.refreshVmaReferences(e);
+    }
+    fn fault(g: *@This(), p: kernel.PrincipalId, va: u64, write: bool, exec: bool) !kernel.NativeVmaFaultMapping {
+        try std.testing.expect(vm.lockAddressSpace(p));
+        defer vm.unlockAddressSpace(p);
+        const strict_before = vm.test_require_fault_exclusion;
+        vm.test_require_fault_exclusion = true;
+        defer vm.test_require_fault_exclusion = strict_before;
+        const mapping = if (write)
+            copy.resolveNativeVmaCowMappingWithAddressSpaceLocked(g.f.state, g.f.free_list, p, va, true, false) orelse
+                copy.resolveNativeVmaFaultMappingWithAddressSpaceLocked(g.f.state, g.f.free_list, p, va, true, false)
+        else copy.resolveNativeVmaFaultMappingWithAddressSpaceLocked(g.f.state, g.f.free_list, p, va, false, exec);
+        const result = mapping orelse return error.TestUnexpectedResult;
+        // A real #PF has no valid PTE for this access. Repeated fixture reads
+        // explicitly withdraw an earlier synthetic mapping before remapping.
+        // The common retirement probe tracks two architectural ASes. Extra
+        // family members exercise real A/V+stores without synthetic PTEs.
+        if (kernel.processIndexFromPrincipal(p).? < 2) {
+            try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(p, va, 4096));
+            try vm.mapNativeVmaFaultPageResult(p, va, result);
+        }
+        return result;
+    }
+    fn clone(g: *@This(), from: kernel.PrincipalId, to: kernel.PrincipalId) !void {
+        try std.testing.expect(vm.lockVmTransactionPair(from, to));
+        defer vm.unlockVmTransactionPair(from, to);
+        try g.f.state.cloneVmaTableForFork(from, to);
+        try g.f.state.detachForkChildDirtyCowTables(to, g.f.free_list);
+        g.f.state.markForkCowVmasCommitted(from);
+        const source = g.entry(from, base);
+        try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(from, source.start_va, @intCast(source.size_bytes)));
+    }
+};
+
+test "G2 zero mixed dirty read write EXEC permissions initial and DMA" {
+    var g = try G2.start(); defer g.end();
+    const ref = try g.map(3, .{ .read = true, .write = true, .exec = true, .pkey = 3 }, .{ .read = true, .write = true, .exec = true, .pkey = 3 });
+    try g.zero(owner, base);
+    const state = g.f.state;
+    try std.testing.expect(state.nativeVmaInitialMapping(owner, base) == null);
+    try std.testing.expectEqual(kernel.NativeVmaDmaPinMode.cow_writable, state.nativeVmaDmaPinMode(owner, base, true).?);
+    const read = try g.fault(owner, base, false, false);
+    const write = try g.fault(owner, base + 4096, true, false);
+    const exec = try g.fault(owner, base + 8192, false, true);
+    try G2.expectPattern(read.paddr, 0);
+    try G2.expectPattern(write.paddr, 0);
+    try G2.expectPattern(exec.paddr, 0);
+    @memset(G2.data(write.paddr), 0xb7);
+    for (0..3) |i| {
+        const expected: u8 = @intCast(0x51 + i);
+        try G2.expectPattern(state.nativeVmoPagePaddr(ref, i).?, expected);
+        const e = g.entry(owner, base);
+        const dirty = state.entryDirtyPagePaddr(e, base + i * 4096).?;
+        try std.testing.expect(dirty != state.nativeVmoPagePaddr(ref, i).?);
+        try G2.expectPattern(dirty, if (i == 1) 0xb7 else 0);
+    }
+    try std.testing.expectEqual(@as(u4, 3), read.prot.pkey);
+    try std.testing.expectEqual(@as(u4, 3), exec.prot.pkey);
+    const old_table = g.entry(owner, base).cow_table;
+    const old_offset = g.entry(owner, base).cow_page_offset;
+    try state.setVmaProtRange(owner, base + 4096, 4096, .{ .pkey = 3 });
+    const middle = g.entry(owner, base + 4096);
+    try std.testing.expect(middle.private_zero_base);
+    try std.testing.expectEqual(old_table, middle.cow_table);
+    try std.testing.expectEqual(old_offset + 1, middle.cow_page_offset);
+    try std.testing.expect(state.nativeVmaFaultMapping(owner, base + 4096, false, false) == null);
+    try std.testing.expect(state.prepareNativeVmaFaultMapping(owner, base + 4096, true, false).kind == .denied);
+    try state.setVmaProtRange(owner, base + 4096, 4096, .{ .read = true, .pkey = 3 });
+    try std.testing.expect(state.nativeVmaFaultMapping(owner, base + 4096, true, false) == null);
+    try std.testing.expect(state.nativeVmaDmaPinMode(owner, base + 4096, true) == null);
+    try std.testing.expectEqual(kernel.NativeVmaDmaPinMode.read_only, state.nativeVmaDmaPinMode(owner, base + 4096, false).?);
+    try std.testing.expectEqual(old_offset + 2, g.entry(owner, base + 8192).cow_page_offset);
+    try std.testing.expect(g.entry(owner, base + 8192).private_zero_base);
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 immutable RO zero fork retains independent private ownership" {
+    var g = try G2.start(); defer g.end();
+    const child = kernel.processPrincipalFromIndex(1).?;
+    const ref = try g.map(2, .{ .read = true, .exec = true }, .{ .read = true, .exec = true });
+    try g.zero(owner, base);
+    const parent_page = try g.fault(owner, base, false, false);
+    try g.clone(owner, child);
+    const parent_entry = g.entry(owner, base);
+    const child_entry = g.entry(child, base);
+    try std.testing.expect(!parent_entry.max_prot.write and !child_entry.max_prot.write);
+    try std.testing.expect(parent_entry.private_zero_base and child_entry.private_zero_base);
+    try std.testing.expect(!parent_entry.flags.fork_cow and !child_entry.flags.fork_cow);
+    const child_page = try g.fault(child, base, false, false);
+    try std.testing.expect(parent_page.paddr != child_page.paddr);
+    try G2.expectPattern(parent_page.paddr, 0);
+    try G2.expectPattern(child_page.paddr, 0);
+    const child_hole = try g.fault(child, base + 4096, false, true);
+    try G2.expectPattern(child_hole.paddr, 0);
+    try std.testing.expect(g.f.state.entryDirtyPagePaddr(parent_entry, base + 4096) == null);
+    try std.testing.expectError(kernel.KernelError.InvalidState, g.f.state.setVmaProtRange(child, base, 4096, .{ .read = true, .write = true }));
+    try G2.expectPattern(g.f.state.nativeVmoPagePaddr(ref, 1).?, 0x52);
+    try kernel.ReferenceCheck.check(g.f.state);
+}
+
+
+test "G2 prepared zero splits boundaries offsets and allocator rollback" {
+    var g = try G2.start(); defer g.end();
+    try @import("state/vma_zero_split_test.zig").run(g.f.state, g.f.free_list);
+}
+
+test "G2 zero mremap growth visible bytes and move shrink normalization" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const original = try g.map(3, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    const dirty = try g.fault(owner, base + 4096, true, false);
+    @memset(G2.data(dirty.paddr), 0xc3);
+    const target = base + 0x100000;
+    try std.testing.expect(vm.lockVmTransaction(owner));
+    defer vm.unlockVmTransaction(owner);
+    // Ambiguous overlapping movement must reject without publishing anything.
+    try std.testing.expectError(kernel.KernelError.InvalidState, state.prepareMremapWithFreeList(owner, base, 3 * 4096, 4 * 4096, base + 4096, true, true, g.f.free_list));
+    try std.testing.expect(g.entry(owner, base).private_zero_base);
+    var grown = try state.prepareMremapWithFreeList(owner, base, 3 * 4096, 5 * 4096, target, true, true, g.f.free_list);
+    defer state.discardMremapPrepared(&grown, g.f.free_list);
+    try std.testing.expect(g.entry(owner, base).private_zero_base);
+    try std.testing.expect(g.entry(owner, base).vmo.index == original.index);
+    try std.testing.expect(!grown.destination.private_zero_base);
+    try std.testing.expect(!grown.destination.flags.fork_cow);
+    try std.testing.expect(grown.destination.cow_table.isNull());
+    const fresh = grown.destination.vmo;
+    try std.testing.expect(state.nativeVmoSlotConst(fresh).?.backing.parent.ref.isNull());
+    for (0..5) |i| {
+        const pa = state.nativeVmoPagePaddr(fresh, i);
+        if (i == 1) {
+            try std.testing.expect(pa.? != dirty.paddr);
+            try G2.expectPattern(pa.?, 0xc3);
+        } else try std.testing.expect(pa == null);
+    }
+    try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(owner, base, 3 * 4096));
+    try std.testing.expectEqual(target, state.commitMremapPrepared(&grown, g.f.free_list));
+    const materialized = g.entry(owner, target);
+    try std.testing.expect(!materialized.private_zero_base and !materialized.flags.fork_cow and materialized.cow_table.isNull());
+    // A separate zero slice retains its baseline on relocation and shrink.
+    materialized.private_zero_base = true;
+    const moved = target + 0x100000;
+    var move = try state.prepareMremapWithFreeList(owner, target, 5 * 4096, 3 * 4096, moved, true, true, g.f.free_list);
+    defer state.discardMremapPrepared(&move, g.f.free_list);
+    try std.testing.expect(move.destination.private_zero_base);
+    try std.testing.expectEqual(moved, state.commitMremapPrepared(&move, g.f.free_list));
+    var shrink = try state.prepareMremapWithFreeList(owner, moved, 3 * 4096, 4096, 0, false, false, g.f.free_list);
+    defer state.discardMremapPrepared(&shrink, g.f.free_list);
+    try std.testing.expectEqual(moved, state.commitMremapPrepared(&shrink, g.f.free_list));
+    try std.testing.expect(g.entry(owner, moved).private_zero_base);
+    try std.testing.expectEqual(@as(u64, 4096), g.entry(owner, moved).size_bytes);
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 zero parent child sibling grandchild content isolation" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const child = kernel.processPrincipalFromIndex(1).?;
+    const sibling = kernel.processPrincipalFromIndex(2).?;
+    const grandchild = kernel.processPrincipalFromIndex(3).?;
+    _ = try g.map(2, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    const parent = try g.fault(owner, base, true, false);
+    @memset(G2.data(parent.paddr), 0x91);
+    try g.clone(owner, child);
+    try g.clone(owner, sibling);
+    try g.clone(child, grandchild);
+    const people = [_]kernel.PrincipalId{ owner, child, sibling, grandchild };
+    var snapshots: [4]u64 = undefined;
+    for (people, 0..) |p, i| {
+        snapshots[i] = (try g.fault(p, base, false, false)).paddr;
+        try G2.expectPattern(snapshots[i], 0x91);
+        for (snapshots[0..i]) |prior| try std.testing.expect(prior != snapshots[i]);
+    }
+    for (people, 0..) |p, i| {
+        const mapped = try g.fault(p, base, true, false);
+        @memset(G2.data(mapped.paddr), @as(u8, @intCast(0xa1 + i)));
+    }
+    for (people, 0..) |p, i| try G2.expectPattern((try g.fault(p, base, false, false)).paddr, @intCast(0xa1 + i));
+    // Each private view may discard independently; no other table is removed.
+    for (people, 0..) |p, i| {
+        try g.zero(p, base);
+        try G2.expectPattern((try g.fault(p, base, false, false)).paddr, 0);
+        for (people[i + 1..], i + 1..) |other, j| try G2.expectPattern((try g.fault(other, base, false, false)).paddr, @intCast(0xa1 + j));
+    }
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 pager WAIT rejects zero hole and preserves queue until copyout" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const output = @import("syscall/fd.zig").PagerOutputTestSupport;
+    const sc = @import("syscall/numbers.zig");
+    _ = try g.map(1, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    const port_fd = try state.createPagerPortFd(owner, .{}, 16);
+    const vmo_fd = try state.createPagerVmoFd(owner, 4096, .{ .close = true, .pager_attach = true }, .{}, 16);
+    _ = try state.attachPagerVmo(owner, port_fd, vmo_fd, 0x6a);
+    const port = state.pagerPortRefForFd(owner, port_fd, .{ .wait = true, .pager_fault = true }).?;
+    // Closing the last VMO handle publishes a real queued RELEASE event.
+    try state.closeFdWithFreeList(owner, vmo_fd, g.f.free_list);
+    const event = state.peekPagerEvent(port).?;
+    try std.testing.expect(output.resident(state, owner, base, 64));
+    try g.zero(owner, base);
+    try std.testing.expect(!output.resident(state, owner, base, 64));
+    const Hook = struct {
+        var calls: usize = 0;
+        var fail_at: usize = 0;
+        fn copy(_: kernel.PrincipalId, va: u64, _: []const u8) bool {
+            std.debug.assert(va == base);
+            calls += 1;
+            return calls != fail_at;
+        }
+    };
+    var hooks: @import("syscalls.zig").Hooks = undefined;
+    hooks.copy_bytes_to_user_va = Hook.copy;
+    var frame = std.mem.zeroes(@import("interrupts.zig").TrapFrame);
+    frame.rdi = port_fd;
+    frame.rsi = base;
+    Hook.calls = 0;
+    Hook.fail_at = 0;
+    try std.testing.expectEqual(sc.syscall_err_invalid, output.wait(hooks, state, owner, &frame));
+    try std.testing.expectEqual(@as(usize, 0), Hook.calls);
+    try std.testing.expectEqual(event, state.peekPagerEvent(port).?);
+    _ = try g.fault(owner, base, true, false);
+    try std.testing.expect(output.resident(state, owner, base, 64));
+    for ([_]usize{ 1, 2 }) |fail| {
+        Hook.calls = 0;
+        Hook.fail_at = fail;
+        try std.testing.expectEqual(sc.syscall_err_invalid, output.wait(hooks, state, owner, &frame));
+        try std.testing.expectEqual(fail, Hook.calls);
+        try std.testing.expectEqual(event, state.peekPagerEvent(port).?);
+    }
+    Hook.calls = 0;
+    Hook.fail_at = 0;
+    try std.testing.expectEqual(sc.syscall_ok, output.wait(hooks, state, owner, &frame));
+    try std.testing.expectEqual(@as(usize, 2), Hook.calls);
+    try std.testing.expect(state.peekPagerEvent(port) == null);
+}
+
+test "G2 futex zero resident validation preserves private identity without allocation under F" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const keys = @import("memory/futex_key.zig");
+    const resolver = @import("syscall/runtime.zig").ResolverTestSupport;
+    const k = @import("syscalls.zig").KernelLockTestSupport;
+    const ref = try g.map(1, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    const old = state.nativeVmoPagePaddr(ref, 0).?;
+    const initial = blk: {
+        k.unlock(); defer k.lock();
+        break :blk try resolver.resolve(state, owner, base + 4, .key_only);
+    };
+    try g.zero(owner, base);
+    // An old WB PTE is insufficient when its retained backing is hidden.
+    try vm.mapNativeVmaFaultPageResult(owner, base, .{ .paddr = old, .prot = .{ .read = true, .write = true } });
+    const calls = invocation_allocator.calls;
+    const pt_calls = pt_alloc_calls;
+    k.unlock();
+    {
+        defer k.lock();
+        const zero_key = try resolver.resolve(state, owner, base + 4, .key_only);
+        try std.testing.expect(initial.eql(zero_key));
+        try std.testing.expectError(keys.Error.BadMapping, resolver.resolve(state, owner, base + 4, .wait_read));
+        try std.testing.expectError(keys.Error.BadMapping, resolver.resolve(state, owner, base + 4, .rmw_write));
+    }
+    try std.testing.expectEqual(calls, invocation_allocator.calls);
+    try std.testing.expectEqual(pt_calls, pt_alloc_calls);
+    const owned = try g.fault(owner, base, true, false);
+    try std.testing.expect(owned.paddr != old);
+    k.unlock();
+    {
+        defer k.lock();
+        try std.testing.expect(initial.eql(try resolver.resolve(state, owner, base + 4, .wait_read)));
+        try std.testing.expect(initial.eql(try resolver.resolve(state, owner, base + 4, .rmw_write)));
+    }
+    try std.testing.expectEqual(calls, invocation_allocator.calls);
+    // identity does not depend on whether the private PA has been materialized.
+    try g.zero(owner, base);
+    k.unlock();
+    {
+        defer k.lock();
+        try std.testing.expect(initial.eql(try resolver.resolve(state, owner, base + 4, .key_only)));
+    }
+}
+
+test "G2 explicit boot construction exclusion" {
+    try @import("boot/construction_boundary.zig").testBoundary();
+}
+
+test "G2 shared table read and EXEC hole snapshots dirty slice before publication" {
+    for ([_]bool{ false, true }) |exec| {
+        var g = try G2.start(); defer g.end();
+        const state = g.f.state;
+        const original = try g.map(3, .{ .read = true, .write = true, .exec = true }, .{ .read = true, .write = true, .exec = true });
+        try g.zero(owner, base);
+        const dirty = try g.fault(owner, base + 4096, true, false);
+        @memset(G2.data(dirty.paddr), 0xd2);
+        const old_table = g.entry(owner, base).cow_table;
+        try state.setVmaProtRange(owner, base + 8192, 4096, .{ .read = true, .exec = true });
+        try std.testing.expect(!state.nativeCowTableIsUnique(old_table));
+        try std.testing.expect(!state.nativeVmaInitialMapping(owner, base + 4096).?.prot.write);
+        try std.testing.expect(!state.nativeVmaFaultMapping(owner, base + 4096, false, false).?.prot.write);
+        const ready = state.prepareNativeVmaFaultMapping(owner, base + 4096, false, false);
+        try std.testing.expect(ready.kind == .ready and !ready.mapping.prot.write);
+        try std.testing.expect(state.prepareNativeVmaCowMapping(owner, base, true, false).kind == .locked_slow_path);
+        const zero = try g.fault(owner, base, false, exec);
+        try G2.expectPattern(zero.paddr, 0);
+        const before = g.entry(owner, base);
+        const after = g.entry(owner, base + 8192);
+        try std.testing.expect(!std.meta.eql(old_table, before.cow_table));
+        try std.testing.expect(std.meta.eql(old_table, after.cow_table));
+        try std.testing.expectEqual(@as(u32, 0), before.cow_page_offset);
+        try std.testing.expectEqual(@as(u32, 2), after.cow_page_offset);
+        const copied_dirty = state.entryDirtyPagePaddr(before, base + 4096).?;
+        try std.testing.expect(copied_dirty != dirty.paddr);
+        try G2.expectPattern(copied_dirty, 0xd2);
+        try G2.expectPattern(dirty.paddr, 0xd2);
+        try G2.expectPattern(state.nativeVmoPagePaddr(original, 0).?, 0x51);
+        try G2.expectPattern(state.nativeVmoPagePaddr(original, 1).?, 0x52);
+        try std.testing.expect(state.entryDirtyPagePaddr(after, base + 8192) == null);
+        try kernel.ReferenceCheck.check(state);
+    }
+}
+
+test "G2 zero source revalidation rejects old base plan" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    _ = try g.map(1, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    g.entry(owner, base).flags.fork_cow = true;
+    const plan = state.prepareNativeVmaCowMapping(owner, base, true, false);
+    try std.testing.expect(plan.kind == .allocate_copy and plan.source_paddr != 0);
+    try std.testing.expect(state.nativeVmaCowPlanSourceIsCurrent(owner, plan));
+    try g.zero(owner, base);
+    try std.testing.expect(!state.nativeVmaCowPlanSourceIsCurrent(owner, plan));
+    var loan = try @import("state/vmo.zig").allocatePrivateZeroLoan(state, g.f.free_list);
+    defer loan.finish(false);
+    try std.testing.expect(state.commitNativeVmaCowMapping(owner, plan, loan.paddr, g.f.free_list) == null);
+    try std.testing.expect(g.entry(owner, base).cow_table.isNull());
+}
+
+test "G2 ordinary initial mapping cannot merge into zero baseline" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const old = try g.map(1, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    const adjacent = try state.createAnonymousVmaWithPages(owner, base + 4096, 4096, .{ .read = true, .write = true }, .{ .read = true, .write = true }, .{ .private = true, .anonymous = true }, g.f.free_list);
+    try std.testing.expect(!std.meta.eql(old, adjacent));
+    try std.testing.expectEqual(@as(u64, 4096), g.entry(owner, base).size_bytes);
+    try std.testing.expect(g.entry(owner, base).private_zero_base);
+    const fresh = g.entry(owner, base + 4096);
+    try std.testing.expect(!fresh.private_zero_base and !fresh.flags.fork_cow and fresh.cow_table.isNull());
+    try std.testing.expectEqual(@as(u64, 0), fresh.vmo_offset);
+    try std.testing.expectEqual(@as(u32, 0), fresh.cow_page_offset);
+    try std.testing.expect(state.nativeVmaInitialMapping(owner, base + 4096) == null);
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 strict runtime ordinary copy plan preserves A" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const ref = try g.map(3, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    const original = state.nativeVmoPagePaddr(ref, 1).?;
+    g.entry(owner, base).flags.fork_cow = true;
+    try std.testing.expect(!g.entry(owner, base).private_zero_base);
+    const mapping = try g.fault(owner, base + 4096, true, false);
+    // Legacy host physical copying is stubbed. This fixture constrains the
+    // real runtime lock/plan path and PA transfer, not legacy copied bytes.
+    try std.testing.expect(mapping.paddr != original);
+    try std.testing.expectEqual(@as(?u64, mapping.paddr), state.entryDirtyPagePaddr(g.entry(owner, base), base + 4096));
+    try std.testing.expectEqual(@as(?u64, original), state.nativeVmoPagePaddr(ref, 1));
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 zero mremap sliced move keeps distinct VMO and COW offsets" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const ref = try state.createNativeVmo(.anonymous, 10 * 4096);
+    try state.createVmaWithRetainedVmo(owner, base, 3 * 4096, .{ .read = true, .write = true }, .{ .read = true, .write = true }, .{ .private = true, .anonymous = true }, ref, 7 * 4096);
+    for (7..10) |i| {
+        const pa = (try state.allocPhysicalPage(g.f.free_list)).paddr;
+        @memset(G2.data(pa), 0x65);
+        try state.installNativeVmoPages(ref, i, &.{pa}, g.f.free_list);
+    }
+    try g.zero(owner, base);
+    const dirty = try g.fault(owner, base + 4096, true, false);
+    @memset(G2.data(dirty.paddr), 0xe6);
+    const old_cow = g.entry(owner, base).cow_table;
+    const target = base + 0x200000;
+    try std.testing.expect(vm.lockVmTransaction(owner));
+    defer vm.unlockVmTransaction(owner);
+    var move = try state.prepareMremapWithFreeList(owner, base + 4096, 2 * 4096, 4096, target, true, true, g.f.free_list);
+    defer state.discardMremapPrepared(&move, g.f.free_list);
+    try std.testing.expectEqual(@as(u64, 8 * 4096), move.destination.vmo_offset);
+    try std.testing.expectEqual(@as(u32, 1), move.destination.cow_page_offset);
+    try std.testing.expect(move.destination.private_zero_base);
+    try std.testing.expectEqual(old_cow, move.destination.cow_table);
+    try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(owner, base + 4096, 2 * 4096));
+    try std.testing.expectEqual(target, state.commitMremapPrepared(&move, g.f.free_list));
+    const kept = g.entry(owner, target);
+    try std.testing.expectEqual(@as(u64, 8 * 4096), kept.vmo_offset);
+    try std.testing.expectEqual(@as(u32, 1), kept.cow_page_offset);
+    try std.testing.expectEqual(@as(?u64, dirty.paddr), state.resolveNativeVmaContent(kept, target, .resolved).residentPaddr());
+    try G2.expectPattern(dirty.paddr, 0xe6);
+    try std.testing.expect(g.entry(owner, base).private_zero_base);
+    try std.testing.expectEqual(@as(u64, 7 * 4096), g.entry(owner, base).vmo_offset);
+    try std.testing.expectEqual(@as(u32, 0), g.entry(owner, base).cow_page_offset);
+    try std.testing.expect(state.vmaEntryForVaConst(owner, base + 4096) == null);
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 direct prepared COW winner and locked slow private ownership" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const vmo = @import("state/vmo.zig");
+    const original = try g.map(4, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    // Keep the table identity fixed across this defensive winner case. A plan
+    // naming null table is correctly stale after another fault creates one.
+    _ = try g.fault(owner, base + 3 * 4096, false, false);
+    try std.testing.expect(vm.lockVmTransaction(owner));
+    defer vm.unlockVmTransaction(owner);
+    const plan = state.prepareNativeVmaCowMapping(owner, base, true, false);
+    try std.testing.expect(plan.kind == .allocate_zero and plan.private_zero_base);
+    var first = try vmo.allocatePrivateZeroLoan(state, g.f.free_list);
+    var installed = false;
+    defer first.finish(installed);
+    const mapping = state.commitNativeVmaCowMapping(owner, plan, first.paddr, g.f.free_list).?;
+    installed = mapping.paddr == first.paddr;
+    try std.testing.expect(installed);
+    try G2.expectPattern(mapping.paddr, 0);
+    var loser = try vmo.allocatePrivateZeroLoan(state, g.f.free_list);
+    defer loser.finish(false);
+    const winner = state.commitNativeVmaCowMapping(owner, plan, loser.paddr, g.f.free_list).?;
+    try std.testing.expectEqual(mapping.paddr, winner.paddr);
+    try std.testing.expect(winner.paddr != loser.paddr);
+    const ready = state.prepareNativeVmaCowMapping(owner, base, true, false);
+    try std.testing.expect(ready.kind == .ready);
+    try std.testing.expectEqual(mapping.paddr, ready.mapping.paddr);
+    const slow = state.ensureNativeVmaCowMappingLockedSlow(owner, base + 4096, true, false, g.f.free_list).?;
+    try G2.expectPattern(slow.paddr, 0);
+    try std.testing.expectEqual(slow.paddr, state.nativeVmaInitialMapping(owner, base + 4096).?.paddr);
+    const read_plan = state.prepareNativeVmaFaultMapping(owner, base + 8192, false, false);
+    try std.testing.expect(read_plan.kind == .allocate_zero and read_plan.private_zero_base);
+    const read = try state.commitFreshNativeVmaFaultMapping(owner, read_plan, g.f.free_list);
+    try G2.expectPattern(read.paddr, 0);
+    try std.testing.expectEqual(@as(?u64, read.paddr), state.entryDirtyPagePaddr(g.entry(owner, base), base + 8192));
+    for (0..4) |i| try G2.expectPattern(state.nativeVmoPagePaddr(original, i).?, @intCast(0x51 + i));
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "G2 zero fault all prepare allocations rollback and rejected returns retain ownership" {
+    var g = try G2.start(); defer g.end();
+    try @import("state/vma_zero_fault_oom_test.zig").run(g.f.state, g.f.free_list);
+}
+
+test "G2 futex RMW rejects shared zero table even with writable stale PTE" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const keys = @import("memory/futex_key.zig");
+    const resolver = @import("syscall/runtime.zig").ResolverTestSupport;
+    const k = @import("syscalls.zig").KernelLockTestSupport;
+    _ = try g.map(3, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    const dirty = try g.fault(owner, base + 4096, true, false);
+    try state.setVmaProtRange(owner, base + 8192, 4096, .{ .read = true });
+    const e = g.entry(owner, base);
+    try std.testing.expect(!e.flags.fork_cow and e.flags.anonymous and e.private_zero_base);
+    try std.testing.expect(!state.nativeCowTableIsUnique(e.cow_table));
+    try std.testing.expect(vm.lockVmTransaction(owner));
+    try std.testing.expect(vm.invalidatePresentUserLinearRegionPtes(owner, base + 4096, 4096));
+    try vm.mapNativeVmaFaultPageResult(owner, base + 4096, .{ .paddr = dirty.paddr, .prot = .{ .read = true, .write = true } });
+    vm.unlockVmTransaction(owner);
+    const allocations = invocation_allocator.calls;
+    const pt_allocations = pt_alloc_calls;
+    k.unlock();
+    {
+        defer k.lock();
+        const identity = try resolver.resolve(state, owner, base + 4096 + 4, .key_only);
+        try std.testing.expect(identity.eql(try resolver.resolve(state, owner, base + 4096 + 4, .wait_read)));
+        try std.testing.expectError(keys.Error.BadMapping, resolver.resolve(state, owner, base + 4096 + 4, .rmw_write));
+    }
+    try std.testing.expectEqual(allocations, invocation_allocator.calls);
+    try std.testing.expectEqual(pt_allocations, pt_alloc_calls);
+}
+
+test "G2 zero growth prepare later-copy OOM rolls back all visible state" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const vmo = @import("state/vmo.zig");
+    const ref = try g.map(3, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    var source: [3]u64 = undefined;
+    for (&source, 0..) |*pa, i| {
+        pa.* = (try g.fault(owner, base + i * 4096, true, false)).paddr;
+        @memset(G2.data(pa.*), @as(u8, @intCast(0xb1 + i)));
+    }
+    _ = kernel.discard_pages.global.reclaim();
+    const before = g.entry(owner, base).*;
+    const refs = state.nativeVmoRefCount(ref).?;
+    const free = g.f.free_list.pageCount();
+    const active = state.getVmaTable(owner).?.active_count;
+    defer vmo.test_private_zero_allocator = null;
+    // Every currently visible page requires a pre-allocation return record.
+    // Scan each reservation, including failure after earlier copied pages.
+    for (1..5) |nth| {
+        var issuer: kernel.InvocationStorageTestAllocator = .{};
+        defer issuer.deinit();
+        issuer.fail_at = nth;
+        vmo.test_private_zero_allocator = issuer.interface();
+        {
+        try std.testing.expect(vm.lockVmTransaction(owner));
+        defer vm.unlockVmTransaction(owner);
+        if (state.prepareMremapWithFreeList(owner, base, 3 * 4096, 5 * 4096, base + 0x300000, true, true, g.f.free_list)) |value| {
+            var prepared = value;
+            defer state.discardMremapPrepared(&prepared, g.f.free_list);
+            try std.testing.expectEqual(@as(usize, 4), nth);
+            try std.testing.expectEqual(@as(usize, 3), issuer.calls);
+        } else |err| {
+            try std.testing.expectEqual(kernel.KernelError.OutOfFreePages, err);
+            try std.testing.expect(nth <= 3);
+            try std.testing.expectEqual(nth, issuer.calls);
+        }
+        }
+        _ = kernel.discard_pages.global.reclaim();
+        try std.testing.expectEqual(@as(usize, 0), issuer.active());
+        try std.testing.expectEqual(free, g.f.free_list.pageCount());
+        try std.testing.expectEqual(active, state.getVmaTable(owner).?.active_count);
+        try std.testing.expectEqual(refs, state.nativeVmoRefCount(ref).?);
+        try std.testing.expectEqual(before.cow_table, g.entry(owner, base).cow_table);
+        try std.testing.expect(g.entry(owner, base).private_zero_base);
+        try std.testing.expect(state.vmaEntryForVaConst(owner, base + 0x300000) == null);
+        for (source, 0..) |pa, i| {
+            try std.testing.expectEqual(@as(?u64, pa), state.resolveNativeVmaContent(g.entry(owner, base), base + i * 4096, .resolved).residentPaddr());
+            try G2.expectPattern(pa, @intCast(0xb1 + i));
+            try G2.expectPattern(state.nativeVmoPagePaddr(ref, i).?, @intCast(0x51 + i));
+        }
+        try kernel.ReferenceCheck.check(state);
+    }
+    std.debug.print("G2 growth loan reservations: 3 nth OOM rollbacks and control passed\n", .{});
+}
+
+test "G2 zero growth rollback keeps rejected candidate until PMM accepts" {
+    var g = try G2.start(); defer g.end();
+    const state = g.f.state;
+    const vmo = @import("state/vmo.zig");
+    _ = try g.map(3, .{ .read = true, .write = true }, .{ .read = true, .write = true });
+    try g.zero(owner, base);
+    var source: [3]u64 = undefined;
+    for (&source, 0..) |*pa, i| {
+        pa.* = (try g.fault(owner, base + i * 4096, true, false)).paddr;
+        @memset(G2.data(pa.*), @as(u8, @intCast(0xc1 + i)));
+    }
+    _ = kernel.discard_pages.global.reclaim();
+    const free = g.f.free_list.pageCount();
+    const original_cow = g.entry(owner, base).cow_table;
+    const Hook = struct {
+        var calls: usize = 0;
+        var candidate: u64 = 0;
+        var hold: ?kernel.DmaRetentionTestHold = null;
+        fn zero(pa: u64) bool {
+            calls += 1;
+            if (calls == 2) {
+                candidate = pa;
+                hold = kernel.DmaRetentionTestHold.init(pa, 1) catch unreachable;
+                return false;
+            }
+            return sharedZeroPage(pa);
+        }
+    };
+    var issuer: kernel.InvocationStorageTestAllocator = .{};
+    defer issuer.deinit();
+    vmo.test_private_zero_allocator = issuer.interface();
+    defer vmo.test_private_zero_allocator = null;
+    Hook.calls = 0;
+    Hook.candidate = 0;
+    Hook.hold = null;
+    defer if (Hook.hold) |*hold| hold.end();
+    state.zero_physical_page_hook = Hook.zero;
+    defer state.zero_physical_page_hook = sharedZeroPage;
+    {
+        try std.testing.expect(vm.lockVmTransaction(owner));
+        defer vm.unlockVmTransaction(owner);
+        try std.testing.expectError(kernel.KernelError.InvalidState, state.prepareMremapWithFreeList(owner, base, 3 * 4096, 5 * 4096, base + 0x400000, true, true, g.f.free_list));
+    }
+    try std.testing.expectEqual(@as(usize, 2), Hook.calls);
+    try std.testing.expect(Hook.candidate != 0);
+    try std.testing.expectError(kernel.KernelError.PageQuarantined, g.f.free_list.validateReturnPage(Hook.candidate));
+    _ = kernel.discard_pages.global.reclaim();
+    try std.testing.expectEqual(free - 1, g.f.free_list.pageCount());
+    try std.testing.expectEqual(@as(usize, 1), issuer.active());
+    try std.testing.expectEqual(original_cow, g.entry(owner, base).cow_table);
+    try std.testing.expect(state.vmaEntryForVaConst(owner, base + 0x400000) == null);
+    for (source, 0..) |pa, i| try G2.expectPattern(pa, @intCast(0xc1 + i));
+    Hook.hold.?.end();
+    Hook.hold = null;
+    _ = kernel.discard_pages.global.reclaim();
+    try std.testing.expectEqual(free, g.f.free_list.pageCount());
+    try std.testing.expectEqual(@as(usize, 0), issuer.active());
+    try std.testing.expectEqual(@as(usize, 0), kernel.discard_pages.global.reclaim());
+    try kernel.ReferenceCheck.check(state);
+}
+
+test "PROCESS_MAP records the flags pkey in prot, max_prot and PTEs on every path" {
+    const abi = @import("kernel_abi_root");
+    const sc = @import("syscall/numbers.zig");
+    const pa = abi.process_abi;
+    const v = abi.vm_abi;
+    var f = try MmioRetirementFixture.start();
+    defer f.end();
+    const k = @import("syscalls.zig").KernelLockTestSupport;
+    k.lock();
+    defer k.unlock();
+    try f.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 256 * 4096 }});
+    try f.free_list.seedContiguousRange(physical, 128);
+    // Resident pages: a shared PROCESS_MAP installs its PTEs eagerly.
+    const vmo = try f.state.createAnonymousVmoFd(owner, 4 * 4096, .{ .map_read = true, .map_write = true, .map_exec = true, .share = true, .close = true }, .{}, 16);
+    // Pages outside the seeded free range, so the PMM never hands them out.
+    try f.state.installNativeVmoPages(f.state.nativeVmoRefForFd(owner, vmo).?, 0, &.{ physical + 200 * 4096, physical + 201 * 4096 }, null);
+    const process_fd = try f.state.createProcessFd(owner, .{ .principal_raw = @intFromEnum(owner), .state = .active, .exit_code = 0 }, .{ .map_into = true, .close = true }, .{}, 16);
+    var h: @import("syscalls.zig").Hooks = undefined;
+    h.free_list = f.free_list;
+    h.copy_user_bytes_from_va = copyIteratorBatch;
+    const key: u64 = 5;
+    const key_bits = key << pa.process_map_pkey_shift;
+    const Map = struct {
+        fn call(hh: anytype, st: *kernel.KernelState, fd: u64, vmo_fd: u64, va: u64, prot: u64, flags: u64) u64 {
+            var frame = std.mem.zeroes(@import("interrupts.zig").TrapFrame);
+            frame.rax = sc.syscall_process_map;
+            frame.rdi = fd; frame.rsi = vmo_fd; frame.rdx = va;
+            frame.r10 = 4096; frame.r8 = prot; frame.r9 = flags;
+            return @import("syscall/process.zig").dispatch(hh, st, owner, &frame).?;
+        }
+    };
+    const fd_private = base;
+    const fd_shared = base + (1 << 21);
+    const anon = base + (2 << 21);
+    const replaced = base + (3 << 21);
+    try std.testing.expectEqual(fd_private, Map.call(h, f.state, process_fd, vmo, fd_private, v.prot_read | v.prot_exec, pa.process_map_flag_private | key_bits));
+    try std.testing.expectEqual(fd_shared, Map.call(h, f.state, process_fd, vmo, fd_shared, v.prot_read, pa.process_map_flag_shared | key_bits));
+    try std.testing.expectEqual(anon, Map.call(h, f.state, process_fd, 0, anon, v.prot_read | v.prot_write, pa.process_map_flag_private | pa.process_map_flag_anonymous | key_bits));
+    // REPLACE, anonymous and FD: the replacement carries its own key.
+    try std.testing.expectEqual(replaced, Map.call(h, f.state, process_fd, 0, replaced, 0, pa.process_map_flag_private | pa.process_map_flag_anonymous));
+    try std.testing.expectEqual(replaced, Map.call(h, f.state, process_fd, 0, replaced, v.prot_read, pa.process_map_flag_private | pa.process_map_flag_anonymous | pa.process_map_flag_replace | key_bits));
+    try std.testing.expectEqual(fd_private, Map.call(h, f.state, process_fd, vmo, fd_private, v.prot_read, pa.process_map_flag_private | pa.process_map_flag_replace | (@as(u64, 6) << pa.process_map_pkey_shift)));
+    // Bits 4..7 stay unknown.
+    for (4..8) |bit| try std.testing.expectEqual(sc.syscall_err_invalid, Map.call(h, f.state, process_fd, vmo, base + (4 << 21), v.prot_read, pa.process_map_flag_private | (@as(u64, 1) << @intCast(bit))));
+    // Batch: a keyed and an unkeyed entry each keep their own key.
+    iterator_batch_entries = .{
+        .{ vmo, base + (5 << 21), 4096, v.prot_read, 0, pa.process_map_flag_shared | key_bits },
+        .{ vmo, base + (6 << 21), 4096, v.prot_read, 4096, pa.process_map_flag_shared },
+    };
+    var frame = std.mem.zeroes(@import("interrupts.zig").TrapFrame);
+    frame.rax = sc.syscall_process_map_batch; frame.rdi = process_fd; frame.rsi = 0x1000; frame.rdx = 2;
+    try std.testing.expectEqual(sc.syscall_ok, @import("syscall/process.zig").dispatch(h, f.state, owner, &frame).?);
+    const expected = [_][2]u64{ .{ fd_private, 6 }, .{ fd_shared, key }, .{ anon, key }, .{ replaced, key }, .{ base + (5 << 21), key }, .{ base + (6 << 21), 0 } };
+    for (expected) |pair| {
+        const entry = f.state.vmaEntryForVaConst(owner, pair[0]).?;
+        try std.testing.expectEqual(@as(u4, @intCast(pair[1])), entry.prot.pkey);
+        try std.testing.expectEqual(@as(u4, @intCast(pair[1])), entry.max_prot.pkey);
+        if (vm.PresentLeafTestSupport.entry(owner, pair[0]) == null) {
+            const mapping = @import("user_copy.zig").resolveNativeVmaFaultMappingWithAddressSpaceLocked(f.state, f.free_list, owner, pair[0], false, false).?;
+            try std.testing.expect(vm.mapNativeVmaFaultPage(owner, pair[0], mapping));
+        }
+        const leaf = vm.PresentLeafTestSupport.entry(owner, pair[0]).?;
+        try std.testing.expectEqual(pair[1], (leaf >> vm.PresentLeafTestSupport.pkey_shift) & 0xF);
+    }
+    // MPROTECT changes permissions, never the key.
+    try std.testing.expectEqual(sc.syscall_ok, try f.syscall(sc.syscall_mprotect, .{ anon, 4096, v.prot_read, 0, 0, 0 }));
+    try std.testing.expectEqual(@as(u4, @intCast(key)), f.state.vmaEntryForVaConst(owner, anon).?.prot.pkey);
+    vm.clearUserAddressSpace(owner);
+    f.state.releasePrincipalNativeMemory(owner, f.free_list);
 }

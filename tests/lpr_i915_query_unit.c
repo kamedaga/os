@@ -15,9 +15,9 @@ static unsigned char page[4096];
 static void *allocation;
 static unsigned creates, destroys, calls;
 static int failure, corruption, mode;
-static pacha_fd_t lpr_create_tty_wire_page(void **out)
+static pacha_fd_t lpr_create_drm_wire_page(void **out)
 { ++creates; *out=page; memset(page,0xcc,sizeof(page)); return 20; }
-static void lpr_destroy_tty_wire_page(pacha_fd_t fd,void *p)
+static void lpr_destroy_drm_wire_page(pacha_fd_t fd,void *p)
 { assert(fd==20 && p==page); ++destroys; }
 static void *lpr_gpud_drm_payload(void *p) { return p; }
 static int lpr_drm_aux_create(uint64_t bytes,int reusable,pacha_fd_t *fd,void **out,uint64_t *size)

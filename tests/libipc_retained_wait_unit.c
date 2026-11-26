@@ -4,14 +4,14 @@
 #include <string.h>
 #include "pacha/ipc.h"
 
-static uint64_t flags_seen[16];
+static uint64_t flags_seen[18];
 static unsigned calls, invalidate_once, not_ready_once, error_once;
 
 long pacha_syscall4(uint64_t nr, uint64_t address, uint64_t count,
     uint64_t timeout, uint64_t flags)
 {
     assert(nr == PACHA_FD_SYSCALL_WAIT_MANY);
-    assert(count > 0 && count <= 256);
+    assert(count > 0 && count <= (flags ? PACHA_PERSISTENT_POLL_MAX_FDS : PACHA_POLL_MAX_FDS));
     assert(calls < sizeof(flags_seen) / sizeof(flags_seen[0]));
     flags_seen[calls++] = flags;
     struct pacha_pollfd *fds = (void *)(uintptr_t)address;
@@ -83,5 +83,12 @@ int main(void)
     assert(pacha_service_wait_init(&set, 16) == 0);
     assert(pacha_service_wait_retained(&set, &another, 1) == 1);
     assert(flags_seen[15] == PACHA_FD_WAIT_SET_REPLACE);
+    static struct pacha_fd_wait_retained_item large[PACHA_PERSISTENT_POLL_MAX_FDS];
+    struct pacha_fd_wait_retained extended = { .large = &large };
+    assert(pacha_fd_wait_many_retained(&extended, fds, 257, 0) == PACHA_ERR_NOT_READY);
+    assert(pacha_fd_wait_many_retained(&extended, fds, 257, 1) == 1);
+    assert(flags_seen[16] == PACHA_FD_WAIT_SET_REPLACE);
+    assert(flags_seen[17] == PACHA_FD_WAIT_SET_REUSE);
+    assert(fds[256].revents == PACHA_FD_EVENT_READABLE);
     puts("LIBIPC_RETAINED_WAIT_UNIT=OK");
 }

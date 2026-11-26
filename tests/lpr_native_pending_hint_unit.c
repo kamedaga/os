@@ -46,6 +46,14 @@ int64_t lpr_pacha_syscall2(uint64_t nr, uint64_t operation, uint64_t argument)
     return 0; /* no claim: the existing dispatch frame must remain reusable */
 }
 
+int64_t lpr_deliver_pending_frame(const struct lpr_linux_user_frame *captured,
+    uint64_t fp_state)
+{
+    if (fp_state != captured->fp_state) return -1;
+    return lpr_pacha_syscall2(PACHAOS_SYSCALL_PROCESS_SIGNAL_CTL,
+        PACHAOS_PROCESS_SIGNAL_CTL_DELIVER_PENDING_FRAME, (uintptr_t)captured);
+}
+
 int64_t lpr_pacha_syscall3(uint64_t n, uint64_t a, uint64_t b, uint64_t c)
 { (void)n; (void)a; (void)b; (void)c; return 0; }
 int64_t lpr_pacha_syscall4(uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t flags)

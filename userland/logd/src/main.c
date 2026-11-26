@@ -18,6 +18,7 @@
 
 #define LOGD_PATH "/run/pacha/service.log"
 #define KERNEL_LOG_PATH "/run/pacha/kernel.log"
+#define POWER_LOG_PATH "/run/pacha/power.log"
 #define LOGD_DIR "/run/pacha"
 #define LOGD_RING_BYTES 7168u
 #define KERNEL_LOG_RING_BYTES (64u * 1024u)
@@ -37,6 +38,9 @@ struct logd_state {
     struct logd_pending pending[LOGD_PENDING_SLOTS];
     char ring[LOGD_RING_BYTES];
     size_t used;
+    char power_ring[LOGD_RING_BYTES];
+    size_t power_used;
+    unsigned power_dirty;
     char kernel_ring[KERNEL_LOG_RING_BYTES];
     size_t kernel_used;
     uint64_t kernel_cursor;
@@ -152,12 +156,26 @@ static int drain_kernel_log(struct logd_state *state)
     return dirty;
 }
 
+static void append_line(char *ring, size_t *length, const char *line, size_t bytes)
+{
+    while (*length + bytes > LOGD_RING_BYTES) {
+        const char *end = memchr(ring, '\n', *length);
+        if (!end) { *length = 0; break; }
+        const size_t removed = (size_t)(end - ring) + 1;
+        memmove(ring, ring + removed, *length - removed);
+        *length -= removed;
+    }
+    memcpy(ring + *length, line, bytes);
+    *length += bytes;
+}
+
 static void ring_append(struct logd_state *state, unsigned source,
     const char *text, size_t length)
 {
     const char *prefix = source == 0 ? "logd: " :
         source == PACHA_LOG_SOURCE_NETD ? "netd: " :
         source == PACHA_LOG_SOURCE_KOBOX2_NET ? "kobox2-net: " :
+        source == PACHA_LOG_SOURCE_KOBOX2_POWER ? "kobox2-power: " :
         source == PACHA_LOG_SOURCE_GPUD ? "gpud: " :
         source == PACHA_LOG_SOURCE_KOBOX2_GPU ? "kobox2-gpu: " : "unknown: ";
     char line[320];
@@ -180,15 +198,11 @@ static void ring_append(struct logd_state *state, unsigned source,
     }
     while (used > prefix_bytes && line[used - 1] == ' ') --used;
     line[used++] = '\n';
-    while (state->used + used > LOGD_RING_BYTES) {
-        const char *end = memchr(state->ring, '\n', state->used);
-        if (!end) { state->used = 0; break; }
-        const size_t removed = (size_t)(end - state->ring) + 1;
-        memmove(state->ring, state->ring + removed, state->used - removed);
-        state->used -= removed;
+    append_line(state->ring, &state->used, line, used);
+    if (source == PACHA_LOG_SOURCE_KOBOX2_POWER) {
+        append_line(state->power_ring, &state->power_used, line, used);
+        state->power_dirty = 1;
     }
-    memcpy(state->ring + state->used, line, used);
-    state->used += used;
 }
 
 static int accept_fragment(struct logd_state *state,
@@ -204,6 +218,7 @@ static int accept_fragment(struct logd_state *state,
     const unsigned bytes = (unsigned)(metadata & 0xffu);
     if ((source != PACHA_LOG_SOURCE_NETD &&
             source != PACHA_LOG_SOURCE_KOBOX2_NET &&
+            source != PACHA_LOG_SOURCE_KOBOX2_POWER &&
             source != PACHA_LOG_SOURCE_GPUD &&
             source != PACHA_LOG_SOURCE_KOBOX2_GPU) || record == 0 ||
         count == 0 || count > PACHA_LOG_MAX_FRAGMENTS || index >= count ||
@@ -298,26 +313,26 @@ int main(int argc, char **argv)
     struct pacha_fd_wait_retained wait_set = {0};
     for (;;) {
         struct pacha_ipc_msg message = {0};
-        if (state.kernel_timer_fd >= 16) {
-            struct pacha_pollfd waits[2] = {
-                { .fd = (pacha_fd_t)config.endpoint_fd, .events = PACHA_FD_EVENT_READABLE },
-                { .fd = state.kernel_timer_fd, .events = PACHA_FD_EVENT_READABLE },
-            };
-            status = (pacha_fd_t)pacha_fd_wait_many_retained(&wait_set,
-                waits, 2, PACHA_FD_WAIT_FOREVER);
-            if (status < 0) break;
-            if (waits[1].revents & PACHA_FD_EVENT_READABLE) {
-                uint64_t expirations = 0;
-                (void)pacha_fd_read(state.kernel_timer_fd, &expirations,
-                    sizeof(expirations));
-                if (drain_kernel_log(&state) > 0) state.kernel_publish_pending = 1;
-                if (state.kernel_publish_pending &&
-                    publish_file(&state, KERNEL_LOG_PATH,
-                        state.kernel_ring, state.kernel_used) == 0)
-                    state.kernel_publish_pending = 0;
-            }
-            if (!(waits[0].revents & PACHA_FD_EVENT_READABLE)) continue;
+        /* Kernel log sampling is optional. Service logs always need a
+         * blocking wake source, including boots without a kernel ring. */
+        struct pacha_pollfd waits[2] = {
+            { .fd = (pacha_fd_t)config.endpoint_fd, .events = PACHA_FD_EVENT_READABLE },
+            { .fd = state.kernel_timer_fd, .events = PACHA_FD_EVENT_READABLE },
+        };
+        status = (pacha_fd_t)pacha_fd_wait_many_retained(&wait_set,
+            waits, state.kernel_timer_fd >= 16 ? 2 : 1, PACHA_FD_WAIT_FOREVER);
+        if (status < 0) break;
+        if (waits[1].revents & PACHA_FD_EVENT_READABLE) {
+            uint64_t expirations = 0;
+            (void)pacha_fd_read(state.kernel_timer_fd, &expirations,
+                sizeof(expirations));
+            if (drain_kernel_log(&state) > 0) state.kernel_publish_pending = 1;
+            if (state.kernel_publish_pending &&
+                publish_file(&state, KERNEL_LOG_PATH,
+                    state.kernel_ring, state.kernel_used) == 0)
+                state.kernel_publish_pending = 0;
         }
+        if (!(waits[0].revents & PACHA_FD_EVENT_READABLE)) continue;
         status = pacha_ipc_recv((pacha_fd_t)config.endpoint_fd, &message);
         if (status != 0) continue;
         unsigned dirty = accept_fragment(&state, &message);
@@ -330,6 +345,8 @@ int main(int argc, char **argv)
             dirty |= (unsigned)accept_fragment(&state, &message);
         }
         if (dirty) {
+            if (state.power_dirty && publish_file(&state, POWER_LOG_PATH,
+                    state.power_ring, state.power_used) == 0) state.power_dirty = 0;
             status = publish(&state);
             if (status != 0)
                 fprintf(stderr, "[logd] RAM log update failed status=%d\n", status);

@@ -26,16 +26,17 @@ struct gpud_drm_translation {
     uint64_t generation, frontend_handle, session_id;
     uint32_t profile_kind, command_set_id, command_id, queue_class;
     size_t command_size;
-    unsigned char command[GPUD_DRM_COMMAND_BYTES];
     /* Independently registered command data. VERSION and GET_CAPS write it;
      * EXECBUFFER and CONTEXT_INIT read it. No local pointer is serialized. */
     kb2_gpu_region_t region;
     uint32_t version_capacity[3];
     uint32_t output_capacity[4], output_offset[4];
     size_t staged_input_size;
-    unsigned char staged_input[GPUD_DRM_STAGED_INPUT_BYTES];
     uint64_t mapping_id, mapping_length, mapping_exchange;
     uint32_t mapping_rights, mapping_cache_policy, mapping_handle, mapping_cache_kind;
+    unsigned char staged_input[GPUD_DRM_STAGED_INPUT_BYTES];
+    /* Only command_size encoded bytes are part of the result. */
+    unsigned char command[GPUD_DRM_COMMAND_BYTES];
 };
 
 /* Frontend only; never link this gpud DRM service ABI into the GPL core.

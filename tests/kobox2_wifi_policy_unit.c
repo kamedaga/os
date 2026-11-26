@@ -16,6 +16,9 @@ int main(void)
     assert(kobox_wifi_status_completed(duplicate, sizeof(duplicate) - 1) == -EPROTO);
     assert(kobox_wifi_status_completed(suffix, sizeof(suffix) - 1) == 0);
     assert(kobox_wifi_status_completed(good, sizeof(good)) == -EPROTO);
+    const char absent[] = "FAIL-NO-IFNAME-MATCH\n";
+    assert(kobox_wifi_status_completed(absent, sizeof(absent) - 1) == 0);
+    assert(kobox_wifi_status_completed(absent, sizeof(absent) - 2) == -EPROTO);
     assert(kobox_wifi_status_completed(NULL, 0) == -EPROTO);
 
     char request[4097];

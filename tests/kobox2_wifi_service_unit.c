@@ -70,15 +70,53 @@ void *__kmalloc_large_noprof(size_t size, unsigned int flags)
 }
 void kfree(const void *p) { if (p) --live_allocations; free((void *)p); }
 
+static int listener, peer, bus_ready;
+void *nla_find(const void *attributes, int length, int type)
+{
+    (void)attributes; (void)length; (void)type; abort();
+}
+void *dev_get_by_name(void *net, const char *name)
+{
+    (void)net; (void)name; abort();
+}
+int kobox_linux_net_port_perf_request(struct kobox_linux_net_port *port,
+    const void *request, size_t length, void *reply, size_t capacity, size_t *received)
+{
+    (void)port; (void)request; (void)length; (void)reply; (void)capacity; (void)received;
+    return 0;
+}
+int kernel_listen(void *socket, int backlog)
+{
+    assert(socket == &listener && backlog == 1);
+    return 0;
+}
+int kernel_accept(void *socket, void **out, int flags)
+{
+    assert(socket == &listener && flags);
+    if (!bus_ready) return -EAGAIN;
+    *out = &peer;
+    return 0;
+}
+
 struct status_kvec { void *base; size_t length; };
 int sock_create_kern(void *net, int family, int type, int protocol, void **out)
 {
+    if (type == SOCK_STREAM) {
+        assert(net && family == AF_UNIX && !protocol);
+        *out = &listener;
+        return 0;
+    }
     assert(net && family == AF_UNIX && type == SOCK_DGRAM && !protocol && !query_live);
     *out = &query_token; query_live = 1;
     return 0;
 }
 int kernel_bind(void *socket, const void *address, int length)
 {
+    if (socket == &listener) {
+        assert(length == 2 + sizeof(KOBOX_WIFI_BUS_NAME));
+        assert(!memcmp((const char *)address + 2, "\0" KOBOX_WIFI_BUS_NAME, sizeof(KOBOX_WIFI_BUS_NAME)));
+        return 0;
+    }
     assert(socket == &query_token && length == 110);
     assert(!memcmp((const char *)address + 2, "\0status-", 8));
     return 0;
@@ -101,6 +139,10 @@ char *bin2hex(char *out, const void *bytes, size_t size)
 int kernel_sendmsg(void *socket, const void *message, const struct status_kvec *v,
     size_t count, size_t length)
 {
+    if (socket == &peer) {
+        assert(message && count == 1 && length == 4 && !memcmp(v->base, "abcd", 4));
+        return 2;
+    }
     assert(socket == &query_token && message && count == 1 && v->length == length);
     assert(length == strlen("IFNAME=wlp88s0 STATUS") &&
         !memcmp(v->base, "IFNAME=wlp88s0 STATUS", length));
@@ -114,6 +156,11 @@ int kernel_sendmsg(void *socket, const void *message, const struct status_kvec *
 int kernel_recvmsg(void *socket, void *message, const struct status_kvec *v,
     size_t count, size_t length, int flags)
 {
+    if (socket == &peer) {
+        assert(message && count == 1 && length >= 3 && (flags & MSG_DONTWAIT));
+        memcpy(v->base, "xyz", 3);
+        return 3;
+    }
     assert(socket == &query_token && message && count == 1 && v->length == length);
     assert(flags & MSG_DONTWAIT);
     if (!query_waiting || hold_status) return -EAGAIN;
@@ -126,6 +173,7 @@ int kernel_recvmsg(void *socket, void *message, const struct status_kvec *v,
 }
 void sock_release(void *socket)
 {
+    if (socket == &listener || socket == &peer) return;
     assert(socket == &query_token && query_live);
     query_live = query_waiting = 0;
     operations[operation_count++] = 'Q';
@@ -165,7 +213,8 @@ int kobox_linux_user_process_spawn(const struct kobox_linux_user_process_config 
     const char *expected[] = {KOBOX_WIFI_PROGRAM, "-Dnl80211", "-i", "wlp88s0",
         "-c", KOBOX_WIFI_CONFIG, "-g", KOBOX_WIFI_CONTROL_ARGUMENT};
     for (size_t i = 0; i < 8; ++i) assert(!strcmp(c->argv[i], expected[i]));
-    assert(!c->argv[8]);
+    if (c->envp) assert(!strcmp(c->argv[8], "-u") && !c->argv[9]);
+    else assert(!c->argv[8]);
     if (spawn_error) return spawn_error;
     *out = (void *)&process_token;
     return 0;
@@ -393,6 +442,24 @@ int main(void)
     assert(startup_failure_reports == 2 && log_reads == 1);
     assert(!kobox_linux_wifi_service_close(s) && !live_allocations);
     control_open_error = 0;
+    const char *const environment[] = {KOBOX_WIFI_BUS_ENV, NULL};
+    c.envp = environment;
+    s = NULL;
+    assert(!kobox_linux_wifi_service_open(&s, (void *)&port_token, &c));
+    assert(!kobox_linux_wifi_service_poll_events(s));
+    const char input[] = KOBOX_WIFI_BUS_EXCHANGE "abcd";
+    assert(kobox_linux_wifi_service_request(s, input, sizeof(input)-1, reply,
+        sizeof(reply), &received) == -EAGAIN);
+    bus_ready = 1;
+    assert(!kobox_linux_wifi_service_request(s, input, sizeof(input)-1, reply,
+        sizeof(reply), &received));
+    uint32_t consumed;
+    memcpy(&consumed, reply, sizeof(consumed));
+    assert(received == sizeof(consumed) + 3 && consumed == 2);
+    assert(!memcmp(reply + sizeof(consumed), "xyz", 3));
+    assert(kobox_linux_wifi_service_configure(s, initial, sizeof(initial)-1) == -EBUSY);
+    assert(!kobox_linux_wifi_service_poll_events(s));
+    assert(!kobox_linux_wifi_service_close(s) && !live_allocations);
     s = NULL; c.capability_mask |= 1u << 21;
     assert(kobox_linux_wifi_service_open(&s, (void *)&port_token, &c) == -EINVAL && !s);
     puts("WiFi service: nonblocking STATUS, repeated CONNECTED, stale-reply rejection, retained events and stop lifetime PASS");

@@ -16,7 +16,7 @@
 
 enum operation { NONE, SCAN, CONNECT, REPLY };
 static struct {
-    int started, ipv4_ready, configuration_error, autoloaded;
+    int started, ipv4_ready, configuration_error, autoloaded, managed;
     pacha_fd_t endpoint;
     uint64_t generation, deadline;
     enum operation pending;
@@ -133,6 +133,11 @@ static unsigned receive_request(uint64_t now_ms)
     memcpy(wifi.pending_id, wifi.seen, sizeof(wifi.pending_id));
     const char *operation = request + 33;
     unsigned transition = 0;
+    if (wifi.managed && (!strcmp(operation, "scan\n") ||
+        !strcmp(operation, "connect\n") || !strcmp(operation, "disconnect\n"))) {
+        complete(-EBUSY, "NetworkManager manages this interface.\n");
+        return 0;
+    }
     if (!strcmp(operation, "scan\n")) {
         uint32_t old_events;
         error = netd_kobox2_wifi_take_events(&old_events);
@@ -197,10 +202,23 @@ static int publish_status(const char *supplicant, int error)
     int connected = !error && field_is(supplicant, "wpa_state", "COMPLETED");
     const char *address = connected && wifi.ipv4_ready && link && link->carrier && policy ?
         policy->address_text : "unconfigured";
+    char lease_fields[256] = "";
+    const struct netd_dhcp_client *dhcp = netd_packet_io_dhcp_status();
+    if (wifi.managed && policy && link && link->carrier && connected && wifi.ipv4_ready &&
+        dhcp && (dhcp->state == NETD_DHCP_BOUND || dhcp->state == NETD_DHCP_RENEWING ||
+                 dhcp->state == NETD_DHCP_REBINDING) &&
+        !memcmp(dhcp->lease.address, policy->address, sizeof(policy->address))) {
+        const uint8_t *server = dhcp->lease.server;
+        snprintf(lease_fields, sizeof(lease_fields),
+            "dhcp_mask=%s\ndhcp_router=%s\ndhcp_dns=%s\ndhcp_expires_ms=%llu\n"
+            "dhcp_server=%u.%u.%u.%u\n",
+            policy->mask_text, policy->gateway_text, policy->dns_text,
+            (unsigned long long)dhcp->expire_ms, server[0], server[1], server[2], server[3]);
+    }
     int size = snprintf(wifi.status, sizeof(wifi.status),
-        "service=%s\nstatus=%d\nconfiguration_status=%d\nip_address=%s\n%s",
+        "service=%s\nstatus=%d\nconfiguration_status=%d\nip_address=%s\n%s%s",
         error ? "error" : "ready", error, wifi.configuration_error,
-        address, error ? "" : supplicant);
+        address, lease_fields, error ? "" : supplicant);
     if (size < 0 || (size_t)size >= sizeof(wifi.status)) return -EOVERFLOW;
     return netd_wifi_file_write(wifi.endpoint, "status", wifi.status, (size_t)size);
 }
@@ -237,7 +255,16 @@ unsigned netd_wifi_control_poll(struct netd_runtime *runtime, uint64_t now_ms)
     unsigned transition = 0;
     if (generation != wifi.generation) {
         wifi.generation = generation;
-        wifi.autoloaded = 0;
+        unsigned char managed = 0;
+        size_t length = 0;
+        int error = netd_kobox2_wifi_command(KOBOX_WIFI_BUS_MANAGED,
+            sizeof(KOBOX_WIFI_BUS_MANAGED) - 1, &managed, sizeof(managed), &length);
+        if (error && error != -EINVAL && error != -EOPNOTSUPP) {
+            wifi.generation = 0;
+            return 0;
+        }
+        wifi.managed = !error && length == 1 && managed == 1;
+        wifi.autoloaded = wifi.managed;
         wifi.ipv4_ready = 0;
         if (wifi.pending != NONE) {
             complete(-ESTALE, "");

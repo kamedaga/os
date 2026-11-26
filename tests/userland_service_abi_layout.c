@@ -78,7 +78,9 @@ int main(void)
     failures += expect(KB2_FILESYSTEM_REQUEST_SIZE == 192 &&
         KB2_FILESYSTEM_RESPONSE_SIZE == 64 &&
         KB2_FILESYSTEM_CREDENTIALS_SIZE == 80 &&
-        KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE == 128,
+        KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE == 144 &&
+        KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_OFFSET_OFFSET == 8 &&
+        KB2_FILESYSTEM_EXEC_PAYLOAD_ARGC_OFFSET == 24,
         "filesystem schema headers and variable exec prefix");
     failures += expect(KB2_FILESYSTEM_STATX_SIZE == 256 &&
         KB2_FILESYSTEM_STATFS_SIZE == 120 &&

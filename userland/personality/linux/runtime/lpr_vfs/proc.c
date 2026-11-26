@@ -424,62 +424,101 @@ static int64_t lpr_proc_write_meminfo(uint64_t fd, unsigned *wait_not_ready __at
     return status;
 }
 
-static int64_t lpr_proc_write_stat_cpu(
-    uint64_t fd,
-    const char *name,
-    uint64_t idle_ticks, unsigned *wait_not_ready __attribute__((unused)))
+static int64_t lpr_proc_write_stat_cpu(uint64_t fd, const char *name,
+    uint64_t busy_ticks, uint64_t idle_ticks, unsigned *wait_not_ready)
 {
-    int64_t status = lpr_proc_write_string(fd, name, wait_not_ready);
-    if (status == 0) status = lpr_proc_write_string(fd, " 0 0 0 ", wait_not_ready);
-    if (status == 0) status = lpr_proc_write_u64(fd, idle_ticks, wait_not_ready);
-    if (status == 0) {
-        status = lpr_proc_write_string(fd, " 0 0 0 0 0 0\n", wait_not_ready);
+    lpr_proc_buffer_t line = {0};
+    int64_t status = lpr_proc_buffer_append_string(&line, name);
+    /* Native execution service is not partitioned into user/kernel modes.
+     * Preserve the measured total in user; other categories are unmeasured.
+     * Total CPU usage remains meaningful; a user/system split does not. */
+    if (!status) status = lpr_proc_buffer_append_field_u64(&line, " ", busy_ticks, " 0 0 ");
+    if (!status) status = lpr_proc_buffer_append_field_u64(&line, "", idle_ticks, " 0 0 0 0 0 0\n");
+    return status ? status : lpr_proc_write_all(fd, line.bytes, line.length, wait_not_ready);
+}
+
+static int64_t lpr_proc_cpu_ticks(uint64_t cpu, uint64_t *busy, uint64_t *idle)
+{
+    struct pachaos_timespec execution, monotonic;
+    int64_t status = lpr_pacha_clock_gettime(PACHAOS_CLOCK_CPU_EXECUTION_BASE + cpu, &execution);
+    if (!status) status = lpr_pacha_clock_gettime(PACHAOS_CLOCK_MONOTONIC, &monotonic);
+    if (status) return status;
+    if (execution.tv_sec > UINT64_MAX / 100u || monotonic.tv_sec > UINT64_MAX / 100u) return -LPR_LINUX_EOVERFLOW;
+    *busy = execution.tv_sec * 100u + execution.tv_nsec / 10000000u;
+    const uint64_t elapsed = monotonic.tv_sec * 100u + monotonic.tv_nsec / 10000000u;
+    *idle = elapsed > *busy ? elapsed - *busy : 0;
+    return 0;
+}
+
+static int64_t lpr_proc_write_stat_for_cpus(uint64_t fd, uint64_t count, unsigned *wait_not_ready)
+{
+    if (!count || count >= (UINT64_C(1) << 32)) return -LPR_LINUX_EIO;
+    int64_t status=0;
+    uint64_t total_busy = 0, total_idle = 0;
+    /* Re-read per-core clocks for lines instead of allocating CPU-count sized
+     * scratch space on the small LPR stack. Both samples are cumulative. */
+    for (uint64_t cpu=0; cpu<count; ++cpu) {
+        uint64_t busy, idle;
+        status = lpr_proc_cpu_ticks(cpu, &busy, &idle);
+        if (status) return status;
+        if (UINT64_MAX-total_busy < busy || UINT64_MAX-total_idle < idle) return -LPR_LINUX_EOVERFLOW;
+        total_busy += busy; total_idle += idle;
+    }
+    status = lpr_proc_write_stat_cpu(fd, "cpu", total_busy, total_idle, wait_not_ready);
+    for (uint64_t cpu=0; !status && cpu<count; ++cpu) {
+        char name[32] = "cpu";
+        const uint64_t n = lpr_proc_format_u64(name+3,cpu);name[3+n]=0;
+        uint64_t busy, idle;
+        status = lpr_proc_cpu_ticks(cpu, &busy, &idle);
+        if (!status) status = lpr_proc_write_stat_cpu(fd, name, busy, idle, wait_not_ready);
+    }
+    /* Do not invent interrupt/context-switch/runqueue counts. Boot epoch is
+     * derived from the existing real and monotonic clock domains. */
+    struct pachaos_timespec wall, up;
+    if (!status && !lpr_pacha_clock_gettime(PACHAOS_CLOCK_REALTIME,&wall) &&
+        !lpr_pacha_clock_gettime(PACHAOS_CLOCK_MONOTONIC,&up) && wall.tv_sec>=up.tv_sec) {
+        uint64_t boot=wall.tv_sec-up.tv_sec;
+        if(wall.tv_nsec<up.tv_nsec && boot) --boot;
+        status=lpr_proc_write_field_u64(fd,"btime ",boot,"\n",wait_not_ready);
     }
     return status;
 }
 
-static int64_t lpr_proc_write_stat(uint64_t fd, unsigned *wait_not_ready __attribute__((unused)))
+static int64_t lpr_proc_write_stat(uint64_t fd, unsigned *wait_not_ready)
 {
-    pachaos_system_info_t system_info;
-    lpr_memset(&system_info, 0, sizeof(system_info));
-    int64_t status = lpr_pacha_syscall1(
-        PACHAOS_SYSCALL_SYSTEM_INFO,
-        (uint64_t)(uintptr_t)&system_info);
-    if (status != 0) return lpr_pacha_status_to_errno(status);
+    pachaos_system_info_t system_info={0};
+    int64_t status=lpr_pacha_syscall1(PACHAOS_SYSCALL_SYSTEM_INFO,(uint64_t)(uintptr_t)&system_info);
+    if(status) return lpr_pacha_status_to_errno(status);
+    return lpr_proc_write_stat_for_cpus(fd,system_info.online_cpu_count,wait_not_ready);
+}
 
-    struct pachaos_timespec monotonic;
-    status = lpr_pacha_clock_gettime(PACHAOS_CLOCK_MONOTONIC, &monotonic);
-    if (status != 0) return status;
+static int64_t lpr_proc_write_hundredths(uint64_t fd, uint64_t ticks, unsigned *wait_not_ready)
+{
+    int64_t status=lpr_proc_write_u64(fd,ticks/100u,wait_not_ready);
+    char decimal[3]={'.',(char)('0'+ticks%100u/10u),(char)('0'+ticks%10u)};
+    return status ? status : lpr_proc_write_all(fd,decimal,3,wait_not_ready);
+}
 
-    uint64_t cpu_count = system_info.online_cpu_count;
-    if (cpu_count == 0) cpu_count = 1;
-    const uint64_t idle_ticks =
-        monotonic.tv_sec * 100u + monotonic.tv_nsec / 10000000u;
-
-    /* Linux /proc/stat starts with one aggregate line followed immediately by
-     * contiguous cpuN lines.  libgtop's Linux backend uses exactly that shape
-     * to enumerate CPUs during glibtop_init(), before callers request any CPU
-     * accounting.  PachaOS does not expose per-CPU accounting to userland, so
-     * report elapsed boot time as idle time instead of inventing busy time. */
-    status = lpr_proc_write_stat_cpu(fd, "cpu", idle_ticks * cpu_count, wait_not_ready);
-    for (uint64_t cpu = 0; status == 0 && cpu < cpu_count; ++cpu) {
-        lpr_proc_buffer_t name;
-        lpr_memset(&name, 0, sizeof(name));
-        status = lpr_proc_buffer_append_string(&name, "cpu");
-        if (status == 0) status = lpr_proc_buffer_append_u64(&name, cpu);
-        if (status != 0) break;
-        name.bytes[name.length] = '\0';
-        status = lpr_proc_write_stat_cpu(fd, name.bytes, idle_ticks, wait_not_ready);
+static int64_t lpr_proc_write_uptime(uint64_t fd, unsigned *wait_not_ready)
+{
+    pachaos_system_info_t system={0};
+    int64_t status=lpr_pacha_syscall1(PACHAOS_SYSCALL_SYSTEM_INFO,(uint64_t)(uintptr_t)&system);
+    if(status) return lpr_pacha_status_to_errno(status);
+    struct pachaos_timespec mono;
+    status=lpr_pacha_clock_gettime(PACHAOS_CLOCK_MONOTONIC,&mono);
+    if(status) return status;
+    uint64_t idle_total=0;
+    for(uint64_t cpu=0;cpu<system.online_cpu_count;++cpu) {
+        uint64_t busy,idle;status=lpr_proc_cpu_ticks(cpu,&busy,&idle);
+        if(status) return status;
+        if(UINT64_MAX-idle_total<idle) return -LPR_LINUX_EOVERFLOW;
+        idle_total+=idle;
     }
-    if (status == 0) {
-        status = lpr_proc_write_string(
-            fd,
-            "intr 0\n"
-            "ctxt 0\n"
-            "processes 0\n"
-            "procs_running 1\n"
-            "procs_blocked 0\n", wait_not_ready);
-    }
+    if(mono.tv_sec>UINT64_MAX/100u) return -LPR_LINUX_EOVERFLOW;
+    status=lpr_proc_write_hundredths(fd,mono.tv_sec*100u+mono.tv_nsec/10000000u,wait_not_ready);
+    if(!status) status=lpr_proc_write_string(fd," ",wait_not_ready);
+    if(!status) status=lpr_proc_write_hundredths(fd,idle_total,wait_not_ready);
+    if(!status) status=lpr_proc_write_string(fd,"\n",wait_not_ready);
     return status;
 }
 
@@ -515,7 +554,8 @@ static int64_t lpr_proc_write_mounts(uint64_t fd, unsigned *wait_not_ready)
         if (!status) status=lpr_proc_write_string(fd," tmpfs rw,nosuid,nodev 0 0\n",wait_not_ready);
     }
     if (!status) status=lpr_proc_write_string(fd,
-        "proc /proc proc ro,nosuid,nodev,noexec,relatime 0 0\n",wait_not_ready);
+        "proc /proc proc ro,nosuid,nodev,noexec,relatime 0 0\n"
+        "cgroup2 /sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime 0 0\n",wait_not_ready);
     return status;
 }
 
@@ -538,7 +578,10 @@ typedef enum {
     LPR_PROC_PID_MAPS,
     LPR_PROC_PID_COMM,
     LPR_PROC_PID_CMDLINE,
+    LPR_PROC_PID_ENVIRON,
+    LPR_PROC_PID_CGROUP,
     LPR_PROC_PID_STAT,
+    LPR_PROC_PID_STATM,
     LPR_PROC_PID_STATUS,
     LPR_PROC_PID_WCHAN,
     LPR_PROC_PID_SYSCALL,
@@ -591,7 +634,10 @@ static lpr_proc_pid_kind_t lpr_proc_pid_kind(const char *leaf)
     if (lpr_strcmp(leaf, "maps") == 0) return LPR_PROC_PID_MAPS;
     if (lpr_strcmp(leaf, "comm") == 0) return LPR_PROC_PID_COMM;
     if (lpr_strcmp(leaf, "cmdline") == 0) return LPR_PROC_PID_CMDLINE;
+    if (lpr_strcmp(leaf, "environ") == 0) return LPR_PROC_PID_ENVIRON;
+    if (lpr_strcmp(leaf, "cgroup") == 0) return LPR_PROC_PID_CGROUP;
     if (lpr_strcmp(leaf, "stat") == 0) return LPR_PROC_PID_STAT;
+    if (lpr_strcmp(leaf, "statm") == 0) return LPR_PROC_PID_STATM;
     if (lpr_strcmp(leaf, "status") == 0) return LPR_PROC_PID_STATUS;
     if (lpr_strcmp(leaf, "wchan") == 0) return LPR_PROC_PID_WCHAN;
     if (lpr_strcmp(leaf, "syscall") == 0) return LPR_PROC_PID_SYSCALL;
@@ -613,6 +659,28 @@ int lpr_linux_proc_pid_directory(const char *path, uint64_t *out_pid,
     return 1;
 }
 
+int lpr_linux_proc_root_path(const char *path, int64_t *out_status)
+{
+    uint64_t pid = 0;
+    const char *leaf = 0;
+    if (!path || !lpr_proc_pid_from_path(path, &pid, &leaf) ||
+        lpr_strcmp(leaf, "root")) return 0;
+    lprs_process_query_t info;
+    lpr_memset(&info, 0, sizeof(info));
+    int status = lpr_supervisor_query_process(pid, &info);
+    if (!status && info.run_state == LPRS_PROCESS_RUN_STATE_ZOMBIE)
+        status = -LPR_LINUX_ESRCH;
+    if (!status && pid != (uint64_t)lpr_linux_getpid()) {
+        /* proc root and environ require the same read-credentials check.
+         * A zero-length probe uses the supervisor's authoritative identity
+         * checks without retrieving any environment contents. */
+        uint64_t generation = 0, length = 0;
+        status = lpr_supervisor_read_environ(pid, 0, &generation, 0, 0, &length);
+    }
+    *out_status = status == -LPR_LINUX_ESRCH ? -LPR_LINUX_ENOENT : status;
+    return 1;
+}
+
 int lpr_linux_proc_readlink(
     const char *path, char *target, uint64_t capacity, int64_t *out_status)
 {
@@ -627,6 +695,13 @@ int lpr_linux_proc_readlink(
         if (length > capacity) length = capacity;
         lpr_memcpy(target, name, length);
         *out_status = (int64_t)length;
+        return 1;
+    }
+    if (lpr_linux_proc_root_path(path, out_status)) {
+        if (!*out_status) {
+            if (capacity) target[0] = '/';
+            *out_status = capacity ? 1 : 0;
+        }
         return 1;
     }
     uint64_t pid = 0;
@@ -710,12 +785,21 @@ static int64_t lpr_proc_write_pid_syscall(
     return status;
 }
 
+/* Linux TASK_COMM_LEN includes the terminating NUL. Keep the supervisor's
+ * full diagnostic name internally, but expose the Linux limit in procfs.
+ * Consumers such as Konsole bound their stat-name parser by this limit. */
+static int64_t lpr_proc_write_task_comm(uint64_t fd,
+    const lprs_process_query_t *info, unsigned *wait_not_ready)
+{
+    const char *name = info->comm[0] ? info->comm : "unknown";
+    return lpr_proc_write_all(fd, name, lpr_strnlen(name, 15u), wait_not_ready);
+}
+
 static int64_t lpr_proc_write_pid_comm(
     uint64_t fd,
     const lprs_process_query_t *info, unsigned *wait_not_ready __attribute__((unused)))
 {
-    int64_t status = lpr_proc_write_string(
-        fd, info->comm[0] != '\0' ? info->comm : "unknown", wait_not_ready);
+    int64_t status = lpr_proc_write_task_comm(fd, info, wait_not_ready);
     if (status == 0) status = lpr_proc_write_string(fd, "\n", wait_not_ready);
     return status;
 }
@@ -742,8 +826,7 @@ static int64_t lpr_proc_write_pid_status(
     const char state = lpr_proc_pid_state_char(info);
     int64_t status = lpr_proc_write_string(fd, "Name:\t", wait_not_ready);
     if (status == 0)
-        status = lpr_proc_write_string(
-            fd, info->comm[0] != '\0' ? info->comm : "unknown", wait_not_ready);
+        status = lpr_proc_write_task_comm(fd, info, wait_not_ready);
     if (status == 0) status = lpr_proc_write_string(fd, "\nState:\t", wait_not_ready);
     if (status == 0)
         status = lpr_proc_write_string(fd, lpr_proc_pid_state_text(state), wait_not_ready);
@@ -752,9 +835,33 @@ static int64_t lpr_proc_write_pid_status(
     if (status == 0) status = lpr_proc_write_field_u64(fd, "Pid:\t", pid, "\n", wait_not_ready);
     if (status == 0)
         status = lpr_proc_write_field_u64(fd, "PPid:\t", info->ppid, "\n", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "Uid:\t", info->uid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->euid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->suid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->euid, "\n", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "Gid:\t", info->gid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->egid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->sgid, "\t", wait_not_ready);
+    if (!status) status = lpr_proc_write_field_u64(fd, "", info->egid, "\n", wait_not_ready);
     if (status == 0)
         status = lpr_proc_write_field_u64(fd, "NSpid:\t", pid, "\n", wait_not_ready);
-    if (status == 0) status = lpr_proc_write_string(fd, "Threads:\t1\n", wait_not_ready);
+    if (!status && (info->resource_valid & PACHAOS_TASK_USAGE_THREADS_VALID))
+        status=lpr_proc_write_field_u64(fd,"Threads:\t",info->thread_count,"\n",wait_not_ready);
+    if (!status && (info->resource_valid & PACHAOS_TASK_USAGE_MEMORY_VALID)) {
+        status=lpr_proc_write_field_u64(fd,"VmSize:\t",info->virtual_bytes/1024," kB\n",wait_not_ready);
+        if(!status) status=lpr_proc_write_field_u64(fd,"VmRSS:\t",info->resident_ram_bytes/1024," kB\n",wait_not_ready);
+    }
+    /* prctl(PR_SET_NO_NEW_PRIVS) is fixed on for every Linux process. */
+    if (!status) status = lpr_proc_write_string(fd, "NoNewPrivs:\t1\n", wait_not_ready);
+    /* Linux reports the leader thread (TID == PID). Seccomp state lives in
+     * the process's own runtime, so only the reader's process can show it. */
+    uint32_t seccomp_mode = 0, seccomp_filters = 0;
+    if (!status && pid == (uint64_t)lpr_linux_getpid() &&
+        lpr_seccomp_status(pid, &seccomp_mode, &seccomp_filters) == 0) {
+        status = lpr_proc_write_field_u64(fd, "Seccomp:\t", seccomp_mode, "\n", wait_not_ready);
+        if (!status) status = lpr_proc_write_field_u64(
+            fd, "Seccomp_filters:\t", seccomp_filters, "\n", wait_not_ready);
+    }
     return status;
 }
 
@@ -763,31 +870,33 @@ static int64_t lpr_proc_write_pid_stat(
     uint64_t pid,
     const lprs_process_query_t *info, unsigned *wait_not_ready __attribute__((unused)))
 {
-    /* Fields 1..24 of the Linux layout.  Everything the supervisor cannot
-     * observe is reported as zero rather than invented, with the scheduling
-     * constants at their defaults so parsers keep working. */
+    if (!(info->resource_valid & PACHAOS_TASK_USAGE_CPU_VALID)) return -LPR_LINUX_EAGAIN;
+    /* Keep Linux's field positions, using native elapsed execution service
+     * and RAM-only residency. Unsupported scheduling details retain padding;
+     * native execution time has no user/kernel partition. */
     int64_t status = lpr_proc_write_u64(fd, pid, wait_not_ready);
     if (status == 0) status = lpr_proc_write_string(fd, " (", wait_not_ready);
     if (status == 0)
-        status = lpr_proc_write_string(
-            fd, info->comm[0] != '\0' ? info->comm : "unknown", wait_not_ready);
+        status = lpr_proc_write_task_comm(fd, info, wait_not_ready);
     if (status == 0) status = lpr_proc_write_string(fd, ") ", wait_not_ready);
     char state[2] = { lpr_proc_pid_state_char(info), '\0' };
     if (status == 0) status = lpr_proc_write_string(fd, state, wait_not_ready);
     if (status == 0) status = lpr_proc_write_field_u64(fd, " ", info->ppid, "", wait_not_ready);
     if (status == 0) status = lpr_proc_write_field_u64(fd, " ", info->pgrp, "", wait_not_ready);
     if (status == 0) status = lpr_proc_write_field_u64(fd, " ", info->sid, "", wait_not_ready);
-    /* Fields 7..52.  procps parses a fixed count and fails outright on a short
-     * line, so the row is emitted at full width: tty_nr, tpgid, then zeros for
-     * everything the supervisor cannot observe, with priority 20, nice 0 and a
-     * single thread. */
-    if (status == 0)
-        status = lpr_proc_write_string(
-            fd,
-            " 0 -1 0 0 0 0 0"     /* 7-13  tty_nr tpgid flags minflt cminflt majflt cmajflt */
-            " 0 0 0 0"            /* 14-17 utime stime cutime cstime */
-            " 20 0 1 0 0"         /* 18-22 priority nice num_threads itrealvalue starttime */
-            " 0 0 0"              /* 23-25 vsize rss rsslim */
+    uint64_t tty_device=0,tty_pgrp=0,vt_ready=0;
+    if (status == 0) status=lpr_tty_session_info(info->sid,&tty_device,&tty_pgrp,&vt_ready);
+    if (status == 0) status=lpr_proc_write_field_u64(fd," ",tty_device,"",wait_not_ready);
+    if (status == 0) status=tty_device ?
+        lpr_proc_write_field_u64(fd," ",tty_pgrp,"",wait_not_ready) :
+        lpr_proc_write_string(fd," -1",wait_not_ready);
+    if (!status) status=lpr_proc_write_string(fd," 0 0 0 0 0",wait_not_ready); /* 9..13 */
+    if (!status) status=lpr_proc_write_field_u64(fd," ",info->execution_ns/10000000u," 0 0 0",wait_not_ready); /* 14..17 */
+    if (!status) status=lpr_proc_write_field_u64(fd," 20 0 ",info->thread_count," 0",wait_not_ready); /* 18..21 */
+    if (!status) status=lpr_proc_write_field_u64(fd," ",info->started_monotonic_ns/10000000u,"",wait_not_ready);
+    if (!status) status=lpr_proc_write_field_u64(fd," ",info->virtual_bytes,"",wait_not_ready);
+    if (!status) status=lpr_proc_write_field_u64(fd," ",info->resident_ram_bytes/4096u," 0",wait_not_ready);
+    if (!status) status=lpr_proc_write_string(fd,
             " 0 0 0 0 0 0 0"      /* 26-32 startcode..signal blocked */
             " 0 0 0 0 0"          /* 33-37 sigignore sigcatch wchan nswap cnswap */
             " 0 0 0 0 0"          /* 38-42 exit_signal processor rt_priority policy blkio */
@@ -795,6 +904,14 @@ static int64_t lpr_proc_write_pid_stat(
             " 0 0 0 0 0 0"        /* 46-51 end_data..env_end */
             " 0", wait_not_ready);                /* 52    exit_code */
     if (status == 0) status = lpr_proc_write_string(fd, "\n", wait_not_ready);
+    return status;
+}
+
+static int64_t lpr_proc_write_pid_statm(uint64_t fd, const lprs_process_query_t *info, unsigned *wait_not_ready)
+{
+    if (!(info->resource_valid & PACHAOS_TASK_USAGE_MEMORY_VALID)) return -LPR_LINUX_EAGAIN;
+    int64_t status=lpr_proc_write_u64(fd,info->virtual_bytes/4096u,wait_not_ready);
+    if(!status) status=lpr_proc_write_field_u64(fd," ",info->resident_ram_bytes/4096u," 0 0 0 0 0\n",wait_not_ready);
     return status;
 }
 
@@ -819,6 +936,22 @@ static int64_t lpr_proc_write_maps(uint64_t fd, unsigned *wait_not_ready)
     }
 }
 
+static int64_t lpr_proc_write_environ(uint64_t fd, uint64_t pid, unsigned *wait_not_ready)
+{
+    uint8_t bytes[1024];
+    uint64_t offset = 0, generation = 0;
+    for (;;) {
+        uint64_t length = 0;
+        int status = lpr_supervisor_read_environ(pid, offset, &generation,
+            bytes, sizeof(bytes), &length);
+        if (status) return status == -LPR_LINUX_ESRCH ? -LPR_LINUX_ENOENT : status;
+        if (!length) return 0;
+        int64_t written = lpr_proc_write_all(fd, bytes, length, wait_not_ready);
+        if (written) return written;
+        offset += length;
+    }
+}
+
 static int64_t lpr_proc_pid_snapshot_open(
     const char *path,
     uint64_t pid,
@@ -831,7 +964,8 @@ static int64_t lpr_proc_pid_snapshot_open(
         return -LPR_LINUX_EACCES;
     lprs_process_query_t info;
     lpr_memset(&info, 0, sizeof(info));
-    const int query_status = lpr_supervisor_query_process(pid, &info);
+    const int needs_resources = kind == LPR_PROC_PID_STAT || kind == LPR_PROC_PID_STATUS || kind == LPR_PROC_PID_STATM;
+    const int query_status = needs_resources ? lpr_supervisor_query_process_resources(pid, &info) : lpr_supervisor_query_process(pid, &info);
     if (query_status != 0) return -LPR_LINUX_ENOENT;
 
     const int64_t staging_fd = lpr_proc_snapshot_create("proc-pid", flags);
@@ -847,8 +981,17 @@ static int64_t lpr_proc_pid_snapshot_open(
     case LPR_PROC_PID_CMDLINE:
         status = lpr_proc_write_pid_cmdline((uint64_t)staging_fd, &info, wait_not_ready);
         break;
+    case LPR_PROC_PID_CGROUP:
+        status = lpr_cgroup_proc(pid, (uint64_t)staging_fd, wait_not_ready);
+        break;
+    case LPR_PROC_PID_ENVIRON:
+        status = lpr_proc_write_environ((uint64_t)staging_fd, pid, wait_not_ready);
+        break;
     case LPR_PROC_PID_STAT:
         status = lpr_proc_write_pid_stat((uint64_t)staging_fd, pid, &info, wait_not_ready);
+        break;
+    case LPR_PROC_PID_STATM:
+        status = lpr_proc_write_pid_statm((uint64_t)staging_fd, &info, wait_not_ready);
         break;
     case LPR_PROC_PID_STATUS:
         status = lpr_proc_write_pid_status((uint64_t)staging_fd, pid, &info, wait_not_ready);
@@ -939,7 +1082,9 @@ int64_t lpr_linux_proc_getdents64(uint64_t fd, uint64_t buf, uint64_t count)
         { "cpuinfo", LPR_LINUX_S_IFREG },
         { "meminfo", LPR_LINUX_S_IFREG },
         { "stat", LPR_LINUX_S_IFREG },
+        { "uptime", LPR_LINUX_S_IFREG },
         { "mounts", LPR_LINUX_S_IFREG },
+        { "cgroups", LPR_LINUX_S_IFREG },
         { "version", LPR_LINUX_S_IFREG },
         { "sys", LPR_LINUX_S_IFDIR },
         { "overflowuid", LPR_LINUX_S_IFREG },
@@ -1024,8 +1169,11 @@ enum lpr_proc_global_kind {
     LPR_PROC_CPUINFO,
     LPR_PROC_MEMINFO,
     LPR_PROC_STAT,
+    LPR_PROC_UPTIME,
     LPR_PROC_MOUNTS,
     LPR_PROC_VERSION,
+    LPR_PROC_TTY_DRIVERS,
+    LPR_PROC_CGROUPS,
 };
 
 static enum lpr_proc_global_kind lpr_proc_global_kind(const char *path)
@@ -1034,8 +1182,11 @@ static enum lpr_proc_global_kind lpr_proc_global_kind(const char *path)
     if (!lpr_strcmp(path, "/proc/cpuinfo")) return LPR_PROC_CPUINFO;
     if (!lpr_strcmp(path, "/proc/meminfo")) return LPR_PROC_MEMINFO;
     if (!lpr_strcmp(path, "/proc/stat")) return LPR_PROC_STAT;
-    if (!lpr_strcmp(path, "/proc/mounts")) return LPR_PROC_MOUNTS;
+    if (!lpr_strcmp(path, "/proc/uptime")) return LPR_PROC_UPTIME;
+    if (!lpr_strcmp(path, "/proc/mounts") || !lpr_strcmp(path, "/proc/self/mounts")) return LPR_PROC_MOUNTS;
+    if (!lpr_strcmp(path, "/proc/cgroups")) return LPR_PROC_CGROUPS;
     if (!lpr_strcmp(path, "/proc/version")) return LPR_PROC_VERSION;
+    if (!lpr_strcmp(path, "/proc/tty/drivers")) return LPR_PROC_TTY_DRIVERS;
     return LPR_PROC_NONE;
 }
 
@@ -1048,9 +1199,20 @@ int lpr_linux_proc_snapshot_access(const char *path, uint64_t mode,
     if (lpr_proc_global_kind(path) == LPR_PROC_NONE) {
         uint64_t pid = 0;
         const char *leaf = 0;
-        if (!path || !lpr_proc_pid_from_path(path, &pid, &leaf) ||
-            lpr_strcmp(leaf, "maps")) return 0;
-        if (pid != (uint64_t)lpr_linux_getpid()) {
+        if (!path || !lpr_proc_pid_from_path(path, &pid, &leaf)) return 0;
+        if (!lpr_strcmp(leaf, "environ")) {
+            uint64_t generation = 0, length = 0;
+            int query = lpr_supervisor_read_environ(pid, 0, &generation, 0, 0, &length);
+            if (query) {
+                *status = query == -LPR_LINUX_ESRCH ? -LPR_LINUX_ENOENT : query;
+                return 1;
+            }
+        } else if (!lpr_strcmp(leaf, "cgroup")) {
+            lprs_process_query_t info;
+            int query = lpr_supervisor_query_process(pid, &info);
+            if (query) { *status = query == -LPR_LINUX_ESRCH ? -LPR_LINUX_ENOENT : query; return 1; }
+        } else if (lpr_strcmp(leaf, "maps")) return 0;
+        else if (pid != (uint64_t)lpr_linux_getpid()) {
             *status = -LPR_LINUX_EACCES;
             return 1;
         }
@@ -1062,10 +1224,52 @@ int lpr_linux_proc_snapshot_access(const char *path, uint64_t mode,
     return 1;
 }
 
+/* A pidfd observes a specific process lifetime, even if its PID is reused. */
+static int64_t lpr_proc_pidfd_snapshot(const char *path, const char *number,
+    uint64_t flags, unsigned *wait_not_ready)
+{
+    uint32_t descriptor = 0;
+    if (!*number) return -LPR_LINUX_ENOENT;
+    for (; *number; ++number) {
+        if (*number < '0' || *number > '9') return -LPR_LINUX_ENOENT;
+        uint32_t digit = (uint32_t)(*number - '0');
+        if (descriptor > (LPR_LINUX_FD_MAX - digit) / 10)
+            return -LPR_LINUX_ENOENT;
+        descriptor = descriptor * 10 + digit;
+    }
+
+    lpr_fd_pin_t pin;
+    if (lpr_fd_table_pin(&lpr_control_fd_table, descriptor, &pin))
+        return -LPR_LINUX_ENOENT;
+    const lpr_event_backend_t *event = pin.state;
+    if (pin.ops_id != LPR_FD_OPS_EVENT || !event || event->subtype != LPR_EVENT_BACKEND_PIDFD) {
+        lpr_fd_unpin(&pin);
+        return -LPR_LINUX_ENOENT;
+    }
+    const uint64_t pid = event->counter;
+    struct pacha_pollfd observer = {.fd = event->wait_fd.raw, .events = PACHA_FD_EVENT_HANGUP};
+    int64_t status = lpr_pacha_syscall2(PACHAOS_SYSCALL_FD_POLL, (uintptr_t)&observer, 1);
+    lpr_fd_unpin(&pin);
+    if (status < 0) return lpr_pacha_status_to_errno(status);
+    const int64_t fd = lpr_proc_snapshot_create("proc-pidfd-info", flags);
+    if (fd < 0) return fd;
+    if (observer.revents) {
+        status = lpr_proc_write_string(fd, "Pid:\t-1\nNSpid:\t-1\n", wait_not_ready);
+    } else {
+        status = lpr_proc_write_field_u64(fd, "Pid:\t", pid, "\n", wait_not_ready);
+        if (!status) status = lpr_proc_write_field_u64(fd, "NSpid:\t", pid, "\n", wait_not_ready);
+    }
+    if (status < 0) {
+        (void)lpr_linux_close(fd);
+        return status;
+    }
+    return lpr_proc_snapshot_finish(fd, path, flags);
+}
+
 int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned *wait_not_ready __attribute__((unused)))
 {
     static const char *const names[] = {
-        0, "proc-cpuinfo", "proc-meminfo", "proc-stat", "proc-mounts", "proc-version",
+        0, "proc-cpuinfo", "proc-meminfo", "proc-stat", "proc-uptime", "proc-mounts", "proc-version", "proc-tty-drivers", "proc-cgroups",
     };
     if (!path) return -LPR_LINUX_EFAULT;
     uint64_t fd_pid = 0;
@@ -1097,6 +1301,9 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
         uint64_t pid = 0;
         const char *leaf = 0;
         if (!lpr_proc_pid_from_path(path, &pid, &leaf)) return -LPR_LINUX_ENOENT;
+        if (lpr_strnlen(leaf, 7) == 7 && !lpr_memcmp(leaf, "fdinfo/", 7) &&
+            pid == (uint64_t)lpr_linux_getpid())
+            return lpr_proc_pidfd_snapshot(path, leaf + 7, flags, wait_not_ready);
         const lpr_proc_pid_kind_t pid_kind = lpr_proc_pid_kind(leaf);
         /* /proc/self/fd/<n> is served by the next open handler. */
         if (pid_kind == LPR_PROC_PID_NONE || pid_kind == LPR_PROC_PID_DIR)
@@ -1108,6 +1315,16 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
     if (staging_fd < 0) return staging_fd;
     int64_t status = 0;
     switch (kind) {
+    case LPR_PROC_CGROUPS:
+        status = lpr_proc_write_string((uint64_t)staging_fd, "#subsys_name\thierarchy\tnum_cgroups\tenabled\n", wait_not_ready);
+        break;
+    case LPR_PROC_TTY_DRIVERS: {
+        uint64_t device=0,pgrp=0,ready=0;
+        status=lpr_tty_session_info(0,&device,&pgrp,&ready);
+        if(!status && ready) status=lpr_proc_write_string((uint64_t)staging_fd,
+            "tty                  /dev/tty       4 1-63 console\n",wait_not_ready);
+        break;
+    }
     case LPR_PROC_CPUINFO:
         status = lpr_proc_write_cpuinfo((uint64_t)staging_fd, wait_not_ready);
         break;
@@ -1116,6 +1333,9 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
         break;
     case LPR_PROC_STAT:
         status = lpr_proc_write_stat((uint64_t)staging_fd, wait_not_ready);
+        break;
+    case LPR_PROC_UPTIME:
+        status=lpr_proc_write_uptime((uint64_t)staging_fd,wait_not_ready);
         break;
     case LPR_PROC_MOUNTS:
         status = lpr_proc_write_mounts((uint64_t)staging_fd, wait_not_ready);
@@ -1134,4 +1354,47 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
         return status;
     }
     return lpr_proc_snapshot_finish((uint64_t)staging_fd, path, flags);
+}
+
+/* Resolve relative synthetic proc files from the real FileD directory handle.
+ * A bounded local path keeps this off the already large openat stack; longer
+ * or non-proc paths continue through normal filesystem resolution. */
+static int lpr_proc_relative_path(uint64_t dirfd, const char *path, char resolved[256])
+{
+    if (!path || !*path || path[0] == '/') return -LPR_LINUX_ENOENT;
+    uint64_t handle = 0;
+    int64_t status = lpr_dir_handle_for(dirfd, path, &handle);
+    if (status || !handle) return -LPR_LINUX_ENOENT;
+    status = lpr_filed_handle_path(handle, resolved, 256u-1, 0);
+    if (status < 5 || status >= (int64_t)256u-1 ||
+        lpr_memcmp(resolved, "/proc", 5) || (status > 5 && resolved[5] != '/'))
+        return -LPR_LINUX_ENOENT;
+    size_t used = (size_t)status;
+    resolved[used] = 0;
+    const char *part = path;
+    while (*part) {
+        while (*part == '/') ++part;
+        const char *start = part;
+        while (*part && *part != '/') ++part;
+        size_t length = (size_t)(part-start);
+        if (!length || (length == 1 && *start == '.')) continue;
+        if (length == 2 && start[0] == '.' && start[1] == '.') {
+            while (used && resolved[used-1] != '/') --used;
+            if (used) --used;
+            resolved[used] = 0;
+            continue;
+        }
+        if (used+1+length >= 256u) return -LPR_LINUX_ENOENT;
+        resolved[used++] = '/';
+        lpr_memcpy(resolved+used,start,length); used += length; resolved[used] = 0;
+    }
+    return 0;
+}
+
+__attribute__((noinline)) int64_t lpr_linux_proc_openat(uint64_t dirfd,
+    const char *path, uint64_t flags, unsigned *wait_not_ready)
+{
+    char resolved[256];
+    if (lpr_proc_relative_path(dirfd,path,resolved)) return -LPR_LINUX_ENOENT;
+    return lpr_linux_proc_snapshot_open(resolved,flags,wait_not_ready);
 }

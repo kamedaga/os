@@ -20,6 +20,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "environment.h"
+#include "cgroup.h"
 
 #ifndef LPRS_SIGNAL_DIAG
 #define LPRS_SIGNAL_DIAG 0
@@ -53,11 +55,13 @@ typedef struct lprs_process {
     uint64_t ppid;
     uint64_t sid;
     uint64_t pgrp;
+    uint64_t cgroup_id;
     uint64_t foreground_pgrp;
     uint64_t cwd_handle;
     uint32_t pdeath_signal;
     pacha_fd_t process_fd;
     pacha_fd_t pending_exec_fd;
+    pacha_fd_t lifetime_owner_fd, lifetime_observer_fd;
     pacha_fd_t control_fd;
     pacha_fd_t bootstrap_server_fd;
     pacha_fd_t bootstrap_client_fd;
@@ -78,6 +82,8 @@ typedef struct lprs_process {
     char cwd[LPRS_CWD_BYTES];
     char comm[LPRS_PROCESS_COMM_BYTES];
     char cmdline[LPRS_PROCESS_CMDLINE_BYTES];
+    struct lprs_environment *environment;
+    struct lprs_environment *pending_environment;
     const lprs_diag_slot_t *diag_page;
     pacha_fd_t diag_fd;
 } lprs_process_t;
@@ -357,7 +363,9 @@ static int lprs_queue_waiter(
 
 static void lprs_discard_pending_exec(lprs_process_t *proc)
 {
-    if (proc == NULL || proc->pending_exec_fd < 16) return;
+    if (proc == NULL) return;
+    lprs_environment_drop(&proc->pending_environment);
+    if (proc->pending_exec_fd < 16) return;
     (void)pacha_syscall2(
         PACHA_PROCESS_SYSCALL_KILL,
         (uint64_t)(uint32_t)proc->pending_exec_fd,
@@ -391,6 +399,38 @@ static void lprs_unix_release(lprs_process_t *proc)
     proc->unix_session = 0;
 }
 
+static int lprs_channel_admit(void);
+
+static void lprs_lifetime_release(lprs_process_t *proc)
+{
+    if(proc->lifetime_owner_fd>=16) (void)pacha_fd_close(proc->lifetime_owner_fd);
+    if(proc->lifetime_observer_fd>=16) (void)pacha_fd_close(proc->lifetime_observer_fd);
+    proc->lifetime_owner_fd=proc->lifetime_observer_fd=-1;
+}
+
+static int lprs_process_lifetime(lprs_process_t *proc,lprs_reply_cap_t *reply,uint64_t *pid)
+{
+    if(!proc || !proc->active ||
+        (!proc->exit_ready && proc->process_fd<16 && proc->pending_exec_fd<16)) return PACHA_STATUS_ESRCH;
+    if(proc->lifetime_observer_fd<16) {
+        int status=lprs_channel_admit();
+        if(status) return status;
+        struct pacha_ipc_channel_pair pair;
+        if(pacha_ipc_channel_create(&pair,LPRS_CHANNEL_RIGHTS,0)) return PACHA_STATUS_ENOMEM;
+        proc->lifetime_observer_fd = pair.b;
+        if (proc->exit_ready)
+            (void)pacha_fd_close(pair.a);
+        else
+            proc->lifetime_owner_fd = pair.a;
+    }
+    *reply=(lprs_reply_cap_t){.fd=proc->lifetime_observer_fd,
+        .rights=PACHA_FD_RIGHT_INSPECT|PACHA_FD_RIGHT_CLOSE|PACHA_FD_RIGHT_WAIT|
+            PACHA_FD_RIGHT_POLL|PACHA_FD_RIGHT_TRANSFER,
+        .transfer_flags=PACHA_IPC_TRANSFER_PRIVATE|PACHA_IPC_TRANSFER_CLOEXEC};
+    *pid=proc->pid;
+    return 0;
+}
+
 static void lprs_process_release_owned(lprs_process_t *proc)
 {
     if (proc == NULL) {
@@ -404,9 +444,12 @@ static void lprs_process_release_owned(lprs_process_t *proc)
     if (proc->bootstrap_client_fd >= 16) (void)pacha_fd_close(proc->bootstrap_client_fd);
     if (proc->activation_page_fd >= 16) (void)pacha_fd_close(proc->activation_page_fd);
     if (proc->activation_reply_fd >= 16) (void)pacha_fd_close(proc->activation_reply_fd);
+    lprs_lifetime_release(proc);
     lprs_unix_release(proc);
     lprs_diag_release(proc);
     lprs_discard_pending_exec(proc);
+    lprs_environment_drop(&proc->environment);
+    if (proc->active) lprs_cgroup_leave(proc->cgroup_id, !proc->exit_ready);
     memset(proc, 0, sizeof(*proc));
     proc->process_fd = -1;
     proc->pending_exec_fd = -1;
@@ -423,6 +466,7 @@ static void lprs_process_activate_empty(lprs_process_t *proc)
 {
     lprs_process_release_owned(proc);
     proc->active = 1;
+    lprs_cgroup_join(0);
     proc->process_fd = -1;
     proc->pending_exec_fd = -1;
 }
@@ -736,6 +780,15 @@ static int lprs_power_transition(uint64_t actor, uint64_t action)
     const lprs_process_t *caller = lprs_find_by_token(actor);
     if (!caller || caller->credentials.euid != 0) return -PACHA_LINUX_EPERM;
     if (g_power_fd < 16) return PACHA_STATUS_ENOTSUP;
+    /* Global Linux sync does not report writeback errors. Wait for syncfs
+     * on the live root before releasing the private power capability. */
+    fprintf(stderr, "[shutdown] synchronizing root filesystem\n");
+    const int sync_status = filed_client_sync_root(g_filed_admin_fd);
+    if (sync_status) {
+        fprintf(stderr, "[shutdown] root sync failed: %d\n", sync_status);
+        return sync_status < 0 ? sync_status : -PACHA_LINUX_EIO;
+    }
+    fprintf(stderr, "[shutdown] root sync complete\n");
     /* The process control channel authenticates actor; the private live
      * power channel is never copied into a Linux process manifest. */
     const struct pacha_ipc_msg request = {
@@ -889,6 +942,11 @@ static int lprs_change_credentials(lprs_process_t *proc, lprs_credential_request
             (void)pacha_syscall2(PACHA_PROCESS_SYSCALL_KILL, (uint64_t)proc->process_fd, 1);
         return status;
     }
+    /* A login child permanently dropping all root UIDs must not pass the
+     * launcher's credential-changing authority to its interactive shell. */
+    if ((!proc->credentials.uid || !proc->credentials.euid || !proc->credentials.suid) &&
+        identity.uid && identity.euid && identity.suid)
+        proc->credential_rights = 0;
     proc->credentials = identity;
     proc->group_count = next.group_count;
     memcpy(proc->groups, next.groups, sizeof(proc->groups));
@@ -1198,6 +1256,14 @@ static int lprs_query_process(void *page, uint64_t payload_size)
     if (proc == NULL) {
         return PACHA_STATUS_ESRCH;
     }
+    if (req->flags & ~LPRS_PROCESS_QUERY_RESOURCES) return PACHA_STATUS_EINVAL;
+    const int resources = (req->flags & LPRS_PROCESS_QUERY_RESOURCES) != 0;
+    req->uid = proc->credentials.uid;
+    req->euid = proc->credentials.euid;
+    req->suid = proc->credentials.suid;
+    req->gid = proc->credentials.gid;
+    req->egid = proc->credentials.egid;
+    req->sgid = proc->credentials.sgid;
     req->ppid = proc->ppid;
     req->sid = proc->sid;
     req->pgrp = proc->pgrp;
@@ -1205,10 +1271,81 @@ static int lprs_query_process(void *page, uint64_t payload_size)
         LPRS_PROCESS_RUN_STATE_ZOMBIE : LPRS_PROCESS_RUN_STATE_RUNNING;
     req->exit_status = proc->exit_status;
     req->flags = 0;
+    pacha_task_usage_t usage = {0};
+    const pacha_fd_t process_fd = proc->process_fd >= 16 ? proc->process_fd : proc->pending_exec_fd;
+    int64_t resource_status = PACHA_STATUS_ESRCH;
+    if (resources && process_fd >= 16) {
+        do {
+            resource_status = pacha_syscall3(PACHA_FD_SYSCALL_IOCTL, (uint64_t)process_fd,
+                PACHA_IOCTL_TASK_USAGE, (uint64_t)(uintptr_t)&usage);
+        } while (resource_status == PACHA_SYSCALL_ERR_NOT_READY || resource_status == -PACHA_SYSCALL_ERR_NOT_READY);
+    }
+    req->resource_valid = resource_status == 0 ? usage.valid : 0;
+    req->execution_ns = usage.execution_ns;
+    req->virtual_bytes = usage.virtual_bytes;
+    req->resident_ram_bytes = usage.resident_ram_bytes;
+    req->resident_device_bytes = usage.resident_device_bytes;
+    req->thread_count = usage.thread_count;
+    req->started_monotonic_ns = usage.started_monotonic_ns;
     lprs_copy_string(req->comm, sizeof(req->comm), proc->comm);
     lprs_copy_string(req->cmdline, sizeof(req->cmdline), proc->cmdline);
     lprs_copy_string(req->cwd, sizeof(req->cwd), proc->cwd);
     lprs_diag_sample(proc, req);
+    return 0;
+}
+
+static int lprs_exec_environ(uint64_t token, const lprs_exec_environ_t *req,
+    pacha_fd_t fd)
+{
+    lprs_process_t *proc = lprs_find_by_token(token);
+    if (!proc || proc->exit_ready) return PACHA_STATUS_ESRCH;
+    /* COMMIT_BEGIN arbitrates competing execs before attaching the snapshot.
+     * Readers see the old image until COMMIT_DONE publishes this one. */
+    if (proc->pending_exec_fd < 16 || req->bytes > LPRS_ENVIRON_MAX_BYTES)
+        return PACHA_STATUS_EINVAL;
+    void *mapped = NULL;
+    uint64_t extent = (req->bytes + 4095u) & ~UINT64_C(4095);
+    if (req->bytes) {
+        struct pacha_fd_info info;
+        if (fd < 16 || pacha_fd_get_info(fd, &info) ||
+            info.kind != PACHA_FD_KIND_VMO || info.size < extent)
+            return PACHA_STATUS_EINVAL;
+        mapped = pacha_mmap(fd, extent, PACHA_PROT_READ, PACHA_MMAP_SHARED, 0);
+        if ((uintptr_t)mapped < 4096 || (intptr_t)mapped < 0)
+            return PACHA_STATUS_ENOMEM;
+    }
+    struct lprs_environment *snapshot = NULL;
+    int status = lprs_environment_copy(mapped, (size_t)req->bytes, &snapshot);
+    if (mapped) (void)pacha_munmap(mapped, extent);
+    if (status) return status;
+    lprs_environment_drop(&proc->pending_environment);
+    proc->pending_environment = snapshot;
+    return 0;
+}
+
+static int lprs_process_environ(uint64_t token, lprs_process_environ_t *req)
+{
+    lprs_process_t *caller = lprs_find_by_token(token);
+    lprs_process_t *proc = lprs_find_by_pid(req->pid);
+    if (!caller || !proc) return PACHA_STATUS_ESRCH;
+    if (req->length > sizeof(req->data)) return PACHA_STATUS_EINVAL;
+    /* Environment is not public proc metadata. A set-ID target additionally
+     * requires root; this query grants no native process/memory authority. */
+    const struct unix_credentials *a = &caller->credentials, *b = &proc->credentials;
+    if (caller != proc && a->euid != 0 &&
+        (a->euid != b->uid || a->euid != b->euid || a->euid != b->suid ||
+         a->egid != b->gid || a->egid != b->egid || a->egid != b->sgid))
+        return -PACHA_LINUX_EACCES;
+    if (req->generation && req->generation != proc->generation)
+        return PACHA_STATUS_EAGAIN;
+    req->generation = proc->generation;
+    const struct lprs_environment *environment = proc->environment;
+    uint64_t bytes = !proc->exit_ready && environment ? environment->bytes : 0;
+    if (req->offset >= bytes) req->length = 0;
+    else {
+        if (req->length > bytes - req->offset) req->length = bytes - req->offset;
+        memcpy(req->data, environment->data + req->offset, (size_t)req->length);
+    }
     return 0;
 }
 
@@ -1266,6 +1403,9 @@ static int lprs_exec_commit_done(uint64_t token)
         (void)pacha_fd_close(proc->pending_exec_fd);
     }
     proc->pending_exec_fd = -1;
+    lprs_environment_drop(&proc->environment);
+    proc->environment = proc->pending_environment;
+    proc->pending_environment = NULL;
     proc->generation = g_next_generation++;
     return 0;
 }
@@ -1318,6 +1458,147 @@ static int lprs_list_processes(lprs_process_list_t *list)
     return 0;
 }
 
+/* The existing authenticated dispatch loop serializes membership with fork,
+ * exec and exit. No guest-supplied PID or token authenticates a request. */
+static int lprs_cgroup_dispatch(uint64_t actor, lprs_cgroup_request_t *r)
+{
+    lprs_process_t *caller = lprs_find_by_token(actor);
+    if (!caller || caller->exit_ready) return -ESRCH;
+    if (r->length > sizeof(r->data) || r->kind >= LPRS_CGROUP_KIND_COUNT) return -EINVAL;
+    if (r->action == LPRS_CGROUP_MOUNT) {
+        if (caller->credentials.euid) return -EPERM;
+        lprs_cgroup_mounted = 1; return 0;
+    }
+    if (r->action == LPRS_CGROUP_MOUNTED) { r->mode = lprs_cgroup_mounted; return 0; }
+    struct lprs_cgroup *g = lprs_cgroup_find(r->id);
+    if (r->action == LPRS_CGROUP_PATH) {
+        lprs_process_t *target = r->pid ? lprs_find_by_pid(r->pid) : caller;
+        if (!target) return -ESRCH;
+        g = lprs_cgroup_find(target->cgroup_id);
+        if (!g) return -ESRCH;
+        const char *path = g->id ? g->path : "/";
+        size_t n = strlen(path);
+        if (r->offset > n) r->length = 0;
+        else {
+            if (r->length > n - r->offset) r->length = n - r->offset;
+            memcpy(r->data, path + r->offset, r->length);
+        }
+        r->mode = g->removed; return 0;
+    }
+    if (!lprs_cgroup_mounted) return -ENOENT;
+    if (!g || g->removed) return -ENODEV;
+    if (!g->id && r->kind == LPRS_CGROUP_EVENTS) return -ENOENT;
+    r->sequence = r->kind == LPRS_CGROUP_DIRECTORY ? g->directory_sequence : g->sequence;
+    r->mode = r->kind == LPRS_CGROUP_DIRECTORY ? 0040755 :
+        (r->kind == LPRS_CGROUP_PROCS || r->kind == LPRS_CGROUP_SUBTREE_CONTROL ? 0100644 : 0100444);
+    if (r->action == LPRS_CGROUP_STAT) return 0;
+    if (r->action == LPRS_CGROUP_LOOKUP || r->action == LPRS_CGROUP_MKDIR) {
+        if (r->kind != LPRS_CGROUP_DIRECTORY) return -ENOTDIR;
+        if (!r->length || r->length > 255 || memchr(r->data, 0, r->length) || memchr(r->data, '/', r->length)) return -EINVAL;
+        char name[256]; memcpy(name, r->data, r->length); name[r->length] = 0;
+        int kind = lprs_cgroup_kind(g, name);
+        if (kind) {
+            if (r->action == LPRS_CGROUP_MKDIR) return -EEXIST;
+            r->kind = (uint32_t)kind;
+        } else {
+            struct lprs_cgroup *child;
+            int status;
+            if (r->action == LPRS_CGROUP_MKDIR) {
+                if (caller->credentials.euid) return -EACCES;
+                status = lprs_cgroup_create(g, name, &child);
+            } else status = lprs_cgroup_child(g, name, &child);
+            if (status) return status;
+            g = child;
+        }
+        r->id = g->id; r->action = LPRS_CGROUP_STAT;
+        return lprs_cgroup_dispatch(actor, r);
+    }
+    if (r->action == LPRS_CGROUP_RMDIR) {
+        if (caller->credentials.euid) return -EACCES;
+        if (r->kind != LPRS_CGROUP_DIRECTORY) return -ENOTDIR;
+        return lprs_cgroup_remove(g);
+    }
+    if (r->action == LPRS_CGROUP_WRITE) {
+        if (caller->credentials.euid) return -EACCES;
+        if (r->kind == LPRS_CGROUP_SUBTREE_CONTROL) {
+            for (uint64_t i = 0; i < r->length; ++i)
+                if (r->data[i] != ' ' && r->data[i] != '\n' && r->data[i] != '\t') return -ENOENT;
+            return 0;
+        }
+        if (r->kind != LPRS_CGROUP_PROCS) return -EACCES;
+        uint64_t pid = 0, i = 0;
+        while (i < r->length && (r->data[i] == ' ' || r->data[i] == '\t' || r->data[i] == '\n')) ++i;
+        uint64_t start = i;
+        while (i < r->length && r->data[i] >= '0' && r->data[i] <= '9') {
+            unsigned digit = r->data[i++] - '0';
+            if (pid > (INT32_MAX - digit) / 10u) return -EINVAL;
+            pid = pid * 10 + digit;
+        }
+        if (i == start) return -EINVAL;
+        while (i < r->length && (r->data[i] == ' ' || r->data[i] == '\t' || r->data[i] == '\n')) ++i;
+        if (i != r->length) return -EINVAL;
+        lprs_process_t *target = pid ? lprs_find_by_pid(pid) : caller;
+        if (!target || target->exit_ready) return -ESRCH;
+        if (target->cgroup_id != g->id) {
+            lprs_cgroup_join(g->id);
+            lprs_cgroup_leave(target->cgroup_id, 1);
+            target->cgroup_id = g->id;
+        }
+        return 0;
+    }
+    if (r->action == LPRS_CGROUP_LIST) {
+        if (r->kind != LPRS_CGROUP_DIRECTORY) return -ENOTDIR;
+        /* A stable cookie is an inode ID, never a dense child index. */
+        uint64_t cookie = r->offset;
+        const char *name = NULL;
+        r->kind = LPRS_CGROUP_DIRECTORY;
+        if (cookie < 2) { name = cookie ? ".." : "."; r->offset = cookie + 1; }
+        else if (cookie < 2 + LPRS_CGROUP_KIND_COUNT - 1) {
+            unsigned k = (unsigned)(cookie - 1);
+            if (!g->id && k == LPRS_CGROUP_EVENTS) ++k;
+            if (k < LPRS_CGROUP_KIND_COUNT) { name = lprs_cgroup_files[k]; r->kind = k; r->offset = k + 2; }
+        }
+        if (!name) {
+            uint64_t after = cookie < 8 ? 0 : cookie - 8;
+            struct lprs_cgroup *best = NULL;
+            for (struct lprs_cgroup *child = lprs_cgroups; child; child = child->next)
+                if (!child->removed && child->parent == g && child->id > after && (!best || child->id < best->id)) best = child;
+            if (best) { name = best->name; r->offset = best->id + 8; }
+        }
+        if (!name) { r->length = 0; return 0; }
+        size_t n = strlen(name);
+        if (r->length < n + 1) return -ERANGE;
+        memcpy(r->data, name, n + 1); r->length = n;
+        return 0;
+    }
+    if (r->action != LPRS_CGROUP_READ) return -EINVAL;
+    if (r->kind == LPRS_CGROUP_DIRECTORY) return -EISDIR;
+    uint64_t capacity = r->length;
+    r->length = 0;
+    if (r->kind == LPRS_CGROUP_PROCS) {
+        /* Byte offsets apply to the current listing, as with a seq file.
+         * Bound response size without truncating the process collection. */
+        uint64_t cursor = 0;
+        for (uint64_t j = 0; j < g_process_count && r->length < capacity; ++j) {
+            lprs_process_t *p = &g_processes[j];
+            if (!p->active || p->exit_ready || p->cgroup_id != g->id) continue;
+            char line[32]; int n = snprintf(line, sizeof(line), "%llu\n", (unsigned long long)p->pid);
+            for (int k = 0; k < n; ++k, ++cursor)
+                if (cursor >= r->offset && r->length < capacity) r->data[r->length++] = (uint8_t)line[k];
+        }
+    } else {
+        char content[64]; const char *text = "";
+        if (r->kind == LPRS_CGROUP_EVENTS) { snprintf(content, sizeof(content), "populated %u\nfrozen 0\n", g->live != 0); text = content; }
+        if (r->kind == LPRS_CGROUP_TYPE) text = "domain\n";
+        size_t n = strlen(text);
+        if (r->offset < n) {
+            r->length = n - r->offset < capacity ? n - r->offset : capacity;
+            memcpy(r->data, text + r->offset, r->length);
+        }
+    }
+    return 0;
+}
+
 static int lprs_fork_begin(uint64_t parent_token, void *page)
 {
     if (page == NULL) {
@@ -1327,6 +1608,7 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     if (parent == NULL) {
         return PACHA_STATUS_ESRCH;
     }
+    const uint64_t parent_cgroup = parent->cgroup_id;
     const uint64_t parent_pid = parent->pid;
     const uint64_t parent_sid = parent->sid;
     const uint64_t parent_pgrp = parent->pgrp;
@@ -1336,6 +1618,7 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     const uint32_t parent_group_count = parent->group_count;
     const uint32_t parent_filed_rights = parent->filed_rights;
     const uint32_t parent_credential_rights = parent->credential_rights;
+    struct lprs_environment *parent_environment = parent->environment;
     uint32_t parent_groups[LPRS_MAX_GROUPS];
     memcpy(parent_groups, parent->groups, sizeof(parent_groups));
     if (g_next_pid > INT32_MAX) return -PACHA_LINUX_EOVERFLOW;
@@ -1355,6 +1638,11 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     if (child == NULL) {
         return PACHA_STATUS_ENOMEM;
     }
+    if (parent_cgroup) {
+        lprs_cgroup_join(parent_cgroup);
+        lprs_cgroup_leave(0, 1);
+        child->cgroup_id = parent_cgroup;
+    }
     child->token = g_next_token++;
     child->generation = g_next_generation++;
     child->pid = g_next_pid++;
@@ -1364,6 +1652,8 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     child->group_count = parent_group_count;
     child->filed_rights = parent_filed_rights;
     child->credential_rights = parent_credential_rights;
+    child->environment = parent_environment;
+    if (parent_environment) ++parent_environment->references;
     memcpy(child->groups, parent_groups, sizeof(child->groups));
     lprs_copy_string(child->comm, sizeof(child->comm), parent_comm);
     lprs_copy_string(child->cmdline, sizeof(child->cmdline), parent_cmdline);
@@ -1697,6 +1987,21 @@ static int lprs_get_pdeathsig(void *page)
     return 0;
 }
 
+/* LPRS_OP_SIGNAL_TERMINATE_SELF. The kill exit code carries the signal the
+ * same way a SIGKILL does (lprs_signal_process_fd), so wait4 reports it. */
+static int lprs_terminate_self(uint64_t token, const void *page)
+{
+    const lprs_terminate_t *req = page;
+    lprs_process_t *proc = lprs_find_by_token(token);
+    if (proc == NULL || !proc->active || proc->exit_ready) return PACHA_STATUS_ESRCH;
+    if (req->token != token || req->signal == 0 || req->signal > 64u) return PACHA_STATUS_EINVAL;
+    if (proc->process_fd < 16) return PACHA_STATUS_ESRCH;
+    return lprs_status_to_errno(pacha_syscall2(
+        PACHA_PROCESS_SYSCALL_KILL,
+        (uint64_t)(uint32_t)proc->process_fd,
+        128u + req->signal));
+}
+
 static int lprs_kill(void *page)
 {
     if (page == NULL) {
@@ -1723,7 +2028,9 @@ static int lprs_kill(void *page)
         }
         int match = 0;
         if (req->pid == -1) {
-            match = 1;
+            /* BusyBox init broadcasts TERM and KILL during shutdown. Linux
+             * excludes PID 1 and the caller from this broadcast. */
+            match = proc->pid > 1 && proc->pid != caller->pid;
         } else if (req->pid == 0) {
             match = proc->pgrp == caller->pgrp;
         } else if (req->pid < -1) {
@@ -1758,9 +2065,9 @@ static int lprs_kill(void *page)
     return first_error != 0 ? first_error : PACHA_STATUS_ESRCH;
 }
 
-static int lprs_deliver_tty_signal_fields(uint64_t pgrp, uint64_t signo, uint64_t *out_delivered)
+static int lprs_deliver_terminal_signal(uint64_t pid,uint64_t pgrp,uint64_t signo,uint64_t *out_delivered)
 {
-    if (pgrp == 0 || signo == 0 || signo > 64u) {
+    if ((pid==0)==(pgrp==0) || signo == 0 || signo > 64u) {
         return PACHA_STATUS_EINVAL;
     }
 
@@ -1769,7 +2076,7 @@ static int lprs_deliver_tty_signal_fields(uint64_t pgrp, uint64_t signo, uint64_
     for (uint64_t i = 0; i < g_process_count; ++i) {
         lprs_process_t *proc = &g_processes[i];
         if (!proc->active || proc->exit_ready || proc->process_fd < 16 ||
-            proc->pgrp != (uint64_t)pgrp)
+            (pid ? proc->pid!=pid : proc->pgrp!=pgrp))
         {
             continue;
         }
@@ -1987,6 +2294,16 @@ static int lprs_dispatch(
     case LPRS_OP_PROCESS_UNIX_SESSION:
         status = lprs_unix_session(lprs_find_by_token(actor), out_reply, out_result);
         break;
+    case LPRS_OP_PROCESS_LIFETIME:
+        if (header.payload_size == sizeof(lprs_process_lifetime_request_t)) {
+            const lprs_process_lifetime_request_t *req = payload;
+            status = lprs_process_lifetime(lprs_find_by_pid(req->pid), out_reply, out_result);
+        } else if (header.payload_size == sizeof(lprs_token_request_t)) {
+            status = lprs_process_lifetime(lprs_find_by_token(actor), out_reply, out_result);
+        } else {
+            status = PACHA_STATUS_EINVAL;
+        }
+        break;
     case LPRS_OP_PROCESS_FILED_SESSION:
         status = lprs_filed_session(lprs_find_by_token(actor), out_reply, out_result);
         break;
@@ -2021,6 +2338,13 @@ static int lprs_dispatch(
             else *out_reply = (lprs_reply_cap_t){ .fd = proc->process_fd,
                 .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_TRANSFER |
                     PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_CLOSE };
+        }
+        break;
+    case LPRS_OP_CGROUP:
+        if (header.payload_size != sizeof(lprs_cgroup_request_t)) status = PACHA_STATUS_EINVAL;
+        else {
+            status = lprs_cgroup_dispatch(actor, payload);
+            reply_payload_size = sizeof(lprs_cgroup_request_t);
         }
         break;
     case LPRS_OP_PROCESS_LIST:
@@ -2059,6 +2383,11 @@ static int lprs_dispatch(
             }
         }
         break;
+    case LPRS_OP_PROCESS_EXEC_ENVIRON:
+        status = header.payload_size < sizeof(lprs_exec_environ_t) ? PACHA_STATUS_EINVAL :
+            lprs_exec_environ(token, payload, request->fd_count >= 2 ?
+                (pacha_fd_t)request->fds[1].fd : -1);
+        break;
     case LPRS_OP_PROCESS_EXEC_COMMIT_CANCEL:
         status = token == 0 ? PACHA_STATUS_EINVAL :
             lprs_exec_commit_cancel(token);
@@ -2074,6 +2403,11 @@ static int lprs_dispatch(
     case LPRS_OP_PROCESS_QUERY:
         status = lprs_query_process(payload, header.payload_size);
         reply_payload_size = status == 0 ? sizeof(lprs_process_query_t) : 0;
+        break;
+    case LPRS_OP_PROCESS_ENVIRON:
+        status = header.payload_size < sizeof(lprs_process_environ_t) ? PACHA_STATUS_EINVAL :
+            lprs_process_environ(token, payload);
+        reply_payload_size = status == 0 ? sizeof(lprs_process_environ_t) : 0;
         break;
     case LPRS_OP_PROCESS_DIAG_ATTACH:
         if (token == 0 || request->fds == NULL || request->fd_count < 2 ||
@@ -2147,12 +2481,16 @@ static int lprs_dispatch(
             lprs_kill(payload);
         reply_payload_size = status == 0 ? sizeof(lprs_kill_t) : 0;
         break;
+    case LPRS_OP_SIGNAL_TERMINATE_SELF:
+        status = token == 0 || header.payload_size < sizeof(lprs_terminate_t) ?
+            PACHA_STATUS_EINVAL : lprs_terminate_self(token, payload);
+        break;
     case LPRS_OP_SIGNAL_DELIVER_TTY:
         if (header.payload_size < sizeof(lprs_tty_signal_t)) {
             status = PACHA_STATUS_EINVAL;
         } else {
             lprs_tty_signal_t *sig = (lprs_tty_signal_t *)payload;
-            status = lprs_deliver_tty_signal_fields(sig->pgrp, sig->signal, &sig->delivered);
+            status = lprs_deliver_terminal_signal(sig->pid,sig->pgrp,sig->signal,&sig->delivered);
             reply_payload_size = sizeof(*sig);
         }
         break;
@@ -2406,7 +2744,15 @@ static void lprs_notify_exited_child(
     lprs_discard_pending_exec(child);
     child->exit_status = (uint32_t)(exit_code & 0xffu);
     child->exit_state = (uint32_t)exit_state;
+    lprs_cgroup_live(lprs_cgroup_find(child->cgroup_id), -1);
     child->exit_ready = 1;
+    lprs_environment_drop(&child->environment);
+    /* Closing the owner wakes all observers. Keep the observer endpoint
+     * available until reap so a pidfd opened on a zombie is ready too. */
+    if (child->lifetime_owner_fd >= 16) {
+        (void)pacha_fd_close(child->lifetime_owner_fd);
+        child->lifetime_owner_fd = -1;
+    }
     lprs_unix_release(child);
     lprs_orphan_children(child->pid);
     if (child->ppid == 0) {

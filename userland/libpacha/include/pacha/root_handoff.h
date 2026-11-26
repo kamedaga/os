@@ -5,6 +5,8 @@
 enum {
     PACHA_ROOT_READY_MAGIC = 0x3159445252545330ull,
     PACHA_ROOT_HANDOFF_MAGIC = 0x32464f444e414852ull,
+    PACHA_ROOT_ACPI_PCI = 0x49435049504341ull,
+    PACHA_ROOT_ACPI_TABLES = 0x53454c4241544341ull,
     /* One VMO plus these Device FDs fits the IPC transfer limit. This is a
      * batch size, not a total device count. */
     PACHA_ROOT_HANDOFF_BATCH_DEVICES = 18,

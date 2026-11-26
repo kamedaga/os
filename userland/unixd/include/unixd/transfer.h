@@ -14,6 +14,8 @@ struct unix_transfer_item {
     uint16_t capability_first;
     uint16_t capability_count;
     uint64_t object;
+    /* FileD inode escrow for a composite TTY descriptor; zero otherwise. */
+    uint64_t metadata_object;
     uint64_t rights;
     uint32_t flags;
     /* Provider-defined metadata, preserved by escrow and validated on import.
@@ -21,4 +23,4 @@ struct unix_transfer_item {
     uint32_t provider_data;
 };
 
-_Static_assert(sizeof(struct unix_transfer_item) == 32, "unix transfer descriptor");
+_Static_assert(sizeof(struct unix_transfer_item) == 40, "unix transfer descriptor");

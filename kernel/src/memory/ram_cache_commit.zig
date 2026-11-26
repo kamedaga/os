@@ -4,6 +4,7 @@ const paging = @import("ram_cache_paging.zig");
 const vm = @import("user_vm.zig");
 const copy = @import("../user_copy.zig");
 const Mode = @import("ram_cache_transition.zig").Mode;
+const diag = @import("ram_cache_diag.zig");
 
 fn validateSpans(spans: []const policy.Span, pending: bool) !void {
     var last: u64 = 0;
@@ -117,33 +118,46 @@ pub fn commit(plan: *@import("ram_cache_vm_plan.zig").Plan, change: Change, kern
 fn commitWithArch(plan: anytype, change: Change, arch: anytype) !void {
     const trace = change.pages.len >= 128 and @TypeOf(arch.*) == NativeArch;
     try change.validate();
+    diag.note("commit-validated", change.owner, change.pages.len, @intFromEnum(change.mode));
     if (trace) @import("../kernel_log.zig").write("ram-cache: commit validated\n");
     try plan.validatePolicy(change.old);
+    diag.note("commit-old-policy-valid", change.owner, 0, 0);
     // Check current leaf identity, allowing only asynchronous hardware A/D.
     for (plan.leaves) |leaf| {
         if ((@atomicLoad(u64, leaf.entry, .acquire) ^ leaf.previous) & ~@as(u64, 0x60) != 0)
             return error.StaleAlias;
     }
+    diag.note("commit-leaves-valid", change.owner, plan.leaves.len, 0);
     arch.publish(change.pending);
+    diag.note("commit-pending-published", change.owner, 0, 0);
     plan.withdraw();
+    diag.note("commit-withdrawn", change.owner, 0, 0);
     if (trace) @import("../kernel_log.zig").write("ram-cache: aliases withdrawn\n");
     // The rendezvous clears only each CPU's cached physical-copy PTE. A
     // sparse bounding interval can evict an unrelated cached window in a
     // hole, but its next guarded use remaps it; no policy/PAT is changed for
     // those holes. One acknowledged IPI replaces up to one per scattered PFN.
     arch.retire(change.pages[0], @intCast(change.pages[change.pages.len - 1] + 4096 - change.pages[0]));
+    diag.note("commit-copy-retired", change.owner, change.pages[0], change.pages[change.pages.len - 1]);
     arch.users();
+    diag.note("commit-users-first", change.owner, 0, 0);
     if (trace) @import("../kernel_log.zig").write("ram-cache: first user shootdown complete\n");
     arch.kernel(true);
+    diag.note("commit-cache-drained", change.owner, 0, 0);
     if (trace) @import("../kernel_log.zig").write("ram-cache: cache drain complete\n");
     plan.publish(change.pat);
+    diag.note("commit-aliases-published", change.owner, change.pat, 0);
     arch.users();
+    diag.note("commit-users-second", change.owner, 0, 0);
     if (trace) @import("../kernel_log.zig").write("ram-cache: second user shootdown complete\n");
     arch.kernel(false);
+    diag.note("commit-kernel-flushed", change.owner, 0, 0);
     arch.publish(change.final);
+    diag.note("commit-final-published", change.owner, 0, 0);
     // Includes CPU-local IRQ-disabled copy readers of the replaced pending
     // snapshot. Storage cannot be recycled at the preceding publication.
     arch.kernel(false);
+    diag.note("commit-readers-retired", change.owner, 0, 0);
     if (trace) @import("../kernel_log.zig").write("ram-cache: final reader barrier complete\n");
 }
 

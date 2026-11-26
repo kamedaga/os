@@ -129,7 +129,8 @@ int64_t lpr_linux_signalfd4(
     const uint64_t mask =
         *(const uint64_t *)(uintptr_t)mask_raw &
         ~lpr_linux_unblockable_signal_mask();
-    const int64_t requested_fd = (int64_t)fd_raw;
+    /* Linux declares fd as int; libc may zero-extend -1 in the register. */
+    const int32_t requested_fd = (int32_t)(uint32_t)fd_raw;
     if (requested_fd != -1) {
         if (requested_fd < 0 ||
             !lpr_linux_signalfd_active((uint64_t)requested_fd))

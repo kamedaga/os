@@ -1,5 +1,6 @@
 #include "../support/emfile_diag.h"
 #include "../lpr_filed_internal.h"
+#include "../lpr_isolation.h"
 #include "../support/browser_diag.h"
 #include "../lpr_fd/device.h"
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
@@ -82,6 +83,12 @@ static int exec_measure_vector(uint64_t raw, uint64_t budget,
     const char *const *vector = (const char *const *)(uintptr_t)raw;
     while (vector[*count]) {
         if (*count >= budget / sizeof(uint64_t)) return -LPR_LINUX_E2BIG;
+#if LPR_ISOLATION_ENABLED
+        /* ISOLATION.md "Guest pointers": the vector itself is checked at
+         * dispatch and stays below the guard; each string must too. */
+        if (!lpr_guest_range_ok((uint64_t)(uintptr_t)vector[*count], 1))
+            return -LPR_LINUX_EFAULT;
+#endif
         const size_t length = lpr_strnlen(vector[*count], 32u * 4096u);
         if (length == 32u * 4096u || length + 1u > budget - *bytes)
             return -LPR_LINUX_E2BIG;
@@ -102,11 +109,26 @@ void lpr_exec_values_destroy(filed_exec_path_t *exec)
 }
 
 int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
-    uint64_t argv_raw, uint64_t envp_raw)
+    uint64_t argv_raw, uint64_t envp_raw, uint64_t variant_raw)
 {
     if (!exec || !path) return -LPR_LINUX_EFAULT;
     const size_t path_bytes = lpr_strnlen(path, LPR_LINUX_PATH_MAX) + 1u;
     if (path_bytes > LPR_LINUX_PATH_MAX) return -LPR_LINUX_ENAMETOOLONG;
+    char variant[FILED_EXEC_LPR_VARIANT_MAX_BYTES];
+    size_t variant_bytes = 0;
+    if (variant_raw) {
+        /* Use the snapshot for both validation and serialization. A guest
+         * thread can change its original buffer after any load. */
+        size_t length = 0;
+        for (; length < sizeof(variant); ++length) {
+            const uint64_t address = variant_raw + length;
+            if (!lpr_user_range_plausible(address, 1)) return -LPR_LINUX_EFAULT;
+            variant[length] = *(const char *)(uintptr_t)address;
+            if (!variant[length]) break;
+        }
+        if (!filed_exec_lpr_variant_valid(variant, length)) return -LPR_LINUX_EINVAL;
+        variant_bytes = length + 1u;
+    }
     /* Linux's argument allowance is derived from RLIMIT_STACK, bounded by
      * three quarters of _STK_LIM, and never below the historical ARG_MAX. */
     const uint64_t stack = lpr_linux_rlimits_initialized ?
@@ -125,7 +147,8 @@ int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
         return -LPR_LINUX_E2BIG;
     const uint64_t string_bytes = args_bytes + env_bytes;
     const uint64_t bytes = sizeof(lpr_exec_values_allocation_t) +
-        (argc + envc) * sizeof(filed_exec_string_ref_t) + string_bytes + path_bytes;
+        (argc + envc) * sizeof(filed_exec_string_ref_t) + string_bytes + path_bytes +
+        variant_bytes;
     const uint64_t mapped_bytes = lpr_page_align_up(bytes);
     const int64_t mapped = lpr_pacha_syscall6(PACHAOS_SYSCALL_MMAP, 0, 0,
         mapped_bytes, PACHAOS_PROT_READ | PACHAOS_PROT_WRITE,
@@ -139,7 +162,7 @@ int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
     exec->argv = (void *)(owned + 1);
     exec->envp = exec->argv + argc;
     exec->strings = (void *)(exec->envp + envc);
-    exec->path = exec->strings + string_bytes;
+    exec->path = exec->strings + string_bytes + variant_bytes;
     lpr_memcpy(exec->path, path, path_bytes);
     for (unsigned list = 0; list < 2; ++list) {
         const char *const *source = (const void *)(uintptr_t)(list ? envp_raw : argv_raw);
@@ -148,6 +171,12 @@ int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
         for (uint64_t i = 0; i < count; ++i) {
             const char *value = !list && (!source || !source[0]) ? exec->path : source[i];
             if (!value) { status = -LPR_LINUX_EFAULT; goto fail; }
+#if LPR_ISOLATION_ENABLED
+            /* Read again: check the value this copy uses. */
+            if (value != exec->path && !lpr_guest_range_ok((uint64_t)(uintptr_t)value, 1)) {
+                status = -LPR_LINUX_EFAULT; goto fail;
+            }
+#endif
             const size_t length = lpr_strnlen(value, 32u * 4096u) + 1u;
             if (length > 32u * 4096u || length > string_bytes - exec->string_bytes) {
                 status = -LPR_LINUX_E2BIG; goto fail;
@@ -156,6 +185,11 @@ int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
             lpr_memcpy(exec->strings + exec->string_bytes, value, length);
             exec->string_bytes += length;
         }
+    }
+    if (variant_bytes) {
+        exec->lpr_variant = (filed_exec_string_ref_t){exec->string_bytes, variant_bytes};
+        lpr_memcpy(exec->strings + exec->string_bytes, variant, variant_bytes);
+        exec->string_bytes += variant_bytes;
     }
     return 0;
 fail:
@@ -251,6 +285,7 @@ static uint64_t lpr_exec_backend_record_bytes(uint8_t ops_id)
 {
     switch (ops_id) {
     case LPR_FD_OPS_FILED: return sizeof(lpr_filed_backend_t);
+    case LPR_FD_OPS_CGROUP: return sizeof(lpr_cgroup_backend_t);
     case LPR_FD_OPS_DEVICE: return sizeof(lpr_device_backend_t);
     case LPR_FD_OPS_INSTALL_DISK: return sizeof(lpr_block_backend_t);
     case LPR_FD_OPS_TTY: return sizeof(lpr_tty_backend_t);
@@ -287,6 +322,9 @@ static uint32_t lpr_exec_backend_native_fds(
     if (native_fd__ >= 16 && count < LPR_EXEC_BACKEND_NATIVE_FDS) out_fds[count++] = native_fd__; \
 } while (0)
     switch (ops_id) {
+    case LPR_FD_OPS_CGROUP:
+        LPR_EXEC_ADD_NATIVE(((const lpr_cgroup_backend_t *)state)->description_fd.raw);
+        break;
     case LPR_FD_OPS_FILED:
         LPR_EXEC_ADD_NATIVE(((const lpr_filed_backend_t *)state)->lease_fd.raw);
         break;
@@ -299,6 +337,8 @@ static uint32_t lpr_exec_backend_native_fds(
     case LPR_FD_OPS_TTY:
         LPR_EXEC_ADD_NATIVE(((const lpr_tty_backend_t *)state)->wait_fd.raw);
         LPR_EXEC_ADD_NATIVE(((const lpr_tty_backend_t *)state)->lease_fd.raw);
+        if (((const lpr_tty_backend_t *)state)->metadata.active)
+            LPR_EXEC_ADD_NATIVE(((const lpr_tty_backend_t *)state)->metadata.lease_fd.raw);
         break;
     case LPR_FD_OPS_DRM:
         LPR_EXEC_ADD_NATIVE(((const lpr_drm_backend_t *)state)->wait_fd.raw);
@@ -427,6 +467,10 @@ static uint32_t lpr_exec_manifest_capability_count(uint8_t ops_id, const void *s
             ((const lpr_dmabuf_backend_t *)state)->lease_fd.raw >= 16)
             --count;
         ++count;
+    }
+    if (ops_id==LPR_FD_OPS_TTY) {
+        const lpr_filed_backend_t *metadata=&((const lpr_tty_backend_t*)state)->metadata;
+        if (metadata->active && metadata->lease_fd.raw<16) ++count;
     }
     return count;
 }
@@ -586,6 +630,12 @@ static int lpr_prepare_backend_record(
     if (transaction == 0 || original_state == 0 || prepared_state == 0)
         return -LPR_LINUX_EFAULT;
     int status = 0;
+    if (ops_id==LPR_FD_OPS_TTY && ((const lpr_tty_backend_t*)original_state)->metadata.active) {
+        status=lpr_prepare_backend_record(transaction,pin_index,fork_snapshot,LPR_FD_OPS_FILED,
+            &((const lpr_tty_backend_t*)original_state)->metadata,
+            &((lpr_tty_backend_t*)prepared_state)->metadata);
+        if (status) return status;
+    }
     if (ops_id == LPR_FD_OPS_UNIX) {
         /* Pins keep the real backend alive; the snapshot's native numbers
          * and adoption lock are not independent objects we may consume. */
@@ -613,6 +663,7 @@ static int lpr_prepare_backend_record(
          * A fork inherits the RO VMO mapping but not another thread's lock. */
         if (!fork_snapshot) record->readiness_address = 0;
         record->readiness_lock = 0;
+        record->poll_watch = 0;
     }
     if (lpr_backend_needs_transfer_lease(ops_id, original_state)) {
         pacha_fd_t lease_fd = -1;
@@ -757,6 +808,13 @@ static int lpr_prepare_backend_record(
     } \
 } while (0)
     switch (ops_id) {
+    case LPR_FD_OPS_CGROUP: {
+        const lpr_cgroup_backend_t *original = original_state;
+        lpr_cgroup_backend_t *prepared = prepared_state;
+        prepared->description_map = 0;
+        LPR_DUP_MANIFEST_FIELD(original->description_fd.raw, prepared->description_fd.raw);
+        break;
+    }
     case LPR_FD_OPS_DEVICE: {
         const lpr_device_backend_t *original = original_state;
         lpr_device_backend_t *prepared = prepared_state;
@@ -888,6 +946,9 @@ static int lpr_prepare_manifest_impl(
     transaction->supervisor_bootstrap_fd = -1;
     const int binding_status = lpr_prepare_manifest_filesystem(exec);
     if (binding_status) return (int)binding_status;
+    /* execve keeps the caller's seccomp state; a fork child inherits it with
+     * its memory instead (lpr_seccomp_after_fork_child). */
+    if (!fork_snapshot) (void)lpr_seccomp_exec_hold(&transaction->seccomp);
     if (lpr_cwd_handle != 0) {
         pacha_fd_t remote_lease_fd = -1;
         int status = lpr_filed_lease_pair(
@@ -920,7 +981,7 @@ static int lpr_prepare_manifest_impl(
     if (capacity == 0 || capacity > UINT64_MAX / 256u ||
         lpr_manifest_layout(
             capacity, capacity, capacity * 3u + 1u,
-            capacity * 256u, &maximum) != 0)
+            capacity * 256u, transaction->seccomp.bytes, &maximum) != 0)
     {
         return -LPR_LINUX_E2BIG;
     }
@@ -1060,9 +1121,10 @@ static int lpr_prepare_manifest_impl(
     }
     lpr_manifest_layout_t layout;
     if (lpr_manifest_layout(entry_count, transaction->pin_count,
-            capability_count, record_bytes, &layout) != 0 ||
+            capability_count, record_bytes, transaction->seccomp.bytes, &layout) != 0 ||
         lpr_manifest_begin(transaction->manifest, map_bytes, &layout,
-            entry_count, transaction->pin_count, capability_count, record_bytes) != 0)
+            entry_count, transaction->pin_count, capability_count, record_bytes,
+            transaction->seccomp.filter_count, transaction->seccomp.bytes) != 0)
     {
         lpr_exec_unpin(transaction);
         lpr_destroy_exec_transaction(transaction);
@@ -1071,6 +1133,9 @@ static int lpr_prepare_manifest_impl(
     lpr_manifest_t *manifest = transaction->manifest;
     manifest->transaction_id = lpr_next_request_id(&lpr_request_id);
     manifest->generation = snapshot_generation;
+    lpr_linux_rlimits_init();
+    manifest->memlock_soft = lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur;
+    manifest->memlock_hard = lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].max;
     manifest->nofile_soft = nofile_soft;
     manifest->nofile_hard = nofile_hard;
     manifest->linux_pid = (uint64_t)(uint32_t)lpr_linux_current_pid;
@@ -1082,6 +1147,8 @@ static int lpr_prepare_manifest_impl(
         lpr_linux_signal_mask & ~lpr_linux_unblockable_signal_mask();
     manifest->signal_ignored_mask =
         lpr_linux_ignored_signal_mask() & ~lpr_linux_unblockable_signal_mask();
+    manifest->seccomp_mode = transaction->seccomp.mode;
+    lpr_seccomp_exec_write(&transaction->seccomp, lpr_manifest_seccomp(manifest));
     manifest->cwd_handle = transaction->cwd_handle;
     manifest->cwd_capability_index = transaction->cwd_lease_fd >= 16 ? 0u : UINT64_MAX;
     if (lpr_supervisor_enabled) {
@@ -1484,6 +1551,7 @@ void lpr_exec_transaction_commit_self(lpr_exec_transaction_t *transaction)
 void lpr_destroy_exec_transaction(lpr_exec_transaction_t *transaction)
 {
     if (transaction == 0) return;
+    lpr_seccomp_exec_release(&transaction->seccomp);
     if (transaction->supervisor_exec_prepared) {
         transaction->supervisor_exec_prepared = 0;
         (void)lpr_supervisor_call_token(LPRS_OP_PROCESS_EXEC_COMMIT_CANCEL,
@@ -1700,6 +1768,28 @@ static void exec_put64(uint8_t *p, uint64_t value)
     for (unsigned i = 0; i < 8; ++i) p[i] = (uint8_t)(value >> (8 * i));
 }
 
+extern const struct personality_lpr_note lpr_personality_note;
+
+/* The variant an exec runs under: an explicit request, otherwise this
+ * runtime's own, so a Linux exec never falls back to the system default. */
+static int exec_variant(const filed_exec_path_t *exec, const char **out, uint64_t *out_bytes)
+{
+    const char *name;
+    uint64_t length;
+    if (!filed_exec_string_ref_empty(exec->lpr_variant)) {
+        name = filed_exec_string(exec, exec->lpr_variant);
+        if (!name) return -LPR_LINUX_EINVAL;
+        length = exec->lpr_variant.length - 1;
+    } else {
+        name = lpr_personality_note.variant;
+        length = lpr_strnlen(name, sizeof(lpr_personality_note.variant));
+    }
+    if (!filed_exec_lpr_variant_valid(name, length)) return -LPR_LINUX_EINVAL;
+    *out = name;
+    *out_bytes = length + 1;
+    return 0;
+}
+
 int64_t lpr_filed_exec_self(filed_exec_path_t *exec,
     const lpr_exec_transaction_t *transaction, pacha_fd_t *out_process_fd,
     pacha_fd_t *out_thread_fd, pacha_fd_t *out_manifest_fd)
@@ -1713,10 +1803,28 @@ int64_t lpr_filed_exec_self(filed_exec_path_t *exec,
     if (exec->argc > (UINT64_MAX - KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE) / 16 ||
         exec->envc > (UINT64_MAX - KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE - exec->argc * 16) / 16)
         return -LPR_LINUX_EOVERFLOW;
+    const char *variant = NULL;
+    uint64_t variant_bytes = 0;
+    const int variant_status = exec_variant(exec, &variant, &variant_bytes);
+    if (variant_status) return variant_status;
     const uint64_t array_bytes = (exec->argc + exec->envc) * KB2_FILESYSTEM_EXEC_STRING_SIZE;
-    if (exec->string_bytes > UINT64_MAX - array_bytes - KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE)
+    /* Size by what is copied: every reference's bytes, not the source pool,
+     * which references may share. */
+    uint64_t copy_bytes = 0;
+    for (unsigned list = 0; list < 2; ++list) {
+        const uint64_t count = list ? exec->envc : exec->argc;
+        const filed_exec_string_ref_t *refs = list ? exec->envp : exec->argv;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!filed_exec_string_ref_valid(exec, refs[i])) return -LPR_LINUX_EINVAL;
+            if (refs[i].length > UINT64_MAX - copy_bytes) return -LPR_LINUX_EOVERFLOW;
+            copy_bytes += refs[i].length;
+        }
+    }
+    if (copy_bytes > UINT64_MAX - array_bytes - KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE -
+        variant_bytes)
         return -LPR_LINUX_EOVERFLOW;
-    const uint64_t bytes = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE + array_bytes + exec->string_bytes;
+    const uint64_t bytes = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE + array_bytes + variant_bytes +
+        copy_bytes;
     const uint64_t mapped_bytes = lpr_page_align_up(bytes);
     if (!mapped_bytes) return -LPR_LINUX_EOVERFLOW;
     const int64_t mapped = lpr_pacha_syscall6(PACHAOS_SYSCALL_MMAP, 0, 0,
@@ -1726,9 +1834,14 @@ int64_t lpr_filed_exec_self(filed_exec_path_t *exec,
     uint8_t *wire = (void *)(uintptr_t)mapped;
     lpr_memset(wire, 0, KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE);
     exec_put64(wire + KB2_FILESYSTEM_EXEC_PAYLOAD_FLAGS_OFFSET, exec->flags);
+    uint64_t cursor = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE + array_bytes;
+    exec_put64(wire + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_OFFSET_OFFSET, cursor);
+    exec_put64(wire + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_LENGTH_OFFSET, variant_bytes);
+    lpr_memcpy(wire + cursor, variant, variant_bytes - 1);
+    wire[cursor + variant_bytes - 1] = 0;
+    cursor += variant_bytes;
     exec_put64(wire + KB2_FILESYSTEM_EXEC_PAYLOAD_ARGC_OFFSET, exec->argc);
     exec_put64(wire + KB2_FILESYSTEM_EXEC_PAYLOAD_ENVC_OFFSET, exec->envc);
-    uint64_t cursor = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE + array_bytes;
     uint64_t refs_offset = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE;
     for (unsigned list = 0; list < 2; ++list) {
         const uint64_t count = list ? exec->envc : exec->argc;
@@ -1773,6 +1886,18 @@ int64_t lpr_filed_exec_self(filed_exec_path_t *exec,
             if (returned[i] >= 16)
                 (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_FD_CLOSE, returned[i]);
         return -LPR_LINUX_EIO;
+    }
+    /* A gated image may only exec_from an image with the same gate. The
+     * kernel refuses a change only at EXEC_FROM, after this image has retired
+     * its descriptors and cwd; refuse it here while it is still intact. */
+    uint64_t own_gate = 0;
+    if (lpr_personality_note.flags & PERSONALITY_LPR_NOTE_FLAG_ISOLATED)
+        own_gate = 3ull << (2u * (unsigned)lpr_personality_note.isolation_pkey);
+    if (own_gate && response.handle != own_gate) {
+        (void)lpr_pacha_syscall2(PACHAOS_SYSCALL_PROCESS_KILL, returned[0], 1);
+        for (unsigned i = 0; i < 3; ++i)
+            (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_FD_CLOSE, returned[i]);
+        return -LPR_LINUX_EPERM;
     }
     *out_process_fd = returned[0];
     *out_thread_fd = returned[1];

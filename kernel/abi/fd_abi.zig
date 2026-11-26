@@ -1,3 +1,5 @@
+const std = @import("std");
+
 /// Internal waits finish before signal delivery; teardown is never deferred.
 pub const wait_uninterruptible: u64 = 1 << 1;
 // A thread-generation-owned subscription set, separate from each wait token.
@@ -163,6 +165,7 @@ pub const vmo_page_view_sparse: u64 = 1 << 4;
 pub const vmo_page_view_hole: u64 = 0xffff_ffff_ffff_ffff;
 pub const vmo_page_view_known_flags_mask: u64 = known_flags_mask | vmo_page_view_sparse;
 pub const vmo_page_view_rights_mask: u64 =
+    right_pager_attach |
     right_inspect |
     right_dup |
     right_transfer |
@@ -235,6 +238,54 @@ pub const stat_mode_irusr: u64 = 0o400;
 pub const stat_mode_iwusr: u64 = 0o200;
 pub const stat_mode_ixusr: u64 = 0o100;
 
+// The trusted EC owner obtains AML/PNP provenance in userland. Only the
+// kernel can check the boot map, cache types and active hardware decoding.
+pub const ioctl_intel_opregion_snapshot: u64 = 0x5041_0301;
+pub const ioctl_intel_opregion_outputs: u64 = 0x5041_0302;
+pub const IntelOpregionOutputs = extern struct {
+    didl: [8]u32, did2: [7]u32, cadl: [8]u32, ready: u32,
+};
+pub const intel_opregion_bytes = 8192;
+pub const ioctl_pci_bind_intx: u64 = 0x5041_0300;
+pub const ioctl_gpio_bind_irq: u64 = 0x5041_0205;
+pub const ioctl_gpio_windows: u64 = 0x5041_0204;
+pub const ioctl_acpi_reserve_gpio: u64 = 0x5041_0203;
+pub const PlatformWindow = extern struct { start: u64, bytes: u64 };
+pub const GpioWindows = extern struct { count: u64, windows: [5]PlatformWindow };
+pub const ioctl_acpi_nvs_read: u64 = 0x5041_0200;
+pub const AcpiNvsRead = extern struct { region: u64, length: u64, address: u64, width: u64, value: u64 };
+pub const ioctl_acpi_mmio_read: u64 = 0x5041_0201;
+pub const ioctl_acpi_mmio_write: u64 = 0x5041_0202;
+pub const AcpiMmioAccess = extern struct {
+    region: u64, length: u64, reservation: u64, reserved_length: u64, address: u64, width: u64, value: u64, mask: u64,
+    pub fn valid(self: @This()) bool {
+        if (self.width != 1 and self.width != 2 and self.width != 4 and self.width != 8) return false;
+        if (self.address % self.width != 0) return false;
+        const a = std.math.add(u64, self.region, self.length) catch return false;
+        const b = std.math.add(u64, self.reservation, self.reserved_length) catch return false;
+        const end = std.math.add(u64, self.address, self.width) catch return false;
+        return self.address >= self.region and self.address >= self.reservation and end <= a and end <= b;
+    }
+};
+
+// Typed resource observation on a process INSPECT capability, or the native
+// process_self_fd sentinel. Counts are bytes/ns; no addresses or identities.
+pub const ioctl_task_usage: u64 = 0x5041_0001;
+pub const task_usage_cpu_valid: u64 = 1 << 0;
+pub const task_usage_memory_valid: u64 = 1 << 1;
+pub const task_usage_threads_valid: u64 = 1 << 2;
+pub const task_usage_started_valid: u64 = 1 << 3;
+pub const TaskUsage = extern struct {
+    execution_ns: u64,
+    virtual_bytes: u64,
+    resident_ram_bytes: u64,
+    resident_device_bytes: u64,
+    thread_count: u64,
+    started_monotonic_ns: u64,
+    valid: u64,
+};
+pub const task_usage_size: u64 = @sizeOf(TaskUsage);
+
 pub const ioctl_tiocgwinsz: u64 = 0x5413;
 pub const ioctl_tiocswinsz: u64 = 0x5414;
 pub const winsize_rows_offset: u64 = 0;
@@ -267,6 +318,15 @@ pub const pollfd_size: u64 = 32;
 // Otherwise only ready entries are copied out. User wrappers clear revents.
 // One FD_POLL request snapshot, independent of descriptor table capacity.
 pub const max_pollfds: u64 = 256;
+// Persistent registrations live in paged kernel storage. A service can sleep
+// on its entire set without periodically waking to rotate through subsets.
+pub const max_persistent_pollfds: u64 = 1024;
+
+pub fn pollLimit(persistent_call: bool, flags: u64) u64 {
+    const op = flags & ~wait_uninterruptible;
+    return if (persistent_call and (op == wait_set_replace or op == wait_set_reuse))
+        max_persistent_pollfds else max_pollfds;
+}
 pub const wait_forever: u64 = ~@as(u64, 0);
 
 pub const iovec_base_offset: u64 = 0;

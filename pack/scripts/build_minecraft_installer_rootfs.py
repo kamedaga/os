@@ -174,7 +174,7 @@ def main():
     for name in ['minecraft.tar.gz','prism.tar.gz','prism-runtime.tar.gz','prism-cache.tar.gz','prism-settings.tar.gz','fabric/fabric.tar.gz']:p.archive(GAME/name)
     # FileD reads this installed file for every future Linux exec. The base
     # archive must not silently keep an older compatibility runtime.
-    p.file(ROOT/'.artifacts/lpr-linux-x86_64.so','lib/pacha/lpr-linux-x86_64.so',0o755)
+    p.file(ROOT/'.artifacts/lpr/default.so','lib/pacha/lpr/default.so',0o755)
     # The older runtime overlay contains its own OpenSSL pair. Restore the
     # prepared Prism policy after layering so it cannot replace Semeru's
     # matching libraries with the old text-embedded constant tables.
@@ -214,7 +214,9 @@ def main():
     p.tree(package/'modules','srv/kobox2/amdgpu/modules')
     p.file(package/'owner-policy.conf','etc/pacha/gpu-probe.conf')
     p.file(ROOT/'.artifacts/userland/gpud/GPUD.ELF','srv/gpud.elf',0o755)
-    p.text('etc/inittab','::sysinit:/bin/busybox mkdir -p /run/user/0 /run/pacha /var/log\n::sysinit:/bin/busybox chmod 700 /run/user/0\n::sysinit:/bin/busybox touch /run/pacha/live-desktop.ready\n::respawn:-/bin/bash\n::ctrlaltdel:/sbin/reboot\n::shutdown:/bin/sync\n')
+    p.text('etc/inittab','::sysinit:/bin/busybox mkdir -p /run/user/0 /run/pacha /var/log\n::sysinit:/bin/busybox chmod 700 /run/user/0\n::sysinit:/bin/sh -c "if [ -x /sbin/udevd ]; then /sbin/udevd --daemon --resolve-names=never; fi"\n::sysinit:/bin/busybox touch /run/pacha/live-desktop.ready\n::respawn:-/bin/bash\n::ctrlaltdel:/sbin/reboot\n::shutdown:/bin/sync\n')
+    p.file(ROOT/'pack/installer-rootfs/pacha-desktop-power', 'usr/bin/pacha-desktop-power', 0o755)
+    p.file(ROOT/'pack/installer-rootfs/pacha-update-bootfs', 'usr/bin/pacha-update-bootfs', 0o755)
     launcher = ROOT/'pack/installer-rootfs/pacha-desktop'
     p.file(launcher, 'usr/bin/pacha-desktop', 0o755)
     p.link('usr/bin/pacha-live-desktop', 'pacha-desktop')

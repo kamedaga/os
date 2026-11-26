@@ -2,6 +2,7 @@ const std = @import("std");
 const policy = @import("ram_cache_policy.zig");
 const kernel = @import("../kernel.zig");
 const paging = @import("ram_cache_paging.zig");
+const diag = @import("ram_cache_diag.zig");
 const physical_layout = @import("../arch/x86_64/physical_layout.zig");
 const PhysicalAddress = physical_layout.PhysicalAddress;
 
@@ -52,13 +53,21 @@ pub const Store = struct {
         const trace = count >= 128;
         if (trace) @import("../kernel_log.zig").writeFmt("ram-cache: change begin pages={} mode={}\n", .{ count, @intFromEnum(mode) });
         try @import("ram_cache_request.zig").requireTranslatedDma(@import("../iommu.zig").isActive());
+        diag.note("store-dma-valid", count, @intFromEnum(mode), 0);
         const pages_block = try self.allocateArray(free_list, u64, count);
-        defer self.releaseDraft(free_list, pages_block) catch unreachable;
+        diag.note("store-pages-allocated", count, 0, 0);
+        defer {
+            self.releaseDraft(free_list, pages_block) catch unreachable;
+            diag.note("store-pages-released", count, 0, 0);
+        }
         const pages = try pages_block.items(u64, count);
         const request = try @import("ram_cache_request.zig").prepare(state, ref, first, pages, mode);
+        diag.note("store-request-prepared", request.owner, count, request.pat);
         if (trace) @import("../kernel_log.zig").write("ram-cache: request prepared\n");
         if (pages_block.overlapsTargets(pages)) return error.MetadataOverlap;
+        diag.note("store-metadata-valid", request.owner, count, 0);
         try self.applyRequest(state, ref, request, free_list, cr3, false);
+        diag.note("store-applied", request.owner, count, 0);
         if (trace) @import("../kernel_log.zig").write("ram-cache: change complete\n");
     }
 
@@ -101,28 +110,57 @@ pub const Store = struct {
     }
 
     fn applyRequest(self: *Store, state: *kernel.KernelState, ref: kernel.NativeVmoRef, request: @import("ram_cache_request.zig").Prepared, free_list: *kernel.FreePageList, cr3: u64, retiring: bool) !void {
-        try @import("../arch/x86_64/platform.zig").validateRamCacheKernelRoots();
+        // measure validates the live kernel roots under this same VM transaction.
         const plan_api = @import("ram_cache_vm_plan.zig");
         const pages = request.pages;
         const trace = pages.len >= 128;
-        const need = try plan_api.measure(pages);
-        if (trace) @import("../kernel_log.zig").writeFmt("ram-cache: aliases measured sources={} leaves={} splits={}\n", .{ need.sources, need.leaves, need.splits });
-        const sources_block = try self.allocateArray(free_list, paging.AliasSource, need.sources);
+        // Keep the aliases discovered during sizing. All VM locks stay held
+        // until commit, so these pointers have the same lifetime as those
+        // from collect(). Fall back to collection only on scratch overflow.
+        var sources_block = try self.allocateArray(free_list, paging.AliasSource, 1);
         defer self.releaseDraft(free_list, sources_block) catch unreachable;
+        if (sources_block.overlapsTargets(pages)) return error.MetadataOverlap;
+        const start = std.mem.alignForward(usize, @sizeOf(Block), @alignOf(paging.AliasSource));
+        const capacity = (sources_block.pages * 4096 - start) / @sizeOf(paging.AliasSource);
+        const measured_sources = try sources_block.items(paging.AliasSource, capacity);
+        const need = try plan_api.measure(pages, measured_sources);
+        diag.note("plan-measured", need.sources, need.leaves, need.splits);
+        if (trace) @import("../kernel_log.zig").writeFmt("ram-cache: aliases measured sources={} leaves={} splits={}\n", .{ need.sources, need.leaves, need.splits });
+        const sources = if (need.sources <= capacity) measured_sources[0..need.sources] else blk: {
+            const larger = try self.allocateArray(free_list, paging.AliasSource, need.sources);
+            self.releaseDraft(free_list, sources_block) catch unreachable;
+            sources_block = larger;
+            if (larger.overlapsTargets(pages)) return error.MetadataOverlap;
+            break :blk try plan_api.collect(pages, try larger.items(paging.AliasSource, need.sources));
+        };
         const leaves_block = try self.allocateArray(free_list, paging.Leaf, need.leaves);
-        defer self.releaseDraft(free_list, leaves_block) catch unreachable;
+        diag.note("plan-leaves-allocated", need.leaves, 0, 0);
+        defer {
+            self.releaseDraft(free_list, leaves_block) catch unreachable;
+            diag.note("plan-leaves-released", request.owner, 0, 0);
+        }
         const splits_block = try self.allocateArray(free_list, plan_api.Split, need.splits);
-        defer self.releaseDraft(free_list, splits_block) catch unreachable;
+        diag.note("plan-splits-allocated", need.splits, 0, 0);
+        defer {
+            self.releaseDraft(free_list, splits_block) catch unreachable;
+            diag.note("plan-splits-released", request.owner, 0, 0);
+        }
         for ([_]*Block{ sources_block, leaves_block, splits_block }) |block|
             if (block.overlapsTargets(pages)) return error.MetadataOverlap;
-        const sources = try plan_api.collect(pages, try sources_block.items(paging.AliasSource, need.sources));
+        diag.note("plan-metadata-valid", request.owner, 0, 0);
+        diag.note("plan-collected", sources.len, 0, 0);
         if (trace) @import("../kernel_log.zig").write("ram-cache: aliases collected\n");
         var plan = try plan_api.prepare(pages, sources, try leaves_block.items(paging.Leaf, need.leaves), try splits_block.items(plan_api.Split, need.splits));
+        diag.note("plan-prepared", plan.leaves.len, plan.splits.len, 0);
         if (trace) @import("../kernel_log.zig").writeFmt("ram-cache: aliases prepared leaves={} splits={}\n", .{ plan.leaves.len, plan.splits.len });
         // This runs before scratch defers. Published split PTs are retained
         // by the kernel/process PT store; only unpublished reservations free.
-        defer plan.release();
+        defer {
+            plan.release();
+            diag.note("plan-released", request.owner, 0, 0);
+        }
         try plan.validateStorage(pages);
+        diag.note("plan-storage-valid", request.owner, 0, 0);
         if (retiring) {
             if (request.mode != .wb or request.pat != 0 or try state.retiredRamCacheOwner(ref) != request.owner) return error.InvalidState;
             var backend = Native{ .free_list = free_list };
@@ -131,6 +169,7 @@ pub const Store = struct {
             try self.apply(state, ref, free_list, request, &plan, cr3);
         }
         if (trace) @import("../kernel_log.zig").write("ram-cache: policy committed\n");
+        diag.note("plan-policy-committed", request.owner, 0, 0);
     }
 
     fn arrayCapacity(comptime T: type, count: usize) !usize {
@@ -150,10 +189,12 @@ pub const Store = struct {
     /// VM locks are released. execute errors must precede all publication.
     pub fn apply(self: *Store, state: *kernel.KernelState, ref: kernel.NativeVmoRef, free_list: *kernel.FreePageList, request: @import("ram_cache_request.zig").Prepared, plan: *@import("ram_cache_vm_plan.zig").Plan, cr3: u64) !void {
         const lifetime = try state.prepareNativeRamCacheLifetime(ref);
+        diag.note("lifetime-prepared", lifetime.owner, 0, 0);
         if (lifetime.owner != request.owner) return error.OwnerConflict;
         var backend = Native{ .free_list = free_list };
         try self.applyWith(&backend, request, plan, cr3, @import("ram_cache_commit.zig").commit);
         lifetime.finish(&self.active.?.snapshot);
+        diag.note("lifetime-finished", lifetime.owner, 0, 0);
     }
 
     fn applyWith(self: *Store, backend: anytype, request: @import("ram_cache_request.zig").Prepared, plan: anytype, cr3: u64, comptime execute: anytype) !void {
@@ -167,6 +208,7 @@ pub const Store = struct {
         const empty: policy.Snapshot = .{};
         const old = if (previous) |b| &b.snapshot else &empty;
         const pair = try self.prepareWith(backend, request, old);
+        diag.note("policy-pair-prepared", old.policy.len, pair.pending.snapshot.pending.len, pair.final.snapshot.policy.len);
         // Protection is established before execute can publish either block.
         pair.pending.published = true;
         pair.final.published = true;
@@ -186,16 +228,19 @@ pub const Store = struct {
             self.releaseWith(backend, pair.final) catch unreachable;
             return err;
         };
+        diag.note("policy-execute-returned", request.owner, 0, 0);
         // execute returns only after the final acknowledged reader barrier.
         // Publication alone would not permit either of these reclamations.
         std.debug.assert(copy.ramCacheSnapshotIsCurrent(&pair.final.snapshot));
         self.active = pair.final;
         pair.pending.published = false;
         self.releaseWith(backend, pair.pending) catch unreachable;
+        diag.note("policy-pending-released", request.owner, 0, 0);
         if (previous) |b| {
             b.published = false;
             self.releaseWith(backend, b) catch unreachable;
         }
+        diag.note("policy-old-released", request.owner, 0, 0);
     }
 
     pub const DraftPair = struct { pending: *Block, final: *Block };
@@ -208,13 +253,16 @@ pub const Store = struct {
     fn prepareWith(self: *Store, backend: anytype, request: @import("ram_cache_request.zig").Prepared, old: *const policy.Snapshot) !DraftPair {
         const final_capacity = try std.math.add(usize, old.policy.len, try std.math.mul(usize, request.pages.len, 2));
         const pending = try self.allocateWith(backend, request.pages.len);
+        diag.note("policy-pending-allocated", request.pages.len, 0, 0);
         errdefer self.releaseWith(backend, pending) catch unreachable;
         const final = try self.allocateWith(backend, final_capacity);
+        diag.note("policy-final-allocated", final_capacity, 0, 0);
         errdefer self.releaseWith(backend, final) catch unreachable;
         // Writer metadata must stay reachable as WB while target aliases are
         // withdrawn; never include these allocations in its own transition.
         if (pending.overlapsTargets(request.pages) or final.overlapsTargets(request.pages)) return error.MetadataOverlap;
         const pair = try request.policies(old, pending.spans(), final.spans());
+        diag.note("policy-spans-prepared", old.policy.len, pair.pending.pending.len, pair.final.policy.len);
         pending.snapshot = pair.pending;
         final.snapshot = pair.final;
         return .{ .pending = pending, .final = final };

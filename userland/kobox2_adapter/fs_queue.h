@@ -7,6 +7,7 @@
 #include "../kobox2_owner/fs_channel.h"
 #include "boot/fs_service.h"
 #include "boot/fs_worker.h"
+#include "boot/fs_backlight.h"
 #include "boot/fs_shared.h"
 #include "memory/reporting.h"
 
@@ -54,10 +55,18 @@ struct ph_fs_queue {
     struct kobox_linux_fs_workers *workers;
     struct kobox_linux_fs_service *filesystem;
     int (*shared_bind)(struct kobox_linux_fs_service *, const struct kobox_linux_fs_shared_ops *);
+    struct ph_ipc backlight, next_backlight;
+    int (*backlight_attach)(const char *, const struct kobox_fs_backlight_ops *);
+    void (*backlight_detach)(void);
     int (*shared_close)(struct kobox_linux_fs_service *);
     struct ph_fs_shared_export *shared_exports;
     atomic_uint shared_lock;
     uint64_t next_shared;
+    pacha_fd_t pager_port;
+    struct ph_task *pager_receiver;
+    atomic_uint pager_state; /* idle, queued, stopping */
+    struct pacha_pager_event pager_event;
+    int (*shared_fault)(struct kobox_linux_fs_service *, uint64_t, uint64_t, uint64_t, uint64_t);
     struct kobox_linux_fs_worker_config worker_config;
     int (*create)(struct kobox_linux_fs_service *,
         const struct kobox_linux_fs_worker_config *, struct kobox_linux_fs_workers **);

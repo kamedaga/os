@@ -46,6 +46,16 @@ pub var test_free_walk_nodes: if (builtin.is_test) usize else void = if (builtin
 const none: u64 = std.math.maxInt(u64);
 
 pub fn SlotTable(comptime T: type) type {
+    return SlotTableImpl(T, false);
+}
+
+// Private queue identities may discard empty generations. Keep this a type
+// property: capability tables retain their layout and generation semantics.
+pub fn PrivateSlotTable(comptime T: type) type {
+    return SlotTableImpl(T, true);
+}
+
+fn SlotTableImpl(comptime T: type, comptime private_slots: bool) type {
     return struct {
         const Self = @This();
         // Small bodies share a page grant; large IPC queue bodies require
@@ -85,6 +95,7 @@ pub fn SlotTable(comptime T: type) type {
         pub const Allocation = struct { ref: Ref, value: *T };
 
         return_queue: ?*storage.RetiredQueue = null,
+        private_prune_pending: if (private_slots) bool else void = if (private_slots) false else {},
         root: ?*Node = null,
         capacity: u64 = 0,
         live: usize = 0,
@@ -137,6 +148,12 @@ pub fn SlotTable(comptime T: type) type {
                 if (!self.metadata.finished) self.metadata.rollback() catch unreachable;
                 if (!self.body.finished) self.body.rollback() catch unreachable;
             }
+
+            pub fn finishDeferred(self: *Prepared, queue: *storage.RetiredQueue) void {
+                if (!self.directory.finished) self.directory.rollbackDeferred(queue) catch unreachable;
+                if (!self.metadata.finished) self.metadata.rollbackDeferred(queue) catch unreachable;
+                if (!self.body.finished) self.body.rollbackDeferred(queue) catch unreachable;
+            }
         };
 
         fn blockAt(self: *const Self, index: u32) ?*Block {
@@ -149,6 +166,7 @@ pub fn SlotTable(comptime T: type) type {
         /// block publication. An already listed block still represents this
         /// state, so it is never pushed twice (no duplicate, no cycle).
         fn noteEmptyCandidate(self: *Self, block: *Block, index: u64) void {
+            if (comptime private_slots) if (block.live == 0) { self.private_prune_pending = true; };
             if (block.live != 0 or block.values == null or block.empty_listed) return;
             block.empty_listed = true;
             block.empty_next = self.empty_head;
@@ -280,6 +298,14 @@ pub fn SlotTable(comptime T: type) type {
             return .{ .base = self.iterator(), .mask = mask };
         }
 
+        /// Host-only fault injection at the actual generation authority.
+        pub fn testSaturateGeneration(self: *Self, index: u32) void {
+            if (!builtin.is_test) @compileError("host generation injection only");
+            const block = self.blockAt(index).?;
+            block.entries[index & (block_slots - 1)].generation = std.math.maxInt(u32);
+            if (@hasField(T, "generation")) block.values.?[index & (block_slots - 1)].value.generation = std.math.maxInt(u32);
+        }
+
         pub fn isExhausted(self: *const Self, index: u32) bool {
             const block = self.blockAt(index) orelse return false;
             return block.entries[index & (block_slots - 1)].exhausted;
@@ -351,10 +377,13 @@ pub fn SlotTable(comptime T: type) type {
                 self.noteEmptyCandidate(block, self.free_head);
                 return .{};
             }
-            if (self.capacity > max_index or self.capacity + block_slots - 1 > max_index)
+            const block_base = if (private_slots)
+                (firstMissingPrivateBlock(self.root, levels, 0, self.capacity / block_slots) orelse (self.capacity / block_slots)) * block_slots
+            else self.capacity;
+            if (block_base > max_index or block_base + block_slots - 1 > max_index)
                 return error.IndexExhausted;
             var retired: RetiredPath = .{};
-            const ordinal: u32 = @intCast(self.capacity >> block_shift);
+            const ordinal: u32 = @intCast(block_base >> block_shift);
             var old = self.root;
             for (0..levels + 1) |depth| {
                 const node = draft.nodes[depth];
@@ -374,16 +403,15 @@ pub fn SlotTable(comptime T: type) type {
             }
             const block = draft.block.?;
             @atomicStore(?[*]Body, &block.values, draft.values, .release);
-            for (&block.entries, 0..) |*entry, offset| entry.next = if (offset + 1 == block_slots) self.free_head else self.capacity + offset + 1;
+            for (&block.entries, 0..) |*entry, offset| entry.next = if (offset + 1 == block_slots) self.free_head else block_base + offset + 1;
             // The owners and root are published in this same exclusion. No
             // allocator callback or recoverable failure follows the first commit.
             draft.directory.commitAdditionalStable() catch unreachable;
             draft.metadata.commitAdditionalStable() catch unreachable;
             draft.body.commitAdditionalStable() catch unreachable;
             @atomicStore(?*Node, &self.root, draft.nodes[0], .release);
-            self.free_head = self.capacity;
-            const block_base = self.capacity;
-            @atomicStore(u64, &self.capacity, self.capacity + block_slots, .release);
+            self.free_head = block_base;
+            @atomicStore(u64, &self.capacity, @max(self.capacity, block_base + block_slots), .release);
             self.noteEmptyCandidate(block, block_base);
             return retired;
         }
@@ -440,12 +468,84 @@ pub fn SlotTable(comptime T: type) type {
         pub fn reclaim(self: *Self) void {
             for ([_]*storage.Owner{ &self.directory_owner, &self.metadata_owner, &self.body_owner }) |owner| {
                 if (owner.bound_address == null and owner.published == null and owner.retired == null and owner.pending == null) continue;
-                owner.retryUnpublished() catch unreachable;
+                if (!private_slots) owner.retryUnpublished() catch unreachable;
                 if (self.return_queue) |domain|
-                    owner.transferRetiredAfterBorrowExclusion(domain) catch unreachable
+                    (if (private_slots) owner.transferRetiredDeferred(domain) else owner.transferRetiredAfterBorrowExclusion(domain)) catch unreachable
+                else if (private_slots)
+                    @panic("private slot storage requires a deferred return queue")
                 else
                     owner.reclaimRetiredAfterBorrowExclusion() catch unreachable;
             }
+        }
+
+        /// Only for private slot identities, with every directory/body reader
+        /// and preparation excluded. Capability tables must retain generations
+        /// and cannot use this operation. F queue slots have no external IDs.
+        /// Rebuild the free list while unlinking empty paths so metadata cannot
+        /// retain a historical peak after its owners have drained.
+        pub fn forgetEmptyPrivateBlocks(self: *Self) void {
+            if (comptime !private_slots) @compileError("capability slot generations cannot be forgotten");
+            if (!self.private_prune_pending) return;
+            self.private_prune_pending = false;
+            self.free_head = none;
+            self.empty_head = none;
+            var extent: u64 = 0;
+            self.root = self.prunePrivateNode(self.root, levels, 0, &extent);
+            self.capacity = extent;
+            self.reclaim();
+        }
+
+        fn firstMissingPrivateBlock(optional: ?*Node, level: usize, base: u64, limit: u64) ?u64 {
+            if (base >= limit) return null;
+            const node = optional orelse return base;
+            if (level == 0) return if (node.block == null) base else null;
+            const span = @as(u64, 1) << @as(u6, @intCast((level - 1) * 6));
+            for (node.children, 0..) |child, index| {
+                const ordinal = base + index * span;
+                if (ordinal >= limit) break;
+                if (firstMissingPrivateBlock(child, level - 1, ordinal, limit)) |hole| return hole;
+            }
+            return null;
+        }
+
+        fn prunePrivateNode(self: *Self, optional: ?*Node, level: usize, ordinal: u64, extent: *u64) ?*Node {
+            const node = optional orelse return null;
+            var occupied = false;
+            if (level == 0) {
+                if (node.block) |block| {
+                    block.empty_next = none;
+                    block.empty_listed = false;
+                    if (block.live == 0) {
+                        if (block.values) |values| self.body_owner.retireAllocation(Body, values) catch unreachable;
+                        self.metadata_owner.retireAllocation(Block, @as([*]Block, @ptrCast(block))) catch unreachable;
+                        node.block = null;
+                    } else {
+                        occupied = true;
+                        const base = ordinal * block_slots;
+                        extent.* = @max(extent.*, base + block_slots);
+                        var offset: usize = block_slots;
+                        while (offset != 0) {
+                            offset -= 1;
+                            const entry = &block.entries[offset];
+                            if (!entry.used and !entry.withdrawn and !entry.exhausted) {
+                                entry.next = self.free_head;
+                                self.free_head = base + offset;
+                            }
+                        }
+                    }
+                }
+            } else {
+                var index: usize = node.children.len;
+                while (index != 0) {
+                    index -= 1;
+                    node.children[index] = self.prunePrivateNode(node.children[index], level - 1, ordinal * 64 + index, extent);
+                    if (node.children[index] == null) node.marked &= ~(@as(u64, 1) << @intCast(index));
+                    occupied = occupied or node.children[index] != null;
+                }
+            }
+            if (occupied) return node;
+            self.directory_owner.retireAllocation(Node, @as([*]Node, @ptrCast(node))) catch unreachable;
+            return null;
         }
 
         /// Logical withdrawal requires directory exclusion and closed resource
@@ -1127,4 +1227,69 @@ test "free index iterator walks only unused indices from the head without mutati
     var again = table.freeIndices();
     while (again.next()) |index| try std.testing.expect(index != second.ref.index);
     table.finishWithdrawal(second.value, null);
+}
+
+test "futex S3 private slot census prunes historical paths and reuses low holes" {
+    const T = PrivateSlotTable(u64);
+    var backend = TestBackend{};
+    defer backend.deinit();
+    var queue = storage.RetiredQueue{};
+    var table: T = .{ .return_queue = &queue };
+    defer { table.deinit(); _ = queue.reclaim(); }
+    var refs: [1024]Ref = undefined;
+    for (&refs) |*ref| {
+        const allocation = try table.allocate(backend.interface(), null, std.math.maxInt(u32));
+        ref.* = allocation.ref;
+        allocation.value.* = allocation.ref.index;
+    }
+    for (refs[0..1000]) |ref| try table.release(ref);
+    table.forgetEmptyPrivateBlocks();
+    _ = queue.reclaim();
+    try std.testing.expect(backend.active() <= T.levels + 3);
+    const root = table.root.?;
+    const Count = struct {
+        fn nodes(node: *T.Node) usize {
+            var result: usize = 1;
+            for (node.children) |child| if (child) |next| { result += nodes(next); };
+            return result;
+        }
+    };
+    // One live block requires at most the finite radix height, regardless of
+    // the former 1024-owner peak. No old path may remain solely for history.
+    try std.testing.expect(Count.nodes(root) <= T.levels + 1);
+    for (refs[1000..]) |ref| try std.testing.expectEqual(@as(u64, ref.index), table.resolve(ref).?.*);
+    var extra: [128]Ref = undefined;
+    var smallest: u32 = std.math.maxInt(u32);
+    for (&extra) |*ref| {
+        const allocation = try table.allocate(backend.interface(), null, std.math.maxInt(u32));
+        ref.* = allocation.ref;
+        smallest = @min(smallest, ref.index);
+    }
+    try std.testing.expect(smallest < T.block_slots);
+    for (extra) |ref| try table.release(ref);
+    for (refs[1000..]) |ref| try table.release(ref);
+    table.forgetEmptyPrivateBlocks();
+    _ = queue.reclaim();
+    try std.testing.expectEqual(@as(usize, 0), backend.active());
+    try std.testing.expectEqual(@as(u64, 0), table.capacity);
+    try std.testing.expect(table.root == null);
+    try std.testing.expectEqual(@as(usize, 0), table.live);
+}
+
+test "futex S3 private queue removal defers allocator callbacks through metadata pruning" {
+    var backend = TestBackend{};
+    defer backend.deinit();
+    var queue = storage.RetiredQueue{};
+    var table: PrivateSlotTable(u64) = .{ .return_queue = &queue };
+    defer { table.deinit(); _ = queue.reclaim(); }
+    const item = try table.allocate(backend.interface(), null, std.math.maxInt(u32));
+    _ = queue.reclaim();
+    const before = backend.returned;
+    table.remove(item.value, null);
+    try std.testing.expectEqual(before, backend.returned);
+    table.forgetEmptyPrivateBlocks();
+    try std.testing.expectEqual(before, backend.returned);
+    try std.testing.expect(backend.active() > 0);
+    _ = queue.reclaim();
+    try std.testing.expectEqual(@as(usize, 0), backend.active());
 }

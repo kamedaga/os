@@ -244,7 +244,7 @@ func executablePath(path string) bool {
 	return strings.HasSuffix(path, ".elf") ||
 		strings.HasPrefix(path, "/bin/") || strings.HasPrefix(path, "/sbin/") ||
 		strings.HasPrefix(path, "/usr/bin/") || strings.HasPrefix(path, "/usr/sbin/") ||
-		path == "/lib/pacha/lpr-linux-x86_64.so" ||
+		(strings.HasPrefix(path, "/lib/pacha/lpr/") && strings.HasSuffix(path, ".so")) ||
 		path == "/lib/ld-musl-x86_64.so.1" ||
 		path == "/lib/linux/ld-musl-x86_64.so.1" ||
 		path == "/usr/lib/pachaos/ld-musl-x86_64.so.1"

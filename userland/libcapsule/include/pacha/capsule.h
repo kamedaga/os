@@ -18,6 +18,9 @@ enum {
     PACHA_CAPSULE_KIND_DMA_MAPPING = 6,
     PACHA_CAPSULE_KIND_IRQ = 7,
     PACHA_PLATFORM_DEVICE_I8042 = 1,
+    PACHA_PLATFORM_DEVICE_ACPI_EC = 2,
+    PACHA_PLATFORM_DEVICE_GPIO = 3,
+    PACHA_PLATFORM_ECDT = 4,
     PACHA_PLATFORM_IRQ_ACTIVE_LOW = 1,
     PACHA_PLATFORM_IRQ_LEVEL = 2,
     PACHA_PLATFORM_FADT_8042 = 1,
@@ -106,6 +109,8 @@ pacha_fd_t pacha_capsule_platform_claim(uint64_t index);
 int pacha_capsule_io_read(pacha_fd_t fd, uint16_t port, unsigned width, uint32_t *out);
 int pacha_capsule_io_write(pacha_fd_t fd, uint16_t port, unsigned width, uint32_t value);
 /* Platform IRQs start masked. Masking also drains pending CPU delivery. */
+/* SCI is masked before EOI. Rearm only after servicing this observed count. */
+int pacha_capsule_sci_rearm(pacha_fd_t fd, uint64_t consumed);
 int pacha_capsule_irq_set_mask(pacha_fd_t fd, unsigned masked);
 
 struct pacha_capsule_pci_function {
@@ -156,6 +161,9 @@ int pacha_capsule_close(pacha_fd_t fd);
 long pacha_capsule_pci_function_count(void);
 int pacha_capsule_pci_function_at(uint64_t index, struct pacha_capsule_pci_function *out);
 pacha_fd_t pacha_capsule_pci_claim(uint64_t index);
+/* Bootstrap owner only. Supply the firmware-validated root window before
+ * transferring the first device capability. */
+pacha_fd_t pacha_capsule_pci_claim_in_window(uint64_t index, unsigned bar, uint64_t start, uint64_t bytes);
 
 int pacha_capsule_pci_config_read(pacha_fd_t device_fd, uint16_t offset, unsigned width, uint32_t *out);
 int pacha_capsule_pci_config_write(pacha_fd_t device_fd, uint16_t offset, unsigned width, uint32_t value);

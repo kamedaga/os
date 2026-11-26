@@ -3,6 +3,9 @@
 # BusyBox init creates a new session for each action.  Its standard leading
 # '-' form asks init to claim the inherited termd PTY as that session's
 # controlling terminal before exec, preserving interactive job control.
+# elogind rejects a shared runtime parent that is writable by every user.
+::sysinit:/bin/busybox mkdir -p /run/user
+::sysinit:/bin/busybox chmod 0755 /run/user
 ::respawn:-/bin/ash
 ::ctrlaltdel:/sbin/reboot
 ::shutdown:/bin/sync

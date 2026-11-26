@@ -48,7 +48,9 @@ def check(files):
  if 'entry.withdrawn = true' not in withdraw or 'free_head' in withdraw:errors.append('slot quarantine')
  fast=body('syscall/native_ipc.zig','fastDispatchAfterRegisterAdmission')
  # Freeze the K borrow interval: callbacks may abandon the stack or drop K.
- if hashlib.sha256(re.sub(r'\s+','',fast).encode()).hexdigest() != '6160b1d085898ed7fcc3a230a669103f833c77091d9681424beac954b8569848':errors.append('K IPC borrower changed: audit last pointer use before callbacks')
+ # K2a changes only the park sentinel 0 -> WaitDeadline.forever; pointer use
+ # and callback ordering remain byte-for-byte identical after that substitution.
+ if hashlib.sha256(re.sub(r'\s+','',fast).encode()).hexdigest() != '05d79d688119683715129066ba41c0c7b8cb1145fcafd0aed85ff3517e7a6d28':errors.append('K IPC borrower changed: audit last pointer use before callbacks')
  admission=body('syscalls.zig','syscallIpcScalarDispatch')
  if 'fastDispatchKFree' in admission or 'kernel_state_lock.lock(' not in admission or not admission.index('kernel_state_lock.lock(')<admission.index('fastDispatchAfterRegisterAdmission('):errors.append('IPC fallback must own K')
  borrow=body(c,'resolveIpcUnderK')
@@ -59,8 +61,13 @@ def check(files):
  for path,text in files.items():
   source=without_tests(code_only(text))
   if re.search(r'fd_qsbr|pinFdCapability|resolveBorrowed|getBorrowed|fastDispatchKFree|releaseRetainedReply',source):errors.append('removed FD reader mechanism: '+path)
- owner=body('memory/owned_storage.zig','transferRetiredAfterBorrowExclusion')
- for token in ('try self.bind()', 'self.retired = record.next', 'self.pending = record.next', 'queue.push(record)', 'queue.reclaim()'):
+ owner=body('memory/owned_storage.zig','transferRetiredDeferred')
+ # K3 separates ownership transfer from allocator callbacks under F. The FD
+ # adapter retains its old transfer-then-reclaim behavior and both are checked.
+ adapter=body('memory/owned_storage.zig','transferRetiredAfterBorrowExclusion')
+ if not ('try self.transferRetiredDeferred(queue)' in adapter and 'queue.reclaim()' in adapter and adapter.index('transferRetiredDeferred') < adapter.index('queue.reclaim')):errors.append('detached owner adapter ordering')
+ if 'queue.reclaim()' in owner or 'returnRecord(' in owner:errors.append('allocator under deferred owner transfer')
+ for token in ('try self.bind()', 'self.retired = record.next', 'self.pending = record.next', 'queue.push(record)'):
   if token not in owner:errors.append('detached owner: '+token)
  queue=code_only(files['memory/owned_storage.zig']).split('pub const RetiredQueue = struct {')[1].split('pub fn requiredPages')[0]
  returned=function_body(queue,'reclaim')
@@ -68,6 +75,11 @@ def check(files):
   if token not in returned:errors.append('queue return ownership: '+token)
  if 'self.lock.unlock()' in returned and 'allocator.returnRecord' in returned and returned.index('self.lock.unlock()')>returned.index('allocator.returnRecord'):errors.append('allocator under queue leaf')
  registry=body('memory/reclaim_cache.zig','reclaim')
+ if 'if (self.futex_retired) |domain| pages += domain.reclaim();' not in registry:errors.append('futex withdrawn grants unreachable from pressure')
+ boot=code_only(files['boot/entry.zig'])
+ if 'reclaimable.futex_retired = @import(' not in boot or ').retiredFutexStorage();' not in boot:errors.append('futex withdrawn grant domain not installed at boot')
+ detached=body('syscall/runtime.zig','retiredFutexStorage')
+ if 'return &futex_retired;' not in detached or '.lock(' in detached:errors.append('futex pressure export must expose only detached grants')
  if 'domain.reclaim()' not in registry or any(x in registry for x in ('kernel_state_lock','reclaimFdCapabilities','.retire(')):errors.append('PMM must reach detached grants without K')
  for name,table in [('createIpcEndpoint','ipc_endpoints'),('createIpcChannel','ipc_channels')]:
   create=body('state/ipc.zig',name)
@@ -107,6 +119,8 @@ if __name__=='__main__':
   ('kernel.zig','table.reclaim()','skipDraftRollback()'),
   ('memory/owned_storage.zig','else self.push(record)','else {}'),
   ('memory/reclaim_cache.zig','domain.reclaim()','0'),
+  ('memory/reclaim_cache.zig','if (self.futex_retired) |domain| pages += domain.reclaim();','if (self.futex_retired) |domain| { _ = domain; }'),
+  ('boot/entry.zig','reclaimable.futex_retired = @import(','reclaimable.futex_retired = missingDomain('),
   ('state/process.zig','self.fd_tables_extra.allocate(','copyWholeDirectory('),
   ('state/fd.zig','table.entries.firstMarkedAtOrAfter(','linearScan('),
  ):

@@ -47,6 +47,20 @@ int ph_notifications_save(uint64_t *mask) {
 int ph_notifications_restore(uint64_t mask) {
     assert(!lock_depth); notification_mask = mask; return 0;
 }
+/* This fixture drives the receiver synchronously; a native wait/thread
+ * here would bypass the deterministic queue driver. */
+void ph_wait(atomic_uint *word, unsigned expected) { (void)word; (void)expected; abort(); }
+void ph_wake(atomic_uint *word) { (void)word; }
+struct ph_task *ph_thread_create(void *(*entry)(void *), void *arg) {
+    (void)entry; (void)arg; abort();
+}
+int ph_thread_join(void *task) { (void)task; abort(); }
+static int mock_shared_fault(struct kobox_linux_fs_service *service, uint64_t id,
+    uint64_t generation, uint64_t request, uint64_t offset) {
+    (void)service; (void)id; (void)generation; (void)request; (void)offset;
+    abort();
+}
+
 void ph_lock(atomic_uint *lock) {
     assert(notification_mask == PH_NOTIFICATION_MASK && !lock_depth++);
     while (atomic_exchange_explicit(lock, 1, memory_order_acquire)) sched_yield();
@@ -193,7 +207,7 @@ long pacha_syscall4(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d)
 }
 
 int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation) {
-    assert(!ipc->generation && (fd == 100 || fd == 101 || fd == 30 || fd == 31) && generation == 7);
+    assert(!ipc->generation && (fd == 100 || fd == 101 || fd == 30 || fd == 31 || fd == 32) && generation == 7);
     *ipc = (struct ph_ipc){.generation = generation, .fd = fd, .admitted = 1};
     return 0;
 }
@@ -223,7 +237,7 @@ int ph_ipc_packet_release(struct ph_ipc_packet *packet) {
 int ph_ipc_destroy(struct ph_ipc *ipc, uint64_t generation) {
     assert(generation == 7);
     if (!ipc->fd) return 0;
-    if (ipc->fd == 30 || ipc->fd == 31) { ipc->fd = ipc->admitted = 0; return 0; }
+    if (ipc->fd == 30 || ipc->fd == 31 || ipc->fd == 32) { ipc->fd = ipc->admitted = 0; return 0; }
     assert(ipc->fd >= 100 && ipc->fd <= 101);
     ipc->fd = ipc->admitted = 0;
     ++client_closed;
@@ -447,6 +461,14 @@ static int mock_pressure_submit(uint64_t pages, uint64_t budget) {
 static int mock_pressure_collect(struct kobox_linux_pressure_result *result) {
     (void)result; return -EAGAIN;
 }
+static int panel_attached;
+static int mock_backlight_attach(const char *name, const struct kobox_fs_backlight_ops *ops)
+{
+    assert(!panel_attached && !strcmp(name, "intel_backlight") && ops && ops->level);
+    panel_attached = 1;
+    return 0;
+}
+static void mock_backlight_detach(void) { assert(panel_attached); panel_attached = 0; }
 static void mock_pressure_stop(void) {}
 long pacha_ipc_registers(uint64_t nr, uint64_t fd, uint64_t flags,
     uint64_t timeout, uint64_t words[4], struct pacha_ipc_extension *extension, int *committed) {
@@ -459,11 +481,14 @@ void *ph_image_lookup(void *core, const char *name) {
     void *symbol = NULL;
 #define EXPORT(entry, function) if (!strcmp(name, entry)) { \
     __auto_type address = &function; memcpy(&symbol, &address, sizeof(symbol)); return symbol; }
+    EXPORT("kobox_linux_fs_backlight_attach", mock_backlight_attach)
+    EXPORT("kobox_linux_fs_backlight_detach", mock_backlight_detach)
     EXPORT("kobox_linux_pressure_start", mock_pressure_start)
     EXPORT("kobox_linux_pressure_submit", mock_pressure_submit)
     EXPORT("kobox_linux_pressure_collect", mock_pressure_collect)
     EXPORT("kobox_linux_pressure_stop", mock_pressure_stop)
     EXPORT("kobox_linux_fs_workers_create", mock_create)
+    EXPORT("kobox_linux_fs_service_shared_fault", mock_shared_fault)
     EXPORT("kobox_linux_fs_service_shared_bind", mock_shared_bind)
     EXPORT("kobox_linux_fs_service_shared_close", mock_shared_close)
     EXPORT("kobox_linux_fs_workers_submit", mock_submit)
@@ -912,6 +937,12 @@ int main(void) {
     struct kobox_linux_io_service io = {.filesystem = (void *)1234};
     assert(!service.dispatch && !service.next && !service.poll_ready);
     assert(!service.start(service.context, &io));
+    struct ph_ipc_packet panel = {.operation = PH_FS_BACKLIGHT_BIND, .generation = 7,
+        .fd_count = 1, .fds = {{.fd = 32, .rights = PH_FS_BACKLIGHT_RIGHTS,
+                                .flags = PACHA_FD_FLAG_CLOEXEC}}};
+    assert(service.prepare(service.context, &panel) == PH_LIFECYCLE_SERVICE_IDLE);
+    assert(panel.fds[0].fd == PH_IPC_NO_FD && !panel_attached);
+    assert(service.advance(service.context, &io, NULL, false) >= 0 && panel_attached);
     uint64_t shared_id, shared_pages[] = { 1, PACHA_VMO_PAGE_VIEW_HOLE };
     assert(!mock_shared.create(mock_shared.context, 7, 999, shared_pages, 2, 1, &shared_id));
     // Before publication the owner's 1/1 snapshot is NOT proof of expiry:
@@ -1036,7 +1067,7 @@ int main(void) {
         assert(mock_shared.retire(mock_shared.context, reply.handle, 0) == 1);
     }
     assert(service.advance(service.context, &io, NULL, true) == 1);
-    assert(!service.finish(service.context, &io));
+    assert(!service.finish(service.context, &io) && !panel_attached);
     assert(!service.stop(service.context));
     assert(!ph_fs_queue_finish(&queue) && !allocations);
     free(vmos[0]); free(vmos[1]);

@@ -1,6 +1,9 @@
 #pragma once
 
+/* Constants only, so the runtime's assembly includes it as well. */
+#ifndef __ASSEMBLER__
 #include "personality_abi.h"
+#endif
 
 /*
  * Process-image contract shared by filed's Linux exec builder and the LPR
@@ -9,12 +12,49 @@
  */
 
 /* Fixed process-image mappings. */
+#ifdef __ASSEMBLER__
+#define LPR_IMAGE_PAGE_SIZE 4096
+#else
 #define LPR_IMAGE_PAGE_SIZE PERSONALITY_PAGE_SIZE
-#define LPR_IMAGE_RUNTIME_PATH "/lib/pacha/lpr-linux-x86_64.so"
+_Static_assert(PERSONALITY_PAGE_SIZE == 4096, "assembly page size");
+#endif
+/* Runtime variants live at LPR_IMAGE_RUNTIME_DIR "<variant>" LPR_IMAGE_RUNTIME_SUFFIX.
+ * An exec request names one explicitly or inherits the requester's; otherwise
+ * LPR_IMAGE_RUNTIME_CONFIG_PATH holds the name, and without it
+ * LPR_IMAGE_RUNTIME_DEFAULT_VARIANT is used. */
+#define LPR_IMAGE_RUNTIME_DIR "/lib/pacha/lpr/"
+#define LPR_IMAGE_RUNTIME_SUFFIX ".so"
+#define LPR_IMAGE_RUNTIME_CONFIG_PATH "/etc/pacha/lpr.conf"
+#define LPR_IMAGE_RUNTIME_DEFAULT_VARIANT "default"
+#define LPR_IMAGE_NOTE_SECTION ".lpr_note"
 #define LPR_IMAGE_RUNTIME_BASE_VA 0x04000000ull
 #define LPR_IMAGE_MAIN_DYN_BASE_VA 0x10000000ull
 #define LPR_IMAGE_INTERP_DYN_BASE_VA 0x20000000ull
 #define LPR_LINUX_ET_EXEC_BASE_VA 0x00400000ull
+
+/*
+ * Isolated runtime (a note with PERSONALITY_LPR_NOTE_FLAG_ISOLATED; see
+ * userland/personality/linux/runtime/ISOLATION.md). filed loads such a
+ * runtime at LPR_ISOLATION_WINDOW_BASE with the note's pkey on every
+ * segment; the runtime reserves the guard, the rest of the window and the
+ * tail before the first guest instruction, so guest memory is exactly
+ * [LPR_LOW_USER_MIN_VA, LPR_ISOLATION_GUEST_END). The 4 GiB guard lets a
+ * pointer check ignore any length up to its size: a linear access from a
+ * guest address faults in the guard before reaching the window.
+ */
+#define LPR_ISOLATION_PKEY 1u
+#define LPR_ISOLATION_TRUSTED_PKRU 0u
+#define LPR_ISOLATION_GUEST_PKRU (3u << (2u * LPR_ISOLATION_PKEY))
+#define LPR_ISOLATION_USER_TOP_VA 0x0000800000000000ull
+#define LPR_ISOLATION_WINDOW_BASE 0x00007e0000000000ull
+#define LPR_ISOLATION_WINDOW_SIZE 0x0000010000000000ull
+#define LPR_ISOLATION_WINDOW_END (LPR_ISOLATION_WINDOW_BASE + LPR_ISOLATION_WINDOW_SIZE)
+#define LPR_ISOLATION_GUARD_SIZE 0x0000000100000000ull
+#define LPR_ISOLATION_GUEST_END (LPR_ISOLATION_WINDOW_BASE - LPR_ISOLATION_GUARD_SIZE)
+/* The lowest address the kernel maps (its user_low_va). The low guard
+ * [this, LPR_LOW_USER_MIN_VA) is reserved too: the kernel's placement wraps
+ * around to it once the guest range above is fragmented. */
+#define LPR_ISOLATION_LOW_RESERVE_VA 0x00010000ull
 
 /*
  * Initial-entry protocol: AT_ENTRY always names the main executable entry,

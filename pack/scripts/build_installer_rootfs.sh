@@ -72,7 +72,8 @@ install_artifact inputd INPUTD.ELF /srv/inputd.elf
 install_artifact usbd USBD.ELF /srv/usbd.elf
 install_artifact netd NETD.ELF /srv/netd.elf
 install_artifact logd LOGD.ELF /srv/logd.elf
-install_artifact linux_lpr_runtime LPRLINUX.SO /lib/pacha/lpr-linux-x86_64.so
+install_artifact linux_lpr_runtime LPRLINUX.SO /lib/pacha/lpr/default.so
+install_artifact linux_lpr_runtime_isolated LPRISOL.SO /lib/pacha/lpr/isolated.so
 
 # termd keeps the Linux TTY implementation in its existing user-space island.
 # These are runtime dependencies of the installed service, not optional build

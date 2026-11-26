@@ -32,6 +32,10 @@ typedef struct seed0root_linux_service {
 #define SEED0ROOT_READ_NAMESPACE (FILED_RIGHT_LOOKUP | FILED_RIGHT_READ | \
     FILED_RIGHT_EXEC | FILED_RIGHT_STAT | FILED_RIGHT_GETDENTS)
 
+enum {
+    SEED0ROOT_SERVICE_POLKIT = 2,
+};
+
 static const seed0root_linux_service_t seed0root_linux_services[] = {
 #if defined(SEED0ROOT_LPR_THREAD_SIGNAL_TEST) && SEED0ROOT_LPR_THREAD_SIGNAL_TEST
     { .account = "root", .filed_rights = SEED0ROOT_FILE_NAMESPACE,
@@ -69,7 +73,8 @@ static const seed0root_linux_service_t seed0root_linux_services[] = {
         "--config-file=/etc/dbus-1/pacha-system.conf", "--nofork", "--nopidfile", "--nosyslog"} },
     /* System services are launched by the same trusted manager, not through
      * a setuid D-Bus helper. UID zero does not supply any omitted client FD. */
-    { .account = "polkitd", .filed_rights = SEED0ROOT_READ_NAMESPACE | FILED_RIGHT_CREATE,
+    [SEED0ROOT_SERVICE_POLKIT] = { .account = "polkitd",
+      .filed_rights = SEED0ROOT_READ_NAMESPACE | FILED_RIGHT_CREATE,
       .clients = FILED_EXEC_SERVICE_TERMD, .ctty = "/dev/hvc0",
       .argc = 6, .argv = {"/sbin/pacha-service-runtime", "--system-bus", "/run/polkit-1/rules.d", "/run/polkit-1/actions", "--",
         "/usr/lib/polkit-1/polkitd"} },

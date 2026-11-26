@@ -46,6 +46,14 @@ pub const syscall_runtime_count: u64 = syscall_runtime_last - syscall_runtime_fi
 
 pub const clock_realtime: u64 = 0;
 pub const clock_monotonic: u64 = 1;
+// Native execution service includes all time owned by the task; it is not a
+// fabricated user/kernel split. Indexed clocks enumerate online CPUs in slot
+// order, so the dense range has exactly SYSTEM_INFO.online_cpu_count entries.
+pub const clock_process_execution: u64 = 2;
+pub const clock_thread_execution: u64 = 3;
+pub const clock_cpu_execution_base: u64 = 0x1_0000_0000;
+pub const clock_cpu_execution_limit: u64 = 0x2_0000_0000;
+
 pub const clock_realtime_resolution_nsec: u64 = 1_000_000_000;
 pub const clock_monotonic_resolution_nsec: u64 = 1_000_000;
 

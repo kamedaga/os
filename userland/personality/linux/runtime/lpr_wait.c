@@ -30,7 +30,13 @@ static int64_t lpr_wait_now_ns(uint64_t *out_now)
 void lpr_wait_graph_init(lpr_wait_graph_t *graph)
 {
     if (graph == 0) return;
-    lpr_memset(graph, 0, sizeof(*graph));
+    /* Append operations initialize each entry before use. Only the active
+     * prefixes are inspected or passed to a wait provider. */
+    graph->native_not_ready = 0;
+    graph->leaf_count = 0;
+    graph->unix_count = 0;
+    graph->netlink_count = 0;
+    graph->immediate_ready = 0;
     graph->relative_deadline_ns = UINT64_MAX;
 }
 
@@ -174,6 +180,10 @@ int64_t lpr_wait_graph_add_fd(
     uint32_t events)
 {
     if (graph == 0) return -LPR_LINUX_EFAULT;
+    if (lpr_cgroup_active(fd)) {
+        lpr_wait_graph_add_relative_deadline(graph, LPR_WAIT_FILED_RESCAN_NS);
+        return 0;
+    }
     if (lpr_unix_socket_active(fd)) return lpr_wait_graph_add_unix(graph, (uint32_t)fd, events, 0);
     if (lpr_linux_pipe_fd_active(fd)) {
         const lpr_pipe_backend_t *pipe = lpr_pipe_backend(fd);
@@ -247,6 +257,10 @@ int64_t lpr_wait_graph_add_fd(
             graph, lpr_eventfd_native_wait_fd(fd), PACHA_FD_EVENT_READABLE,
             0, LPR_WAIT_DRAIN_EVENT, (uint32_t)fd);
     }
+    const lpr_event_backend_t *pidfd = lpr_event_backend(fd);
+    if (pidfd && pidfd->subtype == LPR_EVENT_BACKEND_PIDFD)
+        return lpr_wait_graph_add_leaf(graph, pidfd->wait_fd.raw, PACHA_FD_EVENT_HANGUP,
+            0, LPR_WAIT_DRAIN_NONE, (uint32_t)fd);
     if (lpr_linux_signalfd_active(fd)) {
         if ((events & 0x0001u) == 0)
             return 0;

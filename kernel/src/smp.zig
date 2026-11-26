@@ -150,6 +150,7 @@ pub fn onlineCpuSet() CpuSet {
 }
 
 pub fn initCpuStorage(count: usize) !void {
+    try @import("memory/ram_cache_diag.zig").initCpuStorage(count);
     ap_started = try runtime.alloc(u32, count);
     cpu_states = try runtime.alloc(u32, count);
     runtime_lapic_id_storage = try runtime.alloc(u32, count);
@@ -612,7 +613,15 @@ fn apIdleEntry(cpu_slot: usize) callconv(.winapi) noreturn {
     if (ap_syscall_entry) |entry_for_cpu| {
         x86_platform.enableSyscallEntry(entry_for_cpu(cpu_slot));
     }
-    _ = x86_platform.enablePkuIfSupported();
+    // A mismatched AP is treated like any failed irreversible setup: it is
+    // not an online CPU. With today's boot policy an absent AP stops boot,
+    // i.e. a mixed PKU system does not boot rather than run gated threads
+    // on a CPU that cannot check them.
+    if (!x86_platform.enablePkuOnApMatchingBsp()) {
+        setCpuState(cpu_slot, .absent);
+        markStarted(cpu_slot);
+        while (true) asm volatile ("hlt");
+    }
     // Vector, divider and one-shot mode are CPU-local initialization. Leave
     // the timer stopped until this AP dispatches a user thread.
     const apic_ready = if (ap_user_timer_vector != 0)

@@ -13,14 +13,21 @@ static int wait_reply(struct usbd_input_bridge *bridge, struct ph_ipc *ipc,
         struct ph_ipc_packet reply = {0};
         int result = ph_ipc_receive(ipc, ipc->generation, &reply);
         if (result == -EAGAIN) {
-            struct pacha_pollfd events[2] = {
+            struct pacha_pollfd events[3] = {
                 {.fd = ipc->fd, .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP},
                 {.fd = process_fd, .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP},
             };
-            long waited = pacha_fd_wait_many(events, 2, PACHA_FD_WAIT_FOREVER);
+            if (bridge->dispatch)
+                events[2] = (struct pacha_pollfd){.fd = bridge->service_fd,
+                    .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
+            long waited = pacha_fd_wait_many(events, bridge->dispatch ? 3 : 2, PACHA_FD_WAIT_FOREVER);
             if (waited <= 0 || events[1].revents ||
-                events[0].revents != PACHA_FD_EVENT_READABLE)
+                ((events[0].revents | events[2].revents) & PACHA_FD_EVENT_HANGUP))
                 return -EPIPE;
+            if (events[2].revents & PACHA_FD_EVENT_READABLE) {
+                int serviced = bridge->dispatch(bridge->dispatch_context);
+                if (serviced) return serviced;
+            }
             continue;
         }
         if (result) return result;

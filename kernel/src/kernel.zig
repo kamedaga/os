@@ -189,6 +189,7 @@ pub const KernelState = struct {
     active_process_count: usize = 0,
     fd_retired: @import("memory/owned_storage.zig").RetiredQueue = .{},
     fd_process_capacity: usize = types.process_count,
+    event_fd_hints: [64]?fd_state.EventFdPair = @splat(null),
     fd_process_retired: bool = false,
     retired_fd_tables: ?*FdTable = null,
     retired_fd_objects: ?*KernelObjectSlot = null,
@@ -309,6 +310,12 @@ pub const KernelState = struct {
     /// and finalized payload resources. FD K borrows must have ended; stable
     /// FD table bodies and nested owners must outlive entry/pool teardown.
     pub fn deinitPools(self: *KernelState) void {
+        @import("state/vm_reset.zig").assertQueuesEmpty();
+        var identities = self.native_vmos.iterator();
+        while (identities.next()) |item| {
+            if (item.value.kind == .identity or !item.value.logical_anchor.isNull() or item.value.anchor_edge.target != null)
+                @panic("deinitPools requires finalized identity resources");
+        }
         persistent_wait.clearAll(self);
         self.persistent_wait_sets.deinit();
         self.persistent_wait_threads.deinit();
@@ -360,6 +367,10 @@ pub const KernelState = struct {
     pub const createNativeVmo = vmo_state.createNativeVmo;
     pub const publishNativeVmoParent = vmo_state.publishNativeVmoParent;
     pub const createNativePageView = vmo_state.createNativePageView;
+    pub const createNativeIdentity = vmo_state.createNativeIdentity;
+    pub const createIdentityVmoFd = vmo_state.createIdentityVmoFd;
+    pub const logicalBindingForFd = vmo_state.logicalBindingForFd;
+    pub const createNativeBoundPageView = vmo_state.createNativeBoundPageView;
     pub const pageViewProtAllowed = vma_state.pageViewProtAllowed;
     pub const nativeVmaFaultBackingUnavailable = vma_state.nativeVmaFaultBackingUnavailable;
     pub const nativeVmoSparsePageViewHole = vmo_state.nativeVmoSparsePageViewHole;
@@ -449,6 +460,9 @@ pub const KernelState = struct {
     pub const dirtyCowMappingProt = vmo_state.dirtyCowMappingProt;
     pub const setNativeCowPagePaddr = vmo_state.setNativeCowPagePaddr;
     pub const entryCowPageIndex = vmo_state.entryCowPageIndex;
+    pub const installPrivateZeroPage = @import("state/vmo.zig").installPrivateZeroPage;
+    pub const resolvePrivateZeroFaultLocked = @import("state/vmo.zig").resolvePrivateZeroFaultLocked;
+    pub const resolveNativeVmaContent = vma_state.resolveNativeVmaContent;
     pub const entryDirtyPagePaddr = vmo_state.entryDirtyPagePaddr;
     pub const ensureEntryCowTable = vmo_state.ensureEntryCowTable;
     pub const detachSharedEntryCowTable = vmo_state.detachSharedEntryCowTable;
@@ -784,6 +798,7 @@ pub const KernelState = struct {
     pub const processSignalPendingHintVa = process_state.processSignalPendingHintVa;
     pub const setProcessSignalPendingHintVa = process_state.setProcessSignalPendingHintVa;
     pub const clearProcessSignalPendingHintVa = process_state.clearProcessSignalPendingHintVa;
+    pub const processCpuAccounting = process_state.processCpuAccounting;
     pub const setBootstrapOwner = process_state.setBootstrapOwner;
     pub const markProcessFaulted = process_state.markProcessFaulted;
     pub const markProcessExited = process_state.markProcessExited;

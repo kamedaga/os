@@ -1,4 +1,5 @@
 #include "termd_service.h"
+#include "vt_backend.h"
 
 #include "lpr_supervisor/ipc_protocol.h"
 #include "termd/ipc_protocol.h"
@@ -149,11 +150,11 @@ static void termd_close_received_fds(
     }
 }
 
-static int termd_send_tty_signal_to_supervisor(termd_service_t *service, uint32_t pgrp, uint32_t signo)
+static int termd_send_terminal_signal(termd_service_t *service,uint64_t pid,uint64_t pgrp,uint32_t signo)
 {
     if (service == NULL ||
         service->signal_supervisor_endpoint_fd < 16 ||
-        pgrp == 0 ||
+        ((pgrp == 0)==(pid == 0)) ||
         signo == 0)
     {
         return TERMD_ERR_INVAL;
@@ -191,6 +192,7 @@ static int termd_send_tty_signal_to_supervisor(termd_service_t *service, uint32_
     lprs_tty_signal_t *payload =
         (lprs_tty_signal_t *)((uint8_t *)page + PACHA_SERVICE_HEADER_BYTES);
     memset(payload, 0, sizeof(*payload));
+    payload->pid = pid;
     payload->pgrp = pgrp;
     payload->signal = signo;
 
@@ -295,6 +297,39 @@ static int termd_dispatch_tty(
     }
     struct termd_linux_tty_island *tty = service->tty;
     *out_result = 0;
+    if (op == TERMD_OP_SESSION_QUERY) {
+        int status=termd_vt_dispatch(op,payload,notify_fd,out_result);
+        if(!status && !*out_result)
+            termd_linux_tty_island_session_info(
+                ((termd_tty_context_t*)payload)->session_id,out_result,
+                &((termd_handle_request_t*)payload)->arg1);
+        return status;
+    }
+    if (op == TERMD_OP_OPEN_VT_ACTIVE)
+        return termd_vt_dispatch(op, payload, notify_fd, out_result);
+    if (op == TERMD_OP_OPEN_VT) {
+        termd_open_request_t local=*(termd_open_request_t*)payload;
+        uint64_t dev=0,pgrp=0;
+        termd_linux_tty_island_session_info(local.tty.session_id,&dev,&pgrp);
+        if(dev) local.flags|=0400; /* A session cannot auto-acquire a second ctty. */
+        return termd_vt_dispatch(op,&local,notify_fd,out_result);
+    }
+    if (op == TERMD_OP_OPEN_CTTY) {
+        uint64_t dev = 0;
+        if (termd_vt_dispatch(TERMD_OP_SESSION_QUERY, payload, -1, &dev) == 0 && dev)
+            return termd_vt_dispatch(op, payload, notify_fd, out_result);
+    }
+    if ((op == TERMD_OP_HANDLE_CLOSE || op == TERMD_OP_HANDLE_DUP ||
+         op == TERMD_OP_HANDLE_IOCTL || op == TERMD_OP_HANDLE_POLL ||
+         op == TERMD_OP_HANDLE_READ || op == TERMD_OP_HANDLE_WRITE || op == TERMD_OP_HANDLE_SEEK) &&
+        (((const termd_handle_request_t *)payload)->handle & TERMD_VT_HANDLE_BIT)) {
+        if(op==TERMD_OP_HANDLE_IOCTL && ((termd_ioctl_request_t*)payload)->request==0x540e) {
+            uint64_t dev=0,pgrp=0;
+            termd_linux_tty_island_session_info(((termd_tty_context_t*)payload)->session_id,&dev,&pgrp);
+            if(dev) return -1;
+        }
+        return termd_vt_dispatch(op, payload, notify_fd, out_result);
+    }
     switch (op) {
     case TERMD_OP_HELLO:
         if (!tty->ready) {
@@ -451,11 +486,19 @@ void termd_service_forward_pending_tty_signals(termd_service_t *service)
             break;
         }
         const int send_status =
-            termd_send_tty_signal_to_supervisor(service, signal_req.pgrp_id, signal_req.signo);
+            termd_send_terminal_signal(service,0,signal_req.pgrp_id,signal_req.signo);
         if (send_status != 0) {
             pacha_trace3(PACHA_TRACE_COMPONENT_TERMD, PACHA_TRACE_EVENT_TERMD_TTY_STATE, PACHA_TRACE_CLASS_ERROR, signal_req.pgrp_id, signal_req.signo, (uint64_t)send_status);
             break;
         }
+    }
+    for(unsigned i=0;i<64;i++) {
+        uint64_t process;
+        uint32_t signal;
+        if(!termd_vt_signal_peek(&process,&signal)) break;
+        const int status=termd_send_terminal_signal(service,process,0,signal);
+        if(status && status!=PACHA_STATUS_ESRCH) break;
+        termd_vt_signal_ack(process,signal);
     }
 }
 
@@ -551,18 +594,37 @@ int termd_service_dispatch_request(
 
     const int open_op = header.op == TERMD_OP_OPEN_PTMX ||
         header.op == TERMD_OP_OPEN_PTS || header.op == TERMD_OP_OPEN_HVC ||
-        header.op == TERMD_OP_OPEN_CTTY;
+        header.op == TERMD_OP_OPEN_CTTY || header.op == TERMD_OP_OPEN_VT || header.op == TERMD_OP_OPEN_VT_ACTIVE;
     const int peer_open_op = header.op == TERMD_OP_HANDLE_IOCTL &&
         payload != NULL &&
         ((const termd_ioctl_request_t *)payload)->request ==
             TERMD_IOCTL_TIOCGPTPEER;
     const int retains_attachment =
-        open_op || peer_open_op || header.op == TERMD_OP_HANDLE_DUP;
+        open_op || peer_open_op || header.op == TERMD_OP_HANDLE_DUP ||
+        (header.op==TERMD_OP_HANDLE_IOCTL &&
+         (((termd_ioctl_request_t*)payload)->handle&TERMD_VT_HANDLE_BIT) &&
+         (((termd_ioctl_request_t*)payload)->request==0x540e ||
+          ((termd_ioctl_request_t*)payload)->request==0x5602 ||
+          ((termd_ioctl_request_t*)payload)->request==0x4b3a ||
+          ((termd_ioctl_request_t*)payload)->request==0x4b45 ||
+          ((termd_ioctl_request_t*)payload)->request==0x4b51));
     const pacha_fd_t notify_fd = retains_attachment && request->fd_count == 2 && fds[1].fd >= 16 ?
         (pacha_fd_t)fds[1].fd : -1;
     uint64_t result = 0;
-    const int status = termd_dispatch_tty(
-        service, header.op, payload, notify_fd, &result);
+    size_t minimum_payload=0;
+    switch(header.op) {
+    case TERMD_OP_OPEN_PTMX: case TERMD_OP_OPEN_PTS: case TERMD_OP_OPEN_HVC:
+    case TERMD_OP_OPEN_CTTY: case TERMD_OP_OPEN_VT: case TERMD_OP_OPEN_VT_ACTIVE:
+        minimum_payload=sizeof(termd_open_request_t); break;
+    case TERMD_OP_SESSION_QUERY: case TERMD_OP_HANDLE_CLOSE: case TERMD_OP_HANDLE_DUP: case TERMD_OP_HANDLE_SEEK:
+        minimum_payload=sizeof(termd_handle_request_t); break;
+    case TERMD_OP_HANDLE_IOCTL: minimum_payload=sizeof(termd_ioctl_request_t); break;
+    case TERMD_OP_HANDLE_POLL: minimum_payload=sizeof(termd_poll_request_t); break;
+    case TERMD_OP_HANDLE_READ: case TERMD_OP_HANDLE_WRITE:
+        minimum_payload=sizeof(termd_io_request_t); break;
+    }
+    const int status = header.payload_size<minimum_payload ? TERMD_ERR_INVAL :
+        termd_dispatch_tty(service, header.op, payload, notify_fd, &result);
     if ((service->cfg->flags & TERMD_BOOT_FLAG_TRACE) != 0 ||
         (status != 0 && status != TERMD_ERR_NOTSUP && status != TERMD_ERR_AGAIN))
     {

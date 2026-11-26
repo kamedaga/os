@@ -1,16 +1,13 @@
 #include "lpr_clock.h"
+#include "lpr_mincore.h"
 #include "lpr_filed_internal.h"
 #include <personality/lpr_signal_stack.h>
 #include "lpr_wait_trace.h"
 #include "lpr_vsyscall.h"
 #include "lpr_entry_stack.h"
 #include "lpr_fault_diag.h"
-
-__asm__(
-    ".pushsection .text\n"
-    ".hidden lpr_runtime_text_start\n"
-    "lpr_runtime_text_start:\n"
-    ".popsection\n");
+#include "lpr_isolation.h"
+#include "lpr_seccomp.h"
 
 /* Starts set and is only trusted once the kernel has accepted the address:
  * the safe direction is to ask when we do not know.  A stale 1 costs one
@@ -91,8 +88,10 @@ typedef struct lpr_pacha_trap_frame {
 
 typedef struct lpr_pacha_signal_frame {
     uint64_t magic;
-    uint64_t size;
-    uint64_t signo;
+    uint32_t size;
+    uint32_t signo;
+    /* Interrupted PKRU; native RETURN restores it with the GPRs/XState. */
+    uint64_t pkru;
     uint64_t xstate_features;
     lpr_pacha_trap_frame_t context;
     unsigned char x_state[832];
@@ -140,6 +139,11 @@ typedef struct lpr_linux_signal_frame {
 
 _Static_assert(sizeof(lpr_pacha_trap_frame_t) == 160, "Pacha signal trap frame size");
 _Static_assert(sizeof(lpr_pacha_signal_frame_t) == PACHAOS_PROCESS_SIGNAL_FRAME_SIZE, "Pacha signal frame size");
+_Static_assert(__builtin_offsetof(lpr_pacha_signal_frame_t, size) == PACHAOS_PROCESS_SIGNAL_FRAME_SIZE_OFFSET &&
+    __builtin_offsetof(lpr_pacha_signal_frame_t, signo) == PACHAOS_PROCESS_SIGNAL_FRAME_SIGNO_OFFSET &&
+    __builtin_offsetof(lpr_pacha_signal_frame_t, pkru) == PACHAOS_PROCESS_SIGNAL_FRAME_PKRU_OFFSET &&
+    __builtin_offsetof(lpr_pacha_signal_frame_t, xstate_features) == PACHAOS_PROCESS_SIGNAL_FRAME_XSTATE_FEATURES_OFFSET,
+    "Pacha signal frame header layout");
 _Static_assert(LPR_NATIVE_SIGNAL_RED_ZONE_BYTES == LPR_SIGNAL_RED_ZONE, "native signal red zone size");
 _Static_assert(LPR_NATIVE_SIGNAL_FRAME_BYTES == PACHAOS_PROCESS_SIGNAL_FRAME_SIZE, "native signal frame layout size");
 _Static_assert(LPR_NATIVE_SIGNAL_RUNTIME_STACK_BYTES == PACHAOS_PROCESS_SIGNAL_RUNTIME_STACK_SIZE, "native signal runtime stack size");
@@ -361,6 +365,7 @@ void lpr_linux_fault_runtime_init(void)
         for (;;) {}
     }
     state->fault_registered = 1;
+    lpr_entry_stack_set_fault_stack(state->fault_stack, LPR_SIGNAL_FAULT_STACK_BYTES);
     lpr_state_unlock(&lpr_state.signal.fault_registry_lock);
 }
 
@@ -374,6 +379,7 @@ void lpr_linux_fault_runtime_destroy(void)
         for (;;) {}
     }
     state->fault_registered = 0;
+    lpr_entry_stack_set_fault_stack(0, 0);
     if (state->fault_stack) {
         if (lpr_pacha_syscall2(PACHAOS_SYSCALL_MUNMAP, state->fault_stack,
             LPR_SIGNAL_FAULT_STACK_BYTES) != PACHAOS_SYSCALL_OK) {
@@ -410,6 +416,21 @@ static int64_t lpr_linux_set_native_signal_mask(uint64_t native_mask)
 
 static _Noreturn void lpr_native_signal_return(lpr_pacha_signal_frame_t *frame)
 {
+#if LPR_ISOLATION_ENABLED
+    /* A signal-size frame always resumes guest code: an async delivery
+     * interrupts only the guest, and the guest edits sigreturn frames. The
+     * kernel reads a private copy, so another guest thread cannot change it
+     * after this point, and the source (the delivery slot, or a body on the
+     * guest stack) is consumed. A fault-size frame must be returned from the
+     * slot the kernel delivered it at; its caller sets the PKRU. */
+    lpr_pacha_signal_frame_t resumed;
+    if (frame->size == PACHAOS_PROCESS_SIGNAL_FRAME_SIZE) {
+        lpr_memcpy(&resumed, frame, sizeof(resumed));
+        __atomic_store_n(&frame->magic, 0, __ATOMIC_RELAXED);
+        resumed.pkru = LPR_ISOLATION_GUEST_PKRU;
+        frame = &resumed;
+    }
+#endif
     // SIGNAL_CTL_RETURN replaces the current native trap frame and therefore
     // abandons the current LPR dispatch stack instead of returning here.
     (void)lpr_pacha_syscall2(
@@ -817,6 +838,10 @@ static void *lpr_signal_prepare(void *native_raw, uint64_t stack_top, int synchr
     if (use_altstack && return_slot_va < lpr_linux_altstack_sp) {
         lpr_linux_exit_for_signal(11u);
     }
+    /* The interrupted RSP and the alternate stack are guest values. */
+    if (LPR_ISOLATION_ENABLED &&
+        !lpr_guest_range_ok(return_slot_va, sizeof(lpr_linux_signal_frame_t) + 8u))
+        lpr_linux_exit_for_signal(11u);
 
     lpr_linux_signal_frame_t *body =
         (lpr_linux_signal_frame_t *)(uintptr_t)body_va;
@@ -868,7 +893,12 @@ void *lpr_linux_async_signal_prepare(void *native_raw)
      * Put the Linux frame (including its native/XState copy) on the original
      * Linux stack or SA_ONSTACK, and switch RSP there before invoking code. */
     lpr_pacha_signal_frame_t *native = native_raw;
-    return lpr_signal_prepare(native_raw, native ? native->context.rsp : 0, 0);
+    void *body = lpr_signal_prepare(native_raw, native ? native->context.rsp : 0, 0);
+#if LPR_ISOLATION_ENABLED
+    /* The body holds its own copy; the slot cannot be entered again. */
+    __atomic_store_n(&native->magic, 0, __ATOMIC_RELAXED);
+#endif
+    return body;
 }
 
 static uint32_t lpr_fault_linux_signal(uint64_t vector, uint64_t error_code)
@@ -911,8 +941,154 @@ __attribute__((noinline)) static _Noreturn void lpr_fault_enter_linux_handler(
     fault->signal.context.rip = (uintptr_t)lpr_signal_enter_handler;
     fault->signal.context.rax = (uintptr_t)body;
     fault->signal.context.rsp = (uintptr_t)body - 8;
+#if LPR_ISOLATION_ENABLED
+    /* lpr_signal_enter_handler reads only the guest-stack body. */
+    fault->signal.pkru = LPR_ISOLATION_GUEST_PKRU;
+#endif
     lpr_native_signal_return(&fault->signal);
 }
+
+#if LPR_ISOLATION_ENABLED
+_Static_assert(__builtin_offsetof(lpr_pacha_signal_frame_t, x_state) % 64u == 0,
+    "XSAVE needs a 64-byte aligned area");
+extern void lpr_seccomp_capture_xstate(void *area, uint64_t fp_state);
+extern unsigned char lpr_seccomp_vsyscall_return[];
+
+/* force_sig_seccomp(SYSCALL, DATA, false) for the guest context in RETURN:
+ * SIGSYS, si_code SYS_SECCOMP. A blocked or ignored SIGSYS is forced to its
+ * default action, which ends the process (Linux: HANDLER_CURRENT resets the
+ * handler and unblocks; the default dumps core). RETURN is the frame to
+ * complete: the fault frame itself, or a signal frame built for a syscall. */
+static _Noreturn void lpr_signal_seccomp_deliver(lpr_pacha_signal_frame_t *ret,
+    int32_t nr, uint32_t data)
+{
+    enum { SIGSYS = 31, SYS_SECCOMP = 1 };
+    lpr_linux_sigaction_record_t *action = &lpr_linux_sigactions[SIGSYS];
+    if (action->handler == LPR_LINUX_SIG_IGN ||
+        (lpr_linux_signal_mask & lpr_linux_signal_bit(SIGSYS)))
+        action->handler = LPR_LINUX_SIG_DFL;
+    if (action->handler == LPR_LINUX_SIG_DFL)
+        lpr_linux_exit_for_signal(SIGSYS);
+    lpr_pacha_signal_frame_t synthetic;
+    lpr_memcpy(&synthetic, ret, sizeof(synthetic));
+    synthetic.size = PACHAOS_PROCESS_SIGNAL_FRAME_SIZE;
+    synthetic.signo = SIGSYS;
+    lpr_linux_signal_frame_t *body = lpr_signal_prepare(&synthetic,
+        synthetic.context.rsp, 1);
+    body->info.si_errno = (int32_t)data;
+    body->info.si_code = SYS_SECCOMP;
+    /* _sigsys: _call_addr, then _syscall and _arch. */
+    body->info.payload[0] = synthetic.context.rip;
+    body->info.payload[1] = (uint64_t)(uint32_t)nr |
+        (uint64_t)LPR_SECCOMP_AUDIT_ARCH_X86_64 << 32;
+    ret->context.rip = (uintptr_t)lpr_signal_enter_handler;
+    ret->context.rax = (uintptr_t)body;
+    ret->context.rsp = (uintptr_t)body - 8;
+    /* lpr_signal_enter_handler reads only the guest-stack body. */
+    ret->pkru = LPR_ISOLATION_GUEST_PKRU;
+    lpr_native_signal_return(ret);
+}
+
+void lpr_linux_seccomp_trap_syscall(const struct lpr_linux_user_frame *frame,
+    int32_t nr, uint32_t data)
+{
+    /* The registers the guest issued the syscall with, as syscall_rollback()
+     * leaves them: RAX the number, RCX and R11 what SYSCALL put there. */
+    _Alignas(64) lpr_pacha_signal_frame_t native;
+    lpr_memset(&native, 0, sizeof(native));
+    native.magic = PACHAOS_PROCESS_SIGNAL_FRAME_MAGIC;
+    native.size = PACHAOS_PROCESS_SIGNAL_FRAME_SIZE;
+    native.signo = 31;
+    native.pkru = LPR_ISOLATION_GUEST_PKRU;
+    native.xstate_features = PACHAOS_PROCESS_SIGNAL_XSTATE_FEATURE_MASK;
+    lpr_pacha_trap_frame_t *context = &native.context;
+    context->r15 = frame->r15;
+    context->r14 = frame->r14;
+    context->r13 = frame->r13;
+    context->r12 = frame->r12;
+    context->r11 = frame->rflags;
+    context->r10 = frame->r10;
+    context->r9 = frame->r9;
+    context->r8 = frame->r8;
+    context->rbp = frame->rbp;
+    context->rdi = frame->rdi;
+    context->rsi = frame->rsi;
+    context->rdx = frame->rdx;
+    context->rcx = frame->rip;
+    context->rbx = frame->rbx;
+    context->rax = frame->rax;
+    context->rip = frame->rip;
+    context->rflags = frame->rflags;
+    context->rsp = frame->rsp;
+    uint16_t cs, ss;
+    __asm__("mov %%cs, %0" : "=r"(cs));
+    __asm__("mov %%ss, %0" : "=r"(ss));
+    context->cs = cs;
+    context->ss = ss;
+    /* The guest's FP/SIMD state: its saved legacy image reloaded, then the
+     * live upper halves (the runtime uses legacy SSE only) with it. */
+    lpr_seccomp_capture_xstate(native.x_state, frame->fp_state);
+    lpr_signal_seccomp_deliver(&native, nr, data);
+}
+#endif
+
+#if LPR_ISOLATION_ENABLED
+/* ISOLATION.md "Faults": the saved PKRU, not RIP, says who faulted. */
+static _Noreturn void lpr_isolated_fault(struct lpr_fault_frame *fault)
+{
+    const uint32_t sig = lpr_fault_linux_signal(fault->vector, fault->error_code);
+    if ((fault->signal.pkru & LPR_ISOLATION_GUEST_PKRU) == 0) {
+        /* The runtime's own access: only its recovery points resume. */
+        uintptr_t target = lpr_mincore_fault_target(fault->vector,
+            fault->error_code, fault->signal.context.rip);
+        if (!target)
+            target = lpr_clock_copy_fault_target(fault->vector,
+                fault->error_code, fault->signal.context.rip);
+        if (!target)
+            target = lpr_seccomp_copy_fault_target(fault->vector,
+                fault->error_code, fault->signal.context.rip);
+        if (target) {
+            fault->signal.context.rip = target;
+            lpr_native_signal_return(&fault->signal);
+        }
+        /* Its stack and locks belong to the runtime; no guest handler can
+         * run on them. */
+        lpr_fault_emit(sig, &fault->signal.context, 0,
+            fault->vector, fault->error_code, fault->address);
+        lpr_linux_exit_for_signal(sig);
+    }
+    fault->signal.pkru = LPR_ISOLATION_GUEST_PKRU;
+    const uintptr_t vsyscall = lpr_vsyscall_fault_target(fault->vector,
+        fault->error_code, fault->signal.context.rip);
+    if (vsyscall) {
+        /* emulate_vsyscall(): seccomp sees getcpu at the vsyscall address. */
+        lpr_pacha_trap_frame_t *context = &fault->signal.context;
+        const uint64_t args[6] = { context->rdi, context->rsi, context->rdx,
+            context->r10, context->r8, context->r9 };
+        int64_t result = 0;
+        uint32_t data = 0;
+        switch (lpr_seccomp_vsyscall(args, &result, &data)) {
+        case 0:
+            /* The helper touches only guest memory. */
+            context->rip = vsyscall;
+            break;
+        case 1:
+            /* Skipped: the emulated RET, run by the guest itself. */
+            context->rax = (uint64_t)result;
+            context->rip = (uintptr_t)lpr_seccomp_vsyscall_return;
+            break;
+        default:
+            context->rax = 309;
+            lpr_signal_seccomp_deliver(&fault->signal, 309, data);
+        }
+        lpr_native_signal_return(&fault->signal);
+    }
+    if (sig == 4 || sig == 11 || sig == 7 || sig == 8)
+        lpr_fault_emit(sig, &fault->signal.context, 0,
+            fault->vector, fault->error_code, fault->address);
+    lpr_fault_enter_linux_handler(fault, sig);
+}
+#endif
 _Noreturn void lpr_linux_fault_prepare(void *raw)
 {
     struct lpr_fault_frame *fault = raw;
@@ -920,6 +1096,15 @@ _Noreturn void lpr_linux_fault_prepare(void *raw)
         fault->signal.size != PACHAOS_PROCESS_FAULT_FRAME_SIZE || fault->signal.signo ||
         fault->signal.xstate_features != PACHAOS_PROCESS_SIGNAL_XSTATE_FEATURE_MASK)
         lpr_linux_exit_for_signal(11);
+#if LPR_ISOLATION_ENABLED
+    lpr_isolated_fault(fault);
+#endif
+    const uintptr_t mincore_copy = lpr_mincore_fault_target(fault->vector,
+        fault->error_code, fault->signal.context.rip);
+    if (mincore_copy) {
+        fault->signal.context.rip = mincore_copy;
+        lpr_native_signal_return(&fault->signal);
+    }
     const uintptr_t clock_copy = lpr_clock_copy_fault_target(fault->vector,
         fault->error_code, fault->signal.context.rip);
     if (clock_copy) {
@@ -942,6 +1127,9 @@ _Noreturn void lpr_linux_fault_prepare(void *raw)
 _Noreturn void lpr_linux_rt_sigreturn_body(void *body_raw)
 {
     lpr_linux_signal_frame_t *body = (lpr_linux_signal_frame_t *)body_raw;
+    if (LPR_ISOLATION_ENABLED &&
+        !lpr_guest_range_ok((uintptr_t)body, sizeof(*body)))
+        lpr_linux_exit_for_signal(11u);
     if (body == 0 || body->magic != LPR_SIGNAL_FRAME_MAGIC ||
         body->native.magic != PACHAOS_PROCESS_SIGNAL_FRAME_MAGIC ||
         body->native.size != PACHAOS_PROCESS_SIGNAL_FRAME_SIZE ||

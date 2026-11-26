@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "boot.h"
+#include "../kobox2_adapter/platform_authority.h"
 
 #include <errno.h>
 #include <string.h>
@@ -20,10 +21,12 @@ kb2_status_t ph_owner_boot_begin(struct ph_owner_boot *boot,
         config->launch->scratch_view)
         return KB2_STATUS_INVALID_STATE;
     const uint64_t generation = kb2_controller_generation(config->controller);
+    const size_t config_size = config->acpi_tables_fd >= 16 ?
+        sizeof(struct ph_power_sandbox_config) : sizeof(struct ph_sandbox_config);
     if (!generation || config->sandbox_config->identity.generation != generation ||
         config->sandbox_config->artifact_count != config->artifact_count ||
         config->sandbox_config->resource_count != config->resource_count ||
-        config->sandbox_config->size != sizeof(*config->sandbox_config))
+        config->sandbox_config->size != config_size)
         return KB2_STATUS_INVALID_CONFIGURATION;
     /* The config selects the child's logger; transferring the endpoint
      * alone silently loses its Linux diagnostics. Conversely a selected
@@ -56,30 +59,53 @@ kb2_status_t ph_owner_boot_begin(struct ph_owner_boot *boot,
         return KB2_STATUS_HOST_FAILURE;
     }
     struct gpud_launch_blob blobs[GPUD_LAUNCH_MAX_BLOBS] = {
-        {.bytes = config->sandbox_config, .size = sizeof(*config->sandbox_config),
+        {.bytes = config->sandbox_config, .size = config_size,
          .address = PH_SANDBOX_CONFIG_ADDRESS},
     };
     if (config->extra_blob_count)
         memcpy(blobs + 1, config->extra_blobs,
             config->extra_blob_count * sizeof(*blobs));
-    struct pacha_process_fd_grant grants[2] = {
+    size_t grant_count = 1;
+    struct pacha_process_fd_grant grants[7] = {
         {.source_fd = (uint64_t)config->management->b,
          .target_fd = PH_SANDBOX_CHANNEL_FD, .rights = PH_IPC_CHANNEL_RIGHTS,
          .flags = PACHA_FD_FLAG_CLOEXEC},
     };
     if (config->log_endpoint_fd >= 16)
-        grants[1] = (struct pacha_process_fd_grant){
+        grants[grant_count++] = (struct pacha_process_fd_grant){
             .source_fd = (uint64_t)config->log_endpoint_fd, .target_fd = PH_SANDBOX_LOG_FD,
             .rights = PACHA_FD_RIGHT_SEND | PACHA_FD_RIGHT_CLOSE,
             .flags = PACHA_FD_FLAG_CLOEXEC};
+    if (config->acpi_tables_fd >= 16)
+        grants[grant_count++] = (struct pacha_process_fd_grant){
+            .source_fd = (uint64_t)config->acpi_tables_fd, .target_fd = PH_POWER_TABLES_FD,
+            .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_CLOSE,
+            .flags = PACHA_FD_FLAG_CLOEXEC};
+    if (config->acpi_pci_fd >= 16)
+        grants[grant_count++] = (struct pacha_process_fd_grant){
+            .source_fd = (uint64_t)config->acpi_pci_fd, .target_fd = PH_POWER_PCI_FD,
+            .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_CLOSE,
+            .flags = PACHA_FD_FLAG_CLOEXEC};
+    if (config->acpi_register_fd >= 16)
+        grants[grant_count++] = (struct pacha_process_fd_grant){
+            .source_fd = (uint64_t)config->acpi_register_fd, .target_fd = PH_POWER_REGISTER_FD,
+            .rights = PACHA_FD_RIGHT_CALL | PACHA_FD_RIGHT_CLOSE, .flags = PACHA_FD_FLAG_CLOEXEC};
+    if (config->gpio_fd >= 16)
+        grants[grant_count++] = (struct pacha_process_fd_grant){
+            .source_fd = (uint64_t)config->gpio_fd, .target_fd = PH_GPIO_DEVICE_FD,
+            .rights = PH_GPIO_MMIO_RIGHTS | (config->gpio_irq ? PH_GPIO_IRQ_RIGHTS : 0), .flags = PACHA_FD_FLAG_CLOEXEC};
+    if (config->gpu_hotplug_fd >= 16)
+        grants[grant_count++] = (struct pacha_process_fd_grant){
+            .source_fd = config->gpu_hotplug_fd, .target_fd = PH_GPU_HOTPLUG_FD,
+            .rights = PACHA_FD_RIGHT_WRITE | PACHA_FD_RIGHT_CLOSE, .flags = PACHA_FD_FLAG_CLOEXEC};
     struct gpud_launch_request request = {.generation = generation,
         .load_bias = UINT64_C(0x40000000), .stack_address = UINT64_C(0x45000000),
         .stack_size = 256 * 1024, .image = config->image, .image_size = config->image_size,
         .blobs = blobs, .blob_count = 1 + config->extra_blob_count,
-        .grants = grants, .grant_count = config->log_endpoint_fd >= 16 ? 2 : 1};
+        .grants = grants, .grant_count = grant_count};
     struct gpud_launch_resources resources = {.generation = generation,
         .resource_set_id = config->resource_set_id, .sandbox_id = config->sandbox_id,
-        .request = &request};
+        .request = &request, .gpu_hotplug = config->gpu_hotplug_fd >= 16, .power_firmware = config->acpi_tables_fd >= 16, .gpio = config->gpio_fd >= 16, .gpio_irq = config->gpio_irq};
     memcpy(resources.manifest_digest, config->sandbox_config->identity.manifest_digest, 32);
     boot->phase = PH_OWNER_BOOT_LAUNCH;
     kb2_status_t status = gpud_launch_begin(&boot->launch, config->controller,

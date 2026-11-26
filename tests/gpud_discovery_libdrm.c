@@ -10,6 +10,39 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <xf86drm.h>
+#include <libudev.h>
+
+static int check_udev(int primary)
+{
+    struct udev *udev = udev_new();
+    struct udev_enumerate *scan = udev_enumerate_new(udev);
+    if (!udev || !scan) return 0;
+    udev_enumerate_add_match_subsystem(scan, "drm");
+    udev_enumerate_scan_devices(scan);
+    int count = 0, cards = 0, ok = 1;
+    struct udev_list_entry *entry;
+    udev_list_entry_foreach(entry, udev_enumerate_get_list_entry(scan)) {
+        struct udev_device *node = udev_device_new_from_syspath(udev,
+            udev_list_entry_get_name(entry));
+        if (!node) { ok = 0; continue; }
+        const char *name = udev_device_get_sysname(node);
+        const char *devnode = udev_device_get_devnode(node);
+        struct udev_device *pci = udev_device_get_parent_with_subsystem_devtype(node, "pci", NULL);
+        int card = name && !strcmp(name, "card0");
+        ok &= name && (card || !strcmp(name, "renderD128")) &&
+            devnode && !strcmp(devnode, card ? "/dev/dri/card0" : "/dev/dri/renderD128") &&
+            pci && !strcmp(udev_device_get_sysname(pci), "0000:2d:00.0");
+        ++count;
+        cards += card;
+        udev_device_unref(node);
+    }
+    ok &= count == 1 + primary && cards == primary;
+    if (!ok) fprintf(stderr, "libudev GPU enumeration: nodes=%d cards=%d expected=%d\n",
+        count, cards, 1 + primary);
+    udev_enumerate_unref(scan);
+    udev_unref(udev);
+    return ok;
+}
 
 int stat(const char *path, struct stat *st)
 {
@@ -39,6 +72,7 @@ int main(int argc, char **argv)
 {
     (void)argv;
     const int primary = argc > 1;
+    if (!check_udev(primary)) return 1;
     dev_t node=makedev(226,128);
     int type=drmGetNodeTypeFromDevId(node);
     if(type!=DRM_NODE_RENDER) { fprintf(stderr,"node type=%d\n",type); return 1; }
@@ -63,6 +97,6 @@ int main(int argc, char **argv)
         free(name);
         close(fd);
     }
-    puts(ok ? "unmodified libdrm: PCI discovery and DRI3 fd path resolution PASS" : "DRM discovery mismatch");
+    puts(ok ? "unmodified libudev/libdrm: GPU enumeration, PCI discovery and DRI3 fd path resolution PASS" : "DRM discovery mismatch");
     return !ok;
 }

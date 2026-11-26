@@ -131,6 +131,19 @@ typedef struct pachaos_pager_supply {
 _Static_assert(sizeof(pachaos_pager_event_t) == 48, "pager event ABI");
 _Static_assert(sizeof(pachaos_pager_supply_t) == 56, "pager supply ABI");
 
+#define PACHAOS_IOCTL_TASK_USAGE UINT64_C(0x50410001)
+#define PACHAOS_TASK_USAGE_CPU_VALID (1ull << 0)
+#define PACHAOS_TASK_USAGE_MEMORY_VALID (1ull << 1)
+#define PACHAOS_TASK_USAGE_THREADS_VALID (1ull << 2)
+#define PACHAOS_TASK_USAGE_STARTED_VALID (1ull << 3)
+#define PACHAOS_CLOCK_PROCESS_EXECUTION 2ull
+#define PACHAOS_CLOCK_THREAD_EXECUTION 3ull
+#define PACHAOS_CLOCK_CPU_EXECUTION_BASE (1ull << 32)
+typedef struct pachaos_task_usage {
+    uint64_t execution_ns, virtual_bytes, resident_ram_bytes, resident_device_bytes;
+    uint64_t thread_count, started_monotonic_ns, valid;
+} pachaos_task_usage_t;
+
 typedef struct pachaos_system_info {
     uint64_t total_usable_memory_bytes;
     uint64_t free_memory_bytes;
@@ -164,6 +177,14 @@ struct pachaos_signal_registration {
 #define PACHAOS_PROCESS_SIGNAL_CTL_SET_PENDING_HINT 8ull
 #define PACHAOS_PROCESS_SIGNAL_CTL_REGISTER_FAULT 9ull
 #define PACHAOS_PROCESS_FAULT_FRAME_SIZE 1048ull
+/* Header offsets: magic u64, size u32, signo u32, pkru u64, xstate_features u64. */
+#define PACHAOS_PROCESS_SIGNAL_FRAME_SIZE_OFFSET 8ull
+#define PACHAOS_PROCESS_SIGNAL_FRAME_SIGNO_OFFSET 12ull
+#define PACHAOS_PROCESS_SIGNAL_FRAME_PKRU_OFFSET 16ull
+#define PACHAOS_PROCESS_SIGNAL_FRAME_XSTATE_FEATURES_OFFSET 24ull
+/* PROCESS_CREATE rdi flag; r9 = mask | (uint64_t)value << 32. A SYSCALL the
+ * gate refuses never runs and returns SYSCALL_ERR_INVALID. */
+#define PACHAOS_PROCESS_FLAG_SYSCALL_PKRU_GATE (1ull << 0)
 #define PACHAOS_FAULT_ERROR_BACKING_UNAVAILABLE (1ull << 63)
 #define PACHAOS_FAULT_ERROR_SOFTWARE_MASK PACHAOS_FAULT_ERROR_BACKING_UNAVAILABLE
 #define PACHAOS_PROCESS_SIGNAL_TIMER_STATE_SIGNO_OFFSET 0ull

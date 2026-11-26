@@ -304,7 +304,7 @@ fn recvWait(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fr
 
 // Message commit/receive registration precedes this hook. The specialized
 // switch revalidates both generations and keeps T through save + activation.
-fn switchIpc(h: anytype, frame: *TrapFrame, flags: u64, token: u64, timeout: u64, preferred: ?kernel.ThreadWakeTarget, ready_status: ?u64) bool {
+fn switchIpc(h: anytype, frame: *TrapFrame, flags: u64, token: u64, timeout: scheduler.WaitDeadline, preferred: ?kernel.ThreadWakeTarget, ready_status: ?u64) bool {
     if (ready_status) |status| {
         if (!@import("builtin").is_test) @import("../xstate_runtime.zig").saveIpcLiveIfNeeded();
         const target = preferred orelse return false;
@@ -485,7 +485,7 @@ pub fn fastDispatchAfterRegisterAdmission(h: anytype, state: *kernel.KernelState
     // abandon the stack, and only the committed binding retains ownership.
     // No slow syscall replay is permitted after commit, even if the source
     // is cancelled during block admission. Cleanup uses its retained token.
-    if (switchIpc(h, frame, flags, token, 0, preferred, null)) return frame.rax;
+    if (switchIpc(h, frame, flags, token, .forever, preferred, null)) return frame.rax;
     scheduler.cancelCurrentWaitToken(generation, token);
     state.drainIpcCancellations(h.free_list);
     return sc.syscall_err_not_ready;
@@ -543,10 +543,10 @@ fn recvWaitArgs(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId
     ipc_metric.phase(metric_direction, .register, metric_start);
     _ = ipc_metric.enter(previous);
     metric_active = false;
-    const block_ticks = if (timeout_ticks == fd_abi.wait_forever) 0 else timeout_ticks;
+    const block_deadline: scheduler.WaitDeadline = if (timeout_ticks == fd_abi.wait_forever) .forever else scheduler.waitDeadlineAfterTicks(timeout_ticks);
     // The completed caller is only offered after registration and arm. The
     // scheduler commits this thread's block before selecting that generation.
-    if (switchIpc(h, frame, flags, wait_token, block_ticks, preferred, null)) {
+    if (switchIpc(h, frame, flags, wait_token, block_deadline, preferred, null)) {
         return frame.rax;
     }
     scheduler.cancelCurrentWaitToken(current_generation, wait_token);
@@ -682,9 +682,9 @@ fn notifyWait(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, 
     // Registration and block stay under the one global-state critical section;
     // the lock drops only in before_current_thread_leave after the thread is
     // marked blocked, so a NOTIFY on another CPU cannot claim it earlier.
-    const block_ticks = if (timeout_ticks == fd_abi.wait_forever) 0 else timeout_ticks;
+    const block_deadline: scheduler.WaitDeadline = if (timeout_ticks == fd_abi.wait_forever) .forever else scheduler.waitDeadlineAfterTicks(timeout_ticks);
     @import("../notify_metric.zig").waitOutcome(3);
-    if (h.block_current_thread_for_event(frame, true, (flags & ipc_abi.wait_uninterruptible) != 0, wait_token, block_ticks, sc.syscall_err_not_ready, h.before_current_thread_leave)) {
+    if (h.block_current_thread_for_event(frame, true, (flags & ipc_abi.wait_uninterruptible) != 0, wait_token, block_deadline, sc.syscall_err_not_ready, h.before_current_thread_leave)) {
         return frame.rax;
     }
     scheduler.cancelCurrentWaitToken(current_generation, wait_token);
@@ -705,7 +705,7 @@ fn maybeHandoffToRecvWaiter(
     // the thread table; a separate liveness probe only retook it.
     const start = ipc_metric.timestamp();
     defer ipc_metric.record(.handoff, start);
-    if (!switchIpc(h, frame, 0, 0, 0, target, sender_rax)) return null;
+    if (!switchIpc(h, frame, 0, 0, .forever, target, sender_rax)) return null;
     return frame.rax;
 }
 
@@ -891,7 +891,7 @@ fn callSync(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fr
     }
     state.releaseIpcCallReference(ref);
     @import("../wake_trace.zig").record(.ipc_wait_begin, fd, token, index);
-    if (timeout != 0 and switchIpc(h, frame, flags, token, if (timeout == fd_abi.wait_forever) 0 else timeout, if (direct) |d| d.target else null, null)) return frame.rax;
+    if (timeout != 0 and switchIpc(h, frame, flags, token, if (timeout == fd_abi.wait_forever) .forever else scheduler.waitDeadlineAfterTicks(timeout), if (direct) |d| d.target else null, null)) return frame.rax;
     @import("../wake_trace.zig").record(.ipc_wait_end, fd, token, index);
     scheduler.cancelCurrentWaitToken(generation, token);
     if (scheduler.detachIpcOutgoing(index, generation, proc, &body.outgoing)) {

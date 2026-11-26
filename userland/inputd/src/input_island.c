@@ -410,14 +410,21 @@ static uint32_t input_capabilities(const kb_input_device_snapshot_t *device)
         ev_rel = 2,
         ev_abs = 3,
         key_a = 30,
+        key_brightness_down = 224,
+        key_brightness_up = 225,
         rel_x = 0,
         rel_y = 1,
         abs_x = 0,
         abs_y = 1,
+        btn_tool_finger = 0x145,
+        input_prop_direct = 1,
     };
     uint32_t capabilities = 0;
-    if ((device->event_bits & (UINT64_C(1) << ev_key)) != 0 &&
-        (device->key_bits[key_a / 64] & (UINT64_C(1) << (key_a % 64))) != 0)
+    const uint64_t brightness_keys = (UINT64_C(1) << (key_brightness_down % 64)) |
+                                     (UINT64_C(1) << (key_brightness_up % 64));
+    if ((device->event_bits & (UINT64_C(1) << ev_key)) &&
+        ((device->key_bits[key_a / 64] & (UINT64_C(1) << (key_a % 64))) ||
+         (device->key_bits[key_brightness_up / 64] & brightness_keys)))
         capabilities |= INPUTD_INPUT_CAP_KEYBOARD;
     if ((device->event_bits & (UINT64_C(1) << ev_rel)) != 0 &&
         (device->rel_bits & (UINT64_C(1) << rel_x)) != 0 &&
@@ -427,6 +434,10 @@ static uint32_t input_capabilities(const kb_input_device_snapshot_t *device)
         (device->abs_bits & (UINT64_C(1) << abs_x)) != 0 &&
         (device->abs_bits & (UINT64_C(1) << abs_y)) != 0)
         capabilities |= INPUTD_INPUT_CAP_ABSOLUTE;
+    if ((capabilities & INPUTD_INPUT_CAP_ABSOLUTE) &&
+        (device->key_bits[btn_tool_finger / 64] & (UINT64_C(1) << (btn_tool_finger % 64))) &&
+        !(device->prop_bits & (UINT64_C(1) << input_prop_direct)))
+        capabilities |= INPUTD_INPUT_CAP_TOUCHPAD;
     return capabilities;
 }
 
@@ -473,7 +484,12 @@ static int copy_source_snapshot(kb_input_device_snapshot_t *target,
     target->sw_state = source->sw_state;
     for (unsigned axis = 0; axis < KB_INPUT_ABS_MAX; axis++) {
         target->abs[axis].active = !!(source->abs_bits & (UINT64_C(1) << axis));
-        target->abs[axis].value = source->abs_value[axis];
+        target->abs[axis].value = source->abs[axis].value;
+        target->abs[axis].minimum = source->abs[axis].minimum;
+        target->abs[axis].maximum = source->abs[axis].maximum;
+        target->abs[axis].fuzz = source->abs[axis].fuzz;
+        target->abs[axis].flat = source->abs[axis].flat;
+        target->abs[axis].resolution = source->abs[axis].resolution;
     }
     return 0;
 }

@@ -191,7 +191,7 @@ int main(void)
 {
     assert(amdgpu_info_failure(22, 440, "validate", -22, 0) == -22);
     assert(strstr(diagnostic, "phase=validate query=22 bytes=440 errno=22"));
-    lpr_tty_wire_page_fd = 90; lpr_tty_wire_page = page;
+    lpr_drm_wire_page_fd = 90; lpr_drm_wire_page = page;
     assert(!hello() && creates == 1 && registrations == 1 && requests == 1);
     assert(!closed[80] && closed[81] == 1);
     for (int i = 0; i < 7; ++i) assert(!hello());

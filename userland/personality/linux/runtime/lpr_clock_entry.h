@@ -4,6 +4,7 @@
 #define LPR_CLOCK_HINT_OFFSET 0
 #define LPR_CLOCK_HINT_ACTIVE_OFFSET 4
 #define LPR_CLOCK_PENDING_OFFSET 32
+#define LPR_CLOCK_SECCOMP_OFFSET 84
 /* A diagnostic build must retain the ordinary dispatch/profile boundaries. */
 #if (defined(LPR_SYSCALL_PROFILE) && LPR_SYSCALL_PROFILE) || \
     (defined(LPR_STARTUP_PROFILE) && LPR_STARTUP_PROFILE) || \

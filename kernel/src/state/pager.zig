@@ -208,7 +208,7 @@ pub fn attach(self: anytype, owner: types.PrincipalId, port_fd: types.Fd, vmo_fd
     // The caller holds shared-VM exclusion. It fixes the VMO identity while
     // the pager lock publishes its weak port registration and release node.
     const vmo = self.nativeVmoSlot(vmo_ref) orelse return error.InvalidState;
-    if (vmo.kind != .pager or !vmo.pager_port.isNull()) return error.InvalidState;
+    if (!vmo.supportsPagerFaults() or !vmo.pager_port.isNull()) return error.InvalidState;
     const held = self.pager_lock.lock();
     defer self.pager_lock.unlock(held);
     const p = port(self, port_ref) orelse return error.InvalidState;
@@ -222,6 +222,10 @@ pub fn attach(self: anytype, owner: types.PrincipalId, port_fd: types.Fd, vmo_fd
     p.attach_count += 1;
     // Publish attach only after the reserved tombstone exists. Final VMO
     // release must never allocate and can therefore always queue RELEASE.
+    // Borrowed views allocate request metadata only when the owner opts into
+    // paging. Ordinary sparse views retain their terminal-hole behavior.
+    if (vmo.kind == .page_view)
+        vmo.pager_request_start = vmo.pager_request_store.init(vmo.page_store_owner);
     vmo.pager_release = node_ref;
     vmo.pager_owner = p.owner;
     vmo.pager_key = key;
@@ -267,7 +271,7 @@ pub const FaultResult = enum { pending, failed, already_present, invalid };
 /// so unmap can win without destroying the backing while the pager works.
 pub fn requestFault(self: anytype, vmo_ref: types.NativeVmoRef, page_index: u32, access: u32, owner: types.PrincipalId, thread_index: usize, generation: u32, token: u64, resume_rax: u64) types.KernelError!FaultResult {
     const vmo = self.nativeVmoSlot(vmo_ref) orelse return .invalid;
-    if (vmo.kind != .pager or page_index >= vmo.page_count or vmo.pager_port.isNull()) return .invalid;
+    if (!vmo.supportsPagerFaults() or page_index >= vmo.page_count or vmo.pager_port.isNull()) return .invalid;
     if (self.nativeVmoResolvedPagePaddr(vmo_ref, page_index) != null) return .already_present;
     vmo.pager_request_store.prepare(vmo.pager_request_start, page_index, try self.poolAllocator()) catch return error.OutOfFreePages;
     const wait_started_ns = pagerNowNs();
@@ -404,7 +408,7 @@ pub fn requestCovers(self: anytype, port_ref: types.PagerPortRef, vmo_ref: types
 
 pub fn pageFailed(self: anytype, vmo_ref: types.NativeVmoRef, page_index: u32) bool {
     const vmo = self.nativeVmoSlotConst(vmo_ref) orelse return true;
-    if (vmo.kind != .pager or vmo.pager_port.isNull()) return true;
+    if (!vmo.supportsPagerFaults() or vmo.pager_port.isNull()) return true;
     const held = self.pager_lock.lock();
     defer self.pager_lock.unlock(held);
     const p = port(self, vmo.pager_port) orelse return true;
@@ -507,7 +511,7 @@ pub fn completePublishedRange(self: anytype, port_ref: types.PagerPortRef, vmo_r
 }
 
 pub fn vmoReleased(self: anytype, vmo: *types.NativeVmoSlot) void {
-    if (vmo.kind != .pager or vmo.pager_release.isNull()) return;
+    if (!vmo.supportsPagerFaults() or vmo.pager_release.isNull()) return;
     var held = self.pager_lock.lock();
     // Failed records are weak tombstones linked only to this VMO. The global
     // request pool may contain unrelated processes' faults at final drop.

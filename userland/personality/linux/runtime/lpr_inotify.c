@@ -174,15 +174,16 @@ static void lpr_inotify_queue(
     instance->event_count++;
 }
 
-static void lpr_inotify_drain_timer(lpr_event_backend_t *event)
+static int lpr_inotify_drain_timer(lpr_event_backend_t *event)
 {
-    if (event == 0 || event->wait_fd.raw < 16) return;
+    if (event == 0 || event->wait_fd.raw < 16) return 0;
     uint64_t expirations = 0;
-    (void)lpr_pacha_syscall3(
+    const int64_t count = lpr_pacha_syscall3(
         PACHAOS_SYSCALL_FD_READ,
         (uint64_t)event->wait_fd.raw,
         (uint64_t)(uintptr_t)&expirations,
         sizeof(expirations));
+    return count == sizeof(expirations) && expirations != 0;
 }
 
 static void lpr_inotify_scan_locked(lpr_inotify_instance_t *instance, unsigned *wait_not_ready __attribute__((unused)))
@@ -242,7 +243,10 @@ static void lpr_inotify_scan_locked(lpr_inotify_instance_t *instance, unsigned *
 static void lpr_inotify_scan(
     lpr_inotify_instance_t *instance, lpr_event_backend_t *event, unsigned *wait_not_ready __attribute__((unused)))
 {
-    lpr_inotify_drain_timer(event);
+    /* Other descriptors can wake poll thousands of times between our timer
+     * ticks. Re-stat watches only after consuming an expiration; queued
+     * events are still inspected/drained by the caller on every poll/read. */
+    if (!lpr_inotify_drain_timer(event)) return;
     lpr_state_lock(&instance->lock_word);
     lpr_inotify_scan_locked(instance, wait_not_ready);
     lpr_state_unlock(&instance->lock_word);
@@ -489,6 +493,28 @@ int64_t lpr_linux_inotify_rm_watch(uint64_t fd, uint64_t wd)
     const int64_t status = lpr_inotify_rm_watch_pinned(instance, wd);
     lpr_fd_unpin(&pin);
     return status;
+}
+
+int64_t lpr_linux_inotify_fionread(uint64_t fd, uint64_t output)
+{
+    if (!output || !lpr_user_range_plausible(output, sizeof(int)))
+        return -LPR_LINUX_EFAULT;
+    lpr_fd_pin_t pin;
+    lpr_event_backend_t *event;
+    lpr_inotify_instance_t *instance = lpr_inotify_acquire(fd, &pin, &event);
+    if (!instance) return -LPR_LINUX_EBADF;
+    if (!(pin.effective_rights & LPR_FD_RIGHT_IOCTL)) {
+        lpr_fd_unpin(&pin);
+        return -LPR_LINUX_EBADF;
+    }
+    lpr_state_lock(&instance->lock_word);
+    /* This queue stores fixed-size events with len=0. FIONREAD reports bytes
+     * without consuming them; Qt uses this size before it will issue read. */
+    const int bytes = (int)(instance->event_count * sizeof(lpr_linux_inotify_event_t));
+    lpr_state_unlock(&instance->lock_word);
+    lpr_fd_unpin(&pin);
+    *(int *)(uintptr_t)output = bytes;
+    return 0;
 }
 
 int64_t lpr_linux_inotify_read(uint64_t fd, uint64_t buf, uint64_t count, unsigned *wait_not_ready __attribute__((unused)))

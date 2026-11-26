@@ -559,13 +559,35 @@ pub fn writePkru(value: u32) void {
         : .{ .memory = true });
 }
 
-pub fn enablePkuIfSupported() bool {
+fn enablePkuOnCurrentCpu() bool {
     const features = cpuid(7);
     if ((features.ecx & cpuid_leaf7_ecx_pku) == 0) return false;
     var cr4 = readCr4();
     cr4 |= cr4_pke;
     writeCr4(cr4);
+    return true;
+}
+
+/// BSP only: decides pku_enabled for the whole system. CR4.PKE is per CPU,
+/// so APs follow this decision with enablePkuOnApMatchingBsp.
+pub fn enablePkuIfSupported() bool {
+    if (!enablePkuOnCurrentCpu()) return false;
     pku_enabled = 1;
+    writePkru(0);
+    return true;
+}
+
+/// AP only. A PKRU-gated thread may run on any CPU, and both the entry
+/// check (RDPKRU) and the restore (WRPKRU) fault with #UD where PKE is clear,
+/// so an AP must match the BSP. False means this AP cannot join; it never
+/// changes the system-wide decision.
+pub fn enablePkuOnApMatchingBsp() bool {
+    const supported = (cpuid(7).ecx & cpuid_leaf7_ecx_pku) != 0;
+    // Mismatch in either direction is a mismatch: the system decision is
+    // the BSP's, and a CPU that disagrees with it does not join.
+    if (supported != (pku_enabled != 0)) return false;
+    if (pku_enabled == 0) return true;
+    if (!enablePkuOnCurrentCpu()) return false;
     writePkru(0);
     return true;
 }
@@ -1220,10 +1242,41 @@ pub fn kernelMmioOverlaps(base: u64, bytes: u64) bool {
     return window.overlaps(base, bytes);
 }
 
+// The native EC owner reads NVS as PAT0 WB. Preserve this memory type for
+// the full boot, including the intervals between individual AML reads.
+pub fn overlapsNvs(base: u64, bytes: u64) bool {
+    const layout = boot_direct_map.layout orelse return true;
+    const end = std.math.add(u64, base, bytes) catch return true;
+    const first = base & ~@as(u64, 4095);
+    const last = std.math.add(u64, end, 4095) catch return true;
+    for (layout.regions) |r| {
+        if (r.acpi_nvs and first < r.base + r.bytes and r.base < (last & ~@as(u64, 4095))) return true;
+    }
+    return false;
+}
+
+/// A newly assigned BAR may only occupy a hole in the boot memory map.
+/// Firmware-reserved entries can contain registers with no active mapping.
+pub fn pciAssignmentRangeFree(base: u64, bytes: u64) bool {
+    if (base < 0x100000 or bytes == 0 or (base | bytes) & 4095 != 0 or
+        !kernelMmioRangeFits(base, bytes) or kernelMmioOverlaps(base, bytes)) return false;
+    const end = std.math.add(u64, base, bytes) catch return false;
+    const layout = boot_direct_map.layout orelse return false;
+    if (end > layout.limit) return false;
+    for (layout.excluded) |extent| {
+        if (base < extent.end and extent.start < end) return false;
+    }
+    for (layout.regions) |region| {
+        const last = std.math.add(u64, region.base, region.bytes) catch return false;
+        if (base < last and region.base < end) return false;
+    }
+    return !(base < image_range.base_paddr + image_range.size_bytes and image_range.base_paddr < end);
+}
+
 pub fn kernelDeviceCacheAllowed(base: u64, bytes: u64, wc: bool) bool {
     // A BAR token is not proof that firmware placed it outside usable RAM.
     // Device transitions must never leave the RAM direct alias behind.
-    if (!nonRamWindowRange(base, bytes)) return false;
+    if (!nonRamWindowRange(base, bytes) or overlapsNvs(base, bytes)) return false;
     return kernel_mmio_window.?.deviceCacheAllowed(base, bytes, wc);
 }
 
@@ -1234,7 +1287,7 @@ pub fn sealKernelMmioWindow() void {
 /// Serial boot adds absent high VA extents before publishing a device Borrow.
 /// PAT3 must actually be UC; firmware/device ranges cannot overlap RAM/image.
 pub fn mapBootMmioRange(base: u64, bytes: u64) bool {
-    if (((base | bytes) & 4095) != 0 or !nonRamWindowRange(base, bytes)) return false;
+    if (((base | bytes) & 4095) != 0 or !nonRamWindowRange(base, bytes) or overlapsNvs(base, bytes)) return false;
     if (((readMsr(0x277) >> 24) & 0xff) != 0) return false;
     const window = if (kernel_mmio_window) |*value| value else return false;
     _ = window.map(base, bytes, page_present | page_rw | page_nx | (1 << 3) | (1 << 4)) catch return false;
@@ -2131,11 +2184,26 @@ pub const MmioWindow = struct {
     /// Root ownership alone is insufficient: reject grafted branches and
     /// leaves outside recorded extents, including during an OOM retry.
     pub fn validate(self: *Window, copy_pt: u64) !void {
-        for (self.root, 0..) |pdp, pi| {
+        // map() reserves increasing VAs and prepends records, even for a
+        // partially populated reservation. Prove that order before sharing
+        // one descending record cursor across the entire page-table walk.
+        var upper = window_base + window_bytes;
+        var current = self.records;
+        while (current) |r| : (current = r.next) {
+            if (r.virtual < window_base or r.virtual >= upper or r.bytes == 0 or
+                r.bytes > upper - r.virtual) return error.UnknownTable;
+            upper = r.virtual;
+        }
+        current = self.records;
+        for (0..self.root.len) |i| {
+            const pi = self.root.len - 1 - i;
+            const pdp = self.root[pi];
             if (pdp == 0) continue;
             if (pdp & ~(mask | 0x60) != (3 | nx)) return error.UnknownTable;
             const pd = try self.borrow(pdp & mask);
-            for (pd, 0..) |directory, di| {
+            for (0..pd.len) |j| {
+                const di = pd.len - 1 - j;
+                const directory = pd[di];
                 if (pi == 0 and di == 0) {
                     if (directory & ~@as(u64, 0x60) != (copy_pt | 3)) return error.UnknownTable;
                     continue;
@@ -2143,18 +2211,19 @@ pub const MmioWindow = struct {
                 if (directory == 0) continue;
                 if (directory & ~(mask | 0x60) != (3 | nx)) return error.UnknownTable;
                 const leaves = try self.borrow(directory & mask);
-                for (leaves, 0..) |leaf, ti| {
+                for (0..leaves.len) |k| {
+                    const ti = leaves.len - 1 - k;
+                    const leaf = leaves[ti];
                     if (leaf == 0) continue;
                     const va = window_base + (pi << 30) + (di << 21) + (ti << 12);
-                    var record = self.records;
-                    var found = false;
-                    while (record) |r| : (record = r.next) {
-                        if (va < r.virtual or va - r.virtual >= r.bytes) continue;
-                        if (leaf & ~@as(u64, 0x60) != ((r.physical + (va - r.virtual)) | r.flags)) return error.UnknownTable;
-                        found = true;
-                        break;
+                    while (current) |r| {
+                        if (va >= r.virtual) break;
+                        current = r.next;
                     }
-                    if (!found) return error.UnknownTable;
+                    const r = current orelse return error.UnknownTable;
+                    const offset = va - r.virtual;
+                    if (offset >= r.bytes or leaf & ~@as(u64, 0x60) !=
+                        ((r.physical + offset) | r.flags)) return error.UnknownTable;
                 }
             }
         }

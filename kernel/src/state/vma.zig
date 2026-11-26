@@ -569,9 +569,8 @@ pub fn nativeVmaFaultBackingUnavailable(self: anytype, owner: PrincipalId, page_
     const slot = self.nativeVmoSlotConst(entry.vmo) orelse return false;
     const page = (entry.vmo_offset + (page_va - entry.start_va)) / native_page_size;
     if (page >= slot.page_count) return false;
-    if (slot.kind == .pager) {
-        if (self.entryDirtyPagePaddr(entry, page_va) != null or
-            self.nativeVmoResolvedPagePaddr(entry.vmo, @intCast(page)) != null) return false;
+    if (slot.kind == .pager or (slot.supportsPagerFaults() and !slot.pager_port.isNull())) {
+        if (resolveNativeVmaContent(self, entry, page_va, .resolved).residentPaddr() != null) return false;
         return self.pagerPageFailed(entry.vmo, @intCast(page));
     }
     if (slot.kind != .page_view or !slot.page_view_sparse) return false;
@@ -586,19 +585,88 @@ pub const PagerFaultPage = struct { vmo: NativeVmoRef, index: u32 };
 pub fn pendingPagerFaultPage(self: anytype, owner: PrincipalId, page_va: u64, write_access: bool, instruction_fetch: bool) ?PagerFaultPage {
     if (!@TypeOf(self.*).isPageAligned(page_va)) return null;
     const entry = self.vmaEntryForVaConst(owner, page_va) orelse return null;
-    if (!vmaProtAllowsFault(entry.prot, write_access, instruction_fetch) or
-        self.entryDirtyPagePaddr(entry, page_va) != null) return null;
+    if (!vmaProtAllowsFault(entry.prot, write_access, instruction_fetch)) return null;
+    const probe = resolveNativeVmaContent(self, entry, page_va, .owned_probe);
+    if (probe.ownedPaddr() != null) return null;
     const vmo = self.nativeVmoSlotConst(entry.vmo) orelse return null;
-    if (vmo.kind != .pager or vmo.pager_port.isNull()) return null;
+    if (!vmo.supportsPagerFaults() or vmo.pager_port.isNull()) return null;
     const page = (entry.vmo_offset + page_va - entry.start_va) / native_page_size;
-    if (page >= vmo.page_count or self.nativeVmoResolvedPagePaddr(entry.vmo, @intCast(page)) != null or
+    if (page >= vmo.page_count or resolveNativeVmaBacking(self, entry, page_va, probe, .resolved).residentPaddr() != null or
         self.pagerPageFailed(entry.vmo, @intCast(page))) return null;
     return .{ .vmo = entry.vmo, .index = @intCast(page) };
 }
 
+/// A borrowed content snapshot, not a PA retain. Use requires A/V, or an
+/// explicitly established nonconcurrent boot construction exclusion (before
+/// dispatch/state publication, with no reset or user switch). Runtime callers
+/// dropping V must re-resolve before copying or committing; a deferred probe
+/// may only be consumed in the same exclusion interval. Policy (permissions,
+/// uniqueness, allocation and ownership transfer) stays outside.
+pub const NativeVmaContent = union(enum) {
+    owned: u64,
+    backing: u64,
+    hole,
+    private_zero,
+    unavailable,
+    deferred_backing,
+
+    pub fn ownedPaddr(content: @This()) ?u64 {
+        return switch (content) {
+            .owned => |pa| pa,
+            else => null,
+        };
+    }
+    pub fn paddrOrZero(content: @This()) ?u64 {
+        return switch (content) {
+            .owned, .backing => |pa| pa,
+            .hole, .private_zero => 0,
+            .unavailable, .deferred_backing => null,
+        };
+    }
+    pub fn residentPaddr(content: @This()) ?u64 {
+        const pa = content.paddrOrZero() orelse return null;
+        return if (pa == 0) null else pa;
+    }
+};
+
+/// Materialization historically rejects an invalid own slot but treats a
+/// failed ancestor lookup as a hole. Keep that distinction during G1 rather
+/// than silently changing mremap's failure behavior to normal fault policy.
+/// owned_probe deliberately leaves backing unresolved: install commits read it
+/// atomically with publication, and pager predicates validate kind first.
+/// Entries/offsets are validated by the enclosing VMA operation; this helper
+/// neither allocates nor acquires a lifetime reference.
+pub const NativeVmaContentPolicy = enum { resolved, materialize, owned_probe };
+pub fn resolveNativeVmaContent(self: anytype, entry: *const VmaEntry, page_va: u64, comptime policy: NativeVmaContentPolicy) NativeVmaContent {
+    if (self.entryDirtyPagePaddr(entry, page_va)) |pa| return .{ .owned = pa };
+    // Fault installation folds the backing read into its publication lock.
+    // A speculative lookup here would add a store lock and alter that contract.
+    if (policy == .owned_probe) return .deferred_backing;
+    return resolveNativeVmaBacking(self, entry, page_va, .deferred_backing, policy);
+}
+
+// Consume the existing owned probe without another COW store lock. Callers
+// defer this step until their kind/range or plan-index checks have passed, so
+// rejected inputs retain the historical lookup order and lock count.
+fn resolveNativeVmaBacking(self: anytype, entry: *const VmaEntry, page_va: u64, probe: NativeVmaContent, comptime policy: NativeVmaContentPolicy) NativeVmaContent {
+    if (probe != .deferred_backing) return probe;
+    comptime std.debug.assert(policy != .owned_probe);
+    // Identity is retained for lifetime/futex bookkeeping, not content.
+    // In particular, neither the original store nor an ancestor is probed.
+    if (entry.private_zero_base) return .private_zero;
+    const page: usize = @intCast(entry.vmo_offset / native_page_size + (page_va - entry.start_va) / native_page_size);
+    const pa = if (policy == .materialize) blk: {
+        var own = self.nativeVmoPagePaddrOrHole(entry.vmo, page) orelse return .unavailable;
+        if (own == 0 and self.nativeVmoIsShadow(entry.vmo))
+            own = self.nativeVmoResolvedPagePaddr(entry.vmo, page) orelse 0;
+        break :blk own;
+    } else self.nativeVmoResolvedPagePaddrOrZero(entry.vmo, page) orelse return .unavailable;
+    return if (pa == 0) .hole else .{ .backing = pa };
+}
+
 pub fn nativeFaultMappingProt(entry: *const VmaEntry) MapProt {
     var write = entry.prot.write;
-    if (entry.flags.private and !entry.flags.shared and (entry.flags.fork_cow or !entry.flags.anonymous)) {
+    if (entry.flags.private and !entry.flags.shared and (entry.private_zero_base or entry.flags.fork_cow or !entry.flags.anonymous)) {
         write = false;
     }
     return .{
@@ -624,11 +692,9 @@ pub fn nativeVmaFaultMapping(
 /// Caller keeps the VMA stable and holds shared-VM exclusion for its backing.
 pub fn nativeVmaFaultMappingForEntry(self: anytype, entry: *const VmaEntry, fault_page_va: u64, write_access: bool, instruction_fetch: bool) ?NativeVmaFaultMapping {
     if (!@TypeOf(self.*).vmaProtAllowsFault(entry.prot, write_access, instruction_fetch)) return null;
-    const page_delta = (fault_page_va - entry.start_va) / native_page_size;
-    const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
-    const dirty_paddr = self.entryDirtyPagePaddr(entry, fault_page_va);
-    const paddr = dirty_paddr orelse
-        (self.nativeVmoResolvedPagePaddr(entry.vmo, @intCast(vmo_page)) orelse return null);
+    const content = resolveNativeVmaContent(self, entry, fault_page_va, .resolved);
+    const dirty_paddr = content.ownedPaddr();
+    const paddr = content.residentPaddr() orelse return null;
     return .{
         .paddr = paddr,
         .prot = if (dirty_paddr != null) self.dirtyCowMappingProt(entry) else @TypeOf(self.*).nativeFaultMappingProt(entry),
@@ -652,7 +718,7 @@ pub fn nativeVmaDmaPinMode(
     if (!entry.prot.write) return .read_only;
     if (entry.flags.private and
         !entry.flags.shared and
-        (entry.flags.fork_cow or !entry.flags.anonymous))
+        (entry.private_zero_base or entry.flags.fork_cow or !entry.flags.anonymous))
     {
         return .cow_writable;
     }
@@ -683,11 +749,9 @@ pub fn nativeVmaInitialMapping(
 ) ?NativeVmaFaultMapping {
     if (!@TypeOf(self.*).isPageAligned(page_va)) return null;
     const entry = self.vmaEntryForVaConst(owner, page_va) orelse return null;
-    const page_delta = (page_va - entry.start_va) / native_page_size;
-    const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
-    const dirty_paddr = self.entryDirtyPagePaddr(entry, page_va);
-    const paddr = dirty_paddr orelse
-        (self.nativeVmoResolvedPagePaddr(entry.vmo, @intCast(vmo_page)) orelse return null);
+    const content = resolveNativeVmaContent(self, entry, page_va, .resolved);
+    const dirty_paddr = content.ownedPaddr();
+    const paddr = content.residentPaddr() orelse return null;
     return .{
         .paddr = paddr,
         .prot = if (dirty_paddr != null) self.dirtyCowMappingProt(entry) else @TypeOf(self.*).nativeFaultMappingProt(entry),
@@ -711,22 +775,21 @@ pub fn prepareNativeVmaFaultMapping(
 
         const page_delta = (fault_page_va - entry.start_va) / native_page_size;
         const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
-        const vmo_page_index: usize = @intCast(vmo_page);
-        const paddr = self.entryDirtyPagePaddr(entry, fault_page_va) orelse
-            (self.nativeVmoResolvedPagePaddrOrZero(entry.vmo, vmo_page_index) orelse {
-                // An absent pager page is handled by the #PF request path
-                // after AS/shared-VM locks drop. It is not an access denial;
-                // logging each miss as one would flood serial during boot.
-                if (self.nativeVmoSlotConst(entry.vmo)) |vmo|
-                    if (vmo.kind == .pager) return .{ .kind = .locked_slow_path };
-                return .{};
-            });
+        const paddr = resolveNativeVmaContent(self, entry, fault_page_va, .resolved).paddrOrZero() orelse {
+            // An absent pager page is handled by the #PF request path
+            // after AS/shared-VM locks drop. It is not an access denial;
+            // logging each miss as one would flood serial during boot.
+            if (self.nativeVmoSlotConst(entry.vmo)) |vmo|
+                if (vmo.kind == .pager) return .{ .kind = .locked_slow_path, .private_zero_base = entry.private_zero_base };
+            return .{};
+        };
         if (paddr != 0) {
             return .{
                 .kind = .ready,
+                .private_zero_base = entry.private_zero_base,
                 .mapping = .{
                     .paddr = paddr,
-                    .prot = @TypeOf(self.*).nativeFaultMappingProt(entry),
+                    .prot = if (entry.private_zero_base) self.dirtyCowMappingProt(entry) else @TypeOf(self.*).nativeFaultMappingProt(entry),
                     .device_pat_slot = self.nativeVmoDevicePatSlot(entry.vmo),
                 },
             };
@@ -734,6 +797,7 @@ pub fn prepareNativeVmaFaultMapping(
         if ((!entry.flags.anonymous and !self.nativeVmoIsZeroOnDemand(entry.vmo)) or vmo_page > std.math.maxInt(u32)) return .{};
         return .{
             .kind = .allocate_zero,
+            .private_zero_base = entry.private_zero_base,
             .mapping = .{ .paddr = 0, .prot = @TypeOf(self.*).nativeFaultMappingProt(entry) },
             .entry_index = @intCast(entry_index),
             .fault_page_va = fault_page_va,
@@ -767,6 +831,15 @@ pub fn commitNativeVmaFaultMappingResult(
 }
 
 pub fn commitFreshNativeVmaFaultMapping(self: anytype, owner: PrincipalId, plan: NativeVmaFaultPlan, fl: *FreePageList) error{ Revalidate, OutOfMemory, Denied }!NativeVmaFaultMapping {
+    if (plan.private_zero_base) {
+            var loan = @import("vmo.zig").allocatePrivateZeroLoan(self, fl) catch |err|
+                return if (err == error.OutOfFreePages) error.OutOfMemory else error.Denied;
+            var installed = false;
+            defer loan.finish(installed);
+            const result = try commitFault(self, owner, plan, loan.paddr, fl, null);
+            installed = result.paddr == loan.paddr;
+            return result;
+    }
     const Context = struct {
         state: @TypeOf(self),
         owner: PrincipalId,
@@ -790,7 +863,17 @@ fn commitFault(self: anytype, owner: PrincipalId, plan: NativeVmaFaultPlan, cand
     const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
     if (vmo_page != plan.vmo_page_index) return error.Revalidate;
 
-    const paddr = self.entryDirtyPagePaddr(entry, plan.fault_page_va) orelse blk: {
+    if (entry.private_zero_base != plan.private_zero_base) return error.Revalidate;
+    if (entry.private_zero_base) {
+        const fl = free_list orelse return error.Denied;
+        const pa = (if (fresh) |page|
+            @import("vmo.zig").installFreshPrivateZeroPage(self, entry, plan.fault_page_va, page, fl)
+        else
+            self.installPrivateZeroPage(entry, plan.fault_page_va, candidate_paddr, fl)) catch |err|
+            return if (err == error.OutOfFreePages) error.OutOfMemory else error.Denied;
+        return .{ .paddr = pa, .prot = self.dirtyCowMappingProt(entry) };
+    }
+    const paddr = resolveNativeVmaContent(self, entry, plan.fault_page_va, .owned_probe).ownedPaddr() orelse blk: {
         if (!entry.flags.anonymous and !self.nativeVmoIsZeroOnDemand(entry.vmo)) return error.Denied;
         break :blk (if (fresh) |page| @import("vmo.zig").resolveFreshNativeVmoPage(self, entry.vmo, @intCast(vmo_page), page, free_list.?) else self.resolveOrInstallNativeVmoPage(entry.vmo, @intCast(vmo_page), candidate_paddr, free_list)) catch |err| {
             // Host unit tests intentionally exhaust this table; port I/O is
@@ -831,6 +914,19 @@ fn commitFault(self: anytype, owner: PrincipalId, plan: NativeVmaFaultPlan, cand
     };
 }
 
+// Zero-view tests must verify bytes, including fork and growth snapshots.
+// Legacy fixtures keep their historical copy stub on zero=false paths.
+pub fn copyPrivateZeroPhysicalPage(dst: u64, src: u64) bool {
+    if (!builtin.is_test or user_vm.test_require_fault_exclusion) user_vm.assertSharedVmHeld();
+    if (builtin.is_test) {
+        const physical = @import("../memory/physical_access_test.zig");
+        const source = physical.slice(u8, src, native_page_size) orelse return false;
+        const destination = physical.slice(u8, dst, native_page_size) orelse return false;
+        @memcpy(destination, source);
+        return true;
+    }
+    return @import("../user_copy.zig").copyPhysicalPage(dst, src);
+}
 
 pub fn copyPhysicalPage(dst_paddr: u64, src_paddr: u64) bool {
     if (builtin.is_test) return true;
@@ -946,34 +1042,37 @@ pub fn prepareNativeVmaCowMapping(
         const entry = table.entryForVa(fault_page_va) orelse return .{};
         const entry_index: usize = entry.references.?.address_node.key.slot;
         if (!entry.flags.private or entry.flags.shared or !entry.prot.write) return .{};
-        if (entry.flags.anonymous and !entry.flags.fork_cow) return .{};
+        if (entry.flags.anonymous and !entry.flags.fork_cow and !entry.private_zero_base) return .{};
 
         const page_delta = (fault_page_va - entry.start_va) / native_page_size;
         const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
         if (vmo_page > std.math.maxInt(u32)) return .{};
         const cow_page = if (entry.cow_table.isNull()) 0 else (@TypeOf(self.*).entryCowPageIndex(entry, fault_page_va) orelse return .{});
-        if (self.entryDirtyPagePaddr(entry, fault_page_va)) |owned_paddr| {
+        const content = resolveNativeVmaContent(self, entry, fault_page_va, .resolved);
+        if (content.ownedPaddr()) |owned_paddr| {
             if (!entry.cow_table.isNull() and !self.nativeCowTableIsUnique(entry.cow_table)) {
-                return .{ .kind = .locked_slow_path };
+                return .{ .kind = .locked_slow_path, .private_zero_base = entry.private_zero_base };
             }
             return .{
                 .kind = .ready,
+                .private_zero_base = entry.private_zero_base,
                 .mapping = writableCowFaultMapping(entry, owned_paddr),
             };
         }
-        const src_paddr = self.nativeVmoResolvedPagePaddrOrZero(entry.vmo, @intCast(vmo_page)) orelse {
+        const src_paddr = content.paddrOrZero() orelse {
             // The pager request path runs after VM locks drop. A write to a
             // private pager mapping must first wait for its source page.
             if (self.nativeVmoSlotConst(entry.vmo)) |vmo|
-                if (vmo.kind == .pager) return .{ .kind = .locked_slow_path };
+                if (vmo.kind == .pager) return .{ .kind = .locked_slow_path, .private_zero_base = entry.private_zero_base };
             return .{};
         };
         if (src_paddr == 0 and !entry.flags.anonymous and !self.nativeVmoIsZeroOnDemand(entry.vmo)) return .{};
         if (!entry.cow_table.isNull() and !self.nativeCowTableIsUnique(entry.cow_table)) {
-            return .{ .kind = .locked_slow_path };
+            return .{ .kind = .locked_slow_path, .private_zero_base = entry.private_zero_base };
         }
         return .{
             .kind = if (src_paddr == 0) .allocate_zero else .allocate_copy,
+            .private_zero_base = entry.private_zero_base,
             .mapping = writableCowFaultMapping(entry, 0),
             .entry_index = @intCast(entry_index),
             .fault_page_va = fault_page_va,
@@ -1002,17 +1101,23 @@ pub fn commitNativeVmaCowMapping(
     if (!entry.flags.private or entry.flags.shared or !entry.prot.write) return null;
     if (!@TypeOf(self.*).nativeVmoRefsEqual(entry.vmo, plan.vmo)) return null;
     if (!nativeCowRefsEqual(entry.cow_table, plan.cow_table)) return null;
+    if (entry.private_zero_base != plan.private_zero_base) return null;
 
-    if (self.entryDirtyPagePaddr(entry, plan.fault_page_va)) |winner_paddr| {
+    const content = resolveNativeVmaContent(self, entry, plan.fault_page_va, .owned_probe);
+    if (content.ownedPaddr()) |winner_paddr| {
         if (!entry.cow_table.isNull() and !self.nativeCowTableIsUnique(entry.cow_table)) return null;
         return writableCowFaultMapping(entry, winner_paddr);
     }
     const page_delta = (plan.fault_page_va - entry.start_va) / native_page_size;
     const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
     if (vmo_page != plan.vmo_page_index) return null;
-    const current_source = self.nativeVmoResolvedPagePaddrOrZero(entry.vmo, @intCast(vmo_page)) orelse return null;
+    const current_source = resolveNativeVmaBacking(self, entry, plan.fault_page_va, content, .resolved).paddrOrZero() orelse return null;
     if (current_source != plan.source_paddr) return null;
 
+    if (entry.private_zero_base) {
+        const pa = self.installPrivateZeroPage(entry, plan.fault_page_va, candidate_paddr, free_list) catch return null;
+        return .{ .paddr = pa, .prot = self.dirtyCowMappingProt(entry) };
+    }
     self.ensureEntryCowTable(entry, free_list) catch |err| {
         if (!builtin.is_test) {
             const store = types.vmObjectBackingStoreStats();
@@ -1060,11 +1165,13 @@ pub fn nativeVmaCowPlanSourceIsCurrent(
     if (!entry.flags.private or entry.flags.shared or !entry.prot.write) return false;
     if (!@TypeOf(self.*).nativeVmoRefsEqual(entry.vmo, plan.vmo)) return false;
     if (!nativeCowRefsEqual(entry.cow_table, plan.cow_table)) return false;
-    if (self.entryDirtyPagePaddr(entry, plan.fault_page_va) != null) return false;
+    if (entry.private_zero_base != plan.private_zero_base) return false;
+    const content = resolveNativeVmaContent(self, entry, plan.fault_page_va, .owned_probe);
+    if (content.ownedPaddr() != null) return false;
     const page_delta = (plan.fault_page_va - entry.start_va) / native_page_size;
     const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
     if (vmo_page != plan.vmo_page_index) return false;
-    return (self.nativeVmoResolvedPagePaddr(entry.vmo, @intCast(vmo_page)) orelse 0) == plan.source_paddr;
+    return (resolveNativeVmaBacking(self, entry, plan.fault_page_va, content, .resolved).residentPaddr() orelse 0) == plan.source_paddr;
 }
 
 pub fn ensureNativeVmaCowMappingLockedSlow(
@@ -1079,15 +1186,16 @@ pub fn ensureNativeVmaCowMappingLockedSlow(
     const table = self.getVmaTable(owner) orelse return null;
     {
         const entry = table.entryForVa(fault_page_va) orelse return null;
+        if (entry.private_zero_base)
+            return self.resolvePrivateZeroFaultLocked(owner, fault_page_va, write_access, instruction_fetch, free_list) catch null;
         if (!entry.flags.private or entry.flags.shared or !entry.prot.write) return null;
-        if (entry.flags.anonymous and !entry.flags.fork_cow) return null;
+        if (entry.flags.anonymous and !entry.flags.fork_cow and !entry.private_zero_base) return null;
 
-        const page_delta = (fault_page_va - entry.start_va) / native_page_size;
-        const vmo_page = (entry.vmo_offset / native_page_size) + page_delta;
-        if (self.entryDirtyPagePaddr(entry, fault_page_va)) |owned_paddr| {
+        const content = resolveNativeVmaContent(self, entry, fault_page_va, .resolved);
+        if (content.ownedPaddr()) |owned_paddr| {
             if (!entry.cow_table.isNull() and !self.nativeCowTableIsUnique(entry.cow_table)) {
                 self.detachSharedEntryCowTable(entry, free_list) catch return null;
-                const detached_paddr = self.entryDirtyPagePaddr(entry, fault_page_va) orelse return null;
+                const detached_paddr = resolveNativeVmaContent(self, entry, fault_page_va, .owned_probe).ownedPaddr() orelse return null;
                 return .{
                     .paddr = detached_paddr,
                     .prot = .{
@@ -1102,7 +1210,7 @@ pub fn ensureNativeVmaCowMappingLockedSlow(
             }
             return writableCowFaultMapping(entry, owned_paddr);
         }
-        const src_paddr = self.nativeVmoResolvedPagePaddrOrZero(entry.vmo, @intCast(vmo_page)) orelse return null;
+        const src_paddr = content.paddrOrZero() orelse return null;
         if (src_paddr == 0 and !entry.flags.anonymous and !self.nativeVmoIsZeroOnDemand(entry.vmo)) return null;
         var invalidate_start_va: u64 = 0;
         var invalidate_size_bytes: u64 = 0;
@@ -1506,7 +1614,9 @@ const UserMapBlockers = struct {
         const architectural = user_vm.ReservationBlockerIterator.init(owner, start, end);
         var result: UserMapBlockers = .{
             .table = table,
-            .vma = table.address_index.first,
+            // Published VMAs are disjoint while the VM transaction is held.
+            // Earlier intervals ending at or before start cannot block this span.
+            .vma = table.overlapping(start, end).cursor,
             .pins = @splat(null),
             .architectural = architectural,
             .architectural_next = null,
@@ -1944,6 +2054,9 @@ fn anonymousVmaCanGrow(
     max_prot: VmaProt,
     flags: MmapFlags,
 ) bool {
+    // A fresh ordinary mapping must not extend a zero view: its private
+    // table slice and baseline belong only to the original range.
+    if (entry.private_zero_base) return false;
     if (!entry.active or entry.endVa() != start_va or
         !flags.anonymous or !flags.private or flags.shared or
         flags.fixed or flags.fixed_noreplace or flags.fork_cow or
@@ -2145,6 +2258,7 @@ pub fn createVmaWithRetainedVmo(
     try self.requireActiveProcess(owner);
     if (!@TypeOf(self.*).isPageAligned(start_va) or !@TypeOf(self.*).isPageAligned(size_bytes) or !@TypeOf(self.*).isPageAligned(vmo_offset)) return KernelError.InvalidState;
     const vmo = self.nativeVmoSlotConst(vmo_ref) orelse return KernelError.InvalidState;
+    if (vmo.kind == .identity) return KernelError.InvalidState;
     const vmo_end = try @TypeOf(self.*).checkedEnd(vmo_offset, size_bytes);
     if (vmo_end > vmo.size_bytes) return KernelError.InvalidState;
     // The pager may own the source FD but cannot map its own destination:
@@ -2301,7 +2415,7 @@ fn entryFullyCoveredByRange(entry: *const VmaEntry, start_va: u64, size_bytes: u
     return entry.active and start_va <= entry.start_va and end_va >= entry.endVa();
 }
 
-fn selectPreparedVmaIndex(
+pub fn selectPreparedVmaIndex(
     table: *VmaTable,
     target_start: u64,
     target_size: u64,
@@ -2587,6 +2701,7 @@ pub fn prepareFixedFdMmapIntoProcess(
         else => return KernelError.InvalidState,
     };
     const vmo = self.nativeVmoSlotConst(vmo_ref) orelse return KernelError.InvalidState;
+    if (vmo.kind == .identity) return KernelError.InvalidState;
     const vmo_end = try @TypeOf(self.*).checkedEnd(vmo_offset, size_bytes);
     if (vmo_end > vmo.size_bytes or !@TypeOf(self.*).vmaProtAllowedByMax(prot, max_prot)) {
         return KernelError.InvalidState;
@@ -3006,23 +3121,25 @@ pub fn prepareMremapWithFreeList(
             .prot = source_snapshot.prot,
             .max_prot = source_snapshot.max_prot,
             .flags = materialized_flags,
+            .private_zero_base = false,
             .vmo = dst_vmo,
         };
 
         const copy_pages: usize = @intCast(old_size / native_page_size);
-        const source_first_page: usize = @intCast(source_vmo_offset / native_page_size);
         var page_index: usize = 0;
         while (page_index < copy_pages) : (page_index += 1) {
             const source_va = old_start + @as(u64, @intCast(page_index)) * native_page_size;
-            var src_paddr = self.entryDirtyPagePaddr(&source_snapshot, source_va) orelse
-                (self.nativeVmoPagePaddrOrHole(source_snapshot.vmo, source_first_page + page_index) orelse return KernelError.InvalidState);
-            if (src_paddr == 0 and self.nativeVmoIsShadow(source_snapshot.vmo)) {
-                src_paddr = self.nativeVmoResolvedPagePaddr(
-                    source_snapshot.vmo,
-                    source_first_page + page_index,
-                ) orelse 0;
-            }
+            const src_paddr = resolveNativeVmaContent(self, &source_snapshot, source_va, .materialize).paddrOrZero() orelse return KernelError.InvalidState;
             if (src_paddr == 0) continue;
+            if (source_snapshot.private_zero_base) {
+                var loan = try @import("vmo.zig").allocatePrivateZeroLoan(self, free_list);
+                var installed = false;
+                defer loan.finish(installed);
+                if (!copyPrivateZeroPhysicalPage(loan.paddr, src_paddr)) return KernelError.InvalidState;
+                try self.installNativeVmoPages(dst_vmo, page_index, &.{loan.paddr}, free_list);
+                installed = true;
+                continue;
+            }
             const dst_paddr = (try self.allocPhysicalPage(free_list)).paddr;
             if (!@TypeOf(self.*).copyPhysicalPage(dst_paddr, src_paddr)) {
                 free_list.appendPage(dst_paddr) catch |return_err| switch (return_err) {
@@ -3196,4 +3313,81 @@ fn disconnectVmoAlias(pair: *types.VmaReferences) void {
     pair.vmo_alias_prev = null;
     pair.vmo_alias_next = null;
     references.Root.disconnect(&pair.vmo, true);
+}
+
+pub fn testNativeVmaContentResolver() !void {
+    const Fixture = struct {
+        dirty: ?u64 = 0x9000,
+        base: ?u64 = 0x8000,
+        own: ?u64 = 0,
+        shadow: bool = true,
+        cow_seen: u32 = 0,
+        base_seen: usize = 0,
+        base_calls: usize = 0,
+        pub const entryCowPageIndex = @import("vmo.zig").entryCowPageIndex;
+        pub const entryDirtyPagePaddr = @import("vmo.zig").entryDirtyPagePaddr;
+        pub fn nativeCowPagePaddr(f: *@This(), _: NativeCowTableRef, page: u32) ?u64 {
+            f.cow_seen = page;
+            return f.dirty;
+        }
+        pub fn nativeVmoResolvedPagePaddrOrZero(f: *@This(), _: NativeVmoRef, page: usize) ?u64 {
+            f.base_calls += 1;
+            f.base_seen = page;
+            return f.base;
+        }
+        pub fn nativeVmoPagePaddrOrHole(f: *@This(), _: NativeVmoRef, page: usize) ?u64 {
+            f.base_seen = page;
+            return f.own;
+        }
+        pub fn nativeVmoIsShadow(f: *@This(), _: NativeVmoRef) bool {
+            return f.shadow;
+        }
+        pub fn nativeVmoResolvedPagePaddr(f: *@This(), ref: NativeVmoRef, page: usize) ?u64 {
+            const pa = f.nativeVmoResolvedPagePaddrOrZero(ref, page) orelse return null;
+            return if (pa == 0) null else pa;
+        }
+    };
+    var f = Fixture{};
+    var entry: VmaEntry = .{
+        .active = true,
+        .start_va = 0x100000,
+        .size_bytes = 3 * native_page_size,
+        .vmo_offset = 7 * native_page_size,
+        .cow_page_offset = 2,
+        .cow_table = .{ .index = 0, .generation = 1 },
+    };
+    const va = entry.start_va + native_page_size;
+    const owned = resolveNativeVmaContent(&f, &entry, va, .resolved);
+    try std.testing.expectEqual(@as(?u64, 0x9000), owned.ownedPaddr());
+    try std.testing.expectEqual(@as(u32, 3), f.cow_seen);
+    try std.testing.expectEqual(@as(usize, 0), f.base_calls);
+    f.dirty = null;
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .owned_probe) == .deferred_backing);
+    try std.testing.expectEqual(@as(usize, 0), f.base_calls);
+    const backing = resolveNativeVmaContent(&f, &entry, va, .resolved);
+    try std.testing.expectEqual(@as(?u64, 0x8000), backing.residentPaddr());
+    try std.testing.expect(backing.ownedPaddr() == null);
+    try std.testing.expectEqual(@as(usize, 8), f.base_seen);
+    const calls = f.base_calls;
+    entry.private_zero_base = true;
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .resolved) == .private_zero);
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .materialize) == .private_zero);
+    try std.testing.expectEqual(calls, f.base_calls);
+    f.dirty = 0x9000;
+    try std.testing.expectEqual(@as(?u64, 0x9000), resolveNativeVmaContent(&f, &entry, va, .resolved).ownedPaddr());
+    try std.testing.expectEqual(calls, f.base_calls);
+    f.dirty = null;
+    entry.private_zero_base = false;
+    f.base = 0;
+    const hole = resolveNativeVmaContent(&f, &entry, va, .resolved);
+    try std.testing.expect(hole == .hole);
+    try std.testing.expectEqual(@as(?u64, 0), hole.paddrOrZero());
+    try std.testing.expect(hole.residentPaddr() == null);
+    f.base = null;
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .resolved) == .unavailable);
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .materialize) == .hole);
+    f.own = null;
+    try std.testing.expect(resolveNativeVmaContent(&f, &entry, va, .materialize) == .unavailable);
+    f.dirty = 0x9000;
+    try std.testing.expectEqual(@as(?u64, 0x9000), resolveNativeVmaContent(&f, &entry, va, .materialize).residentPaddr());
 }

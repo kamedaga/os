@@ -155,13 +155,14 @@ pub fn clearNativeVmoSlot(self: anytype, slot: *NativeVmoSlot) void {
     }
     if (slot.kind == .page_view and slot.backing.parent.ref.isNull() and slot.page_store.used != 0) @panic("orphan populated view");
     types.references.Root.disconnect(&slot.parent_edge, true);
+    types.references.Root.disconnect(&slot.anchor_edge, true);
     std.debug.assert(slot.ram_cache_state == .wb);
     std.debug.assert(slot.pending_data_return == null);
 
     if (slot.has_page_store and slot.page_count != 0) {
         _ = freeVmoBackingPageStore(slot.page_store_start, slot.page_count, slot.page_store_owner);
     }
-    if (slot.kind == .pager) _ = slot.pager_request_store.clear(slot.pager_request_start);
+    if (slot.kind == .pager or (slot.kind == .page_view and !slot.pager_port.isNull())) _ = slot.pager_request_store.clear(slot.pager_request_start);
     self.native_vmos.remove(slot, &self.vmo_directory_leaf);
 }
 
@@ -184,7 +185,7 @@ pub fn createNativeVmoWithPageStore(
     size_bytes: u64,
     allocate_page_store: bool,
 ) KernelError!NativeVmoRef {
-    if (kind == .none or size_bytes == 0) return KernelError.InvalidState;
+    if (kind == .none or kind == .identity or size_bytes == 0) return KernelError.InvalidState;
     const page_count = try types.checkedVmoPageCount(size_bytes);
     const aligned_size = @as(u64, page_count) * native_page_size;
     const allocation = try self.allocatePool(&self.native_vmos, &self.vmo_directory_leaf, std.math.maxInt(u31));
@@ -273,6 +274,8 @@ pub fn refreshNativePageView(
         if (!invalidator.invalidate(@TypeOf(self.*).processPrincipal(edge.identity.owner), entry.start_va, entry.size_bytes)) return KernelError.InvalidState;
     }
 
+    // Logical anchor/origin and its owning edge belong to the target word
+    // lifetime, not to replaceable PFNs. Never copy the stage binding here.
     // All old aliases have acknowledged their TLB invalidation. Transfer only
     // radix contents, never lock/owner/Ref: nodes retain their issuing allocator
     // and the unpublished stage now owns retirement of the old metadata.
@@ -606,8 +609,10 @@ pub fn releaseNativeVmo(self: anytype, vmo_ref: NativeVmoRef) void {
         if (retireDeviceMemory(self, slot) or retireRamCache(self, slot)) return;
         self.pagerVmoReleased(slot);
         const parent: NativeVmoRef = if (vmoKindHasParentArm(slot.kind)) slot.backing.parent.ref else .{};
+        const anchor = slot.logical_anchor;
         self.clearNativeVmoSlot(slot);
         if (!parent.isNull()) self.releaseNativeVmo(parent);
+        if (!anchor.isNull()) self.releaseNativeVmo(anchor);
     }
 }
 
@@ -620,6 +625,7 @@ pub fn releaseNativeVmoWithFreeList(self: anytype, vmo_ref: NativeVmoRef, free_l
         if (retireDeviceMemory(self, slot) or retireRamCache(self, slot)) return;
         self.pagerVmoReleased(slot);
         const parent: NativeVmoRef = if (vmoKindHasParentArm(slot.kind)) slot.backing.parent.ref else .{};
+        const anchor = slot.logical_anchor;
         smp_perf.vmoAdd(.final_drop_calls, 1);
         smp_perf.vmoAdd(.final_drop_logical_pages, slot.page_count);
         if (slot.has_page_store) smp_perf.vmoAdd(.final_drop_with_store, 1);
@@ -642,6 +648,7 @@ pub fn releaseNativeVmoWithFreeList(self: anytype, vmo_ref: NativeVmoRef, free_l
         smp_perf.vmoElapsed(.final_clear_cycles, profile_stage);
         // Only local stages are timed; do not count recursive parent work twice.
         if (!parent.isNull()) self.releaseNativeVmoWithFreeList(parent, free_list);
+        if (!anchor.isNull()) self.releaseNativeVmoWithFreeList(anchor, free_list);
     }
 }
 
@@ -1276,11 +1283,13 @@ pub fn drainPendingDataReturns(self: anytype) void {
             @TypeOf(self.*).releaseNativeVmoOwnedPages(slot, destination);
             if (vmoDataReturnUnfinished(slot, expected_owner)) continue;
             const parent: NativeVmoRef = if (vmoKindHasParentArm(slot.kind)) slot.backing.parent.ref else .{};
+        const anchor = slot.logical_anchor;
             slot.pending_data_return = null;
             self.clearNativeVmoSlot(slot);
             _ = @atomicRmw(usize, &self.pending_data_returns, .Sub, 1, .acq_rel);
             // This retained edge belongs to the retiring child, not each retry.
             if (!parent.isNull()) self.releaseNativeVmoWithFreeList(parent, destination);
+            if (!anchor.isNull()) self.releaseNativeVmoWithFreeList(anchor, destination);
         }
     }
     var cow_iterator = self.native_cow_tables.iterator();
@@ -1372,6 +1381,18 @@ pub fn ensureEntryCowTable(
 pub fn detachSharedEntryCowTable(self: anytype, entry: *VmaEntry, free_list: *FreePageList) KernelError!void {
     if (entry.cow_table.isNull()) return KernelError.InvalidState;
     if (self.nativeCowTableIsUnique(entry.cow_table)) return;
+    if (entry.private_zero_base) {
+        const old_ref = entry.cow_table;
+        const new_ref = try preparePrivateZeroCowSnapshot(self, entry, free_list);
+        // The caller invalidated every local translation before this handoff.
+        // Snapshot copying and all node reservations finished without touching
+        // the live edge, so failure never publishes a partial table.
+        entry.cow_table = new_ref;
+        entry.cow_page_offset = 0;
+        self.refreshVmaReferences(entry);
+        self.releaseNativeCowTable(old_ref, free_list);
+        return;
+    }
     const old_ref = entry.cow_table;
     const old_table = self.nativeCowTableSlotConst(old_ref) orelse return KernelError.InvalidState;
     const old_owner = vmoBackingStoreOwner(.native_cow, old_ref.index, old_ref.generation);
@@ -1470,7 +1491,15 @@ pub fn readFdVmoBytes(
     fd: Fd,
     out: []u8,
 ) KernelError!usize {
-    if (out.len == 0) return 0;
+    if (out.len == 0) {
+        // Identity has no data operation, including a zero-length probe. Keep
+        // the existing no-op behavior for every pre-S2 FD kind.
+        if (self.nativeVmoRefForFd(owner, fd)) |ref| {
+            if (self.nativeVmoSlotConst(ref)) |slot| if (slot.kind == .identity)
+                return KernelError.InvalidState;
+        }
+        return 0;
+    }
     const table = try self.fdTableForActiveProcess(owner);
     const fd_index = table.index(fd) orelse return KernelError.InvalidState;
     const fd_entry = table.at(fd_index).*;
@@ -1481,6 +1510,7 @@ pub fn readFdVmoBytes(
         else => return KernelError.InvalidState,
     };
     const vmo = self.nativeVmoSlotConst(vmo_ref) orelse return KernelError.InvalidState;
+    if (vmo.kind == .identity) return KernelError.InvalidState;
     if (fd_entry.cursor.offset >= vmo.size_bytes) return 0;
     const max_len: usize = @intCast(@min(@as(u64, @intCast(out.len)), vmo.size_bytes - fd_entry.cursor.offset));
     var copied: usize = 0;
@@ -1511,7 +1541,7 @@ pub fn installNativeVmoPages(
 ) KernelError!void {
     if (paddrs.len == 0) return KernelError.InvalidState;
     const slot = self.nativeVmoSlot(vmo_ref) orelse return KernelError.InvalidState;
-    if (slot.kind == .page_view or slot.kind == .device_memory or slot.kind == .kernel_page or slot.kind == .thread_page or slot.kind == .pager or slot.ram_cache_state != .wb) return KernelError.InvalidState;
+    if (slot.kind == .identity or slot.kind == .page_view or slot.kind == .device_memory or slot.kind == .kernel_page or slot.kind == .thread_page or slot.kind == .pager or slot.ram_cache_state != .wb) return KernelError.InvalidState;
     if (page_offset > slot.page_count or paddrs.len > @as(usize, slot.page_count) - page_offset) {
         return KernelError.InvalidState;
     }
@@ -1867,4 +1897,231 @@ fn oldValidateRamCacheMappings(self: anytype, ref: NativeVmoRef, first_page: usi
             try checkRamCacheMapping(self, principal, entry, overlap_start - offset, overlap_end - overlap_start);
         }
     }
+}
+
+/// Internal S2 API. Caller owns K -> A (if applicable) -> V; this retains one
+/// unpublished capability. A logical name cannot acquire data authority even
+/// if a future caller accidentally supplies broader FD rights.
+pub fn createNativeIdentity(self: anytype) KernelError!NativeVmoRef {
+    @import("../memory/user_vm.zig").lockSharedVmObjects();
+    defer @import("../memory/user_vm.zig").unlockSharedVmObjects();
+    const allocation = try self.allocatePool(&self.native_vmos, &self.vmo_directory_leaf, std.math.maxInt(u31));
+    allocation.value.kind = .identity;
+    const ref: NativeVmoRef = .{ .index = allocation.ref.index, .generation = allocation.ref.generation };
+    try self.retainNativeVmo(ref);
+    return ref;
+}
+
+pub const identity_rights: FdRights = .{ .inspect = true, .close = true, .dup = true, .transfer = true, .share = true };
+
+pub fn createIdentityVmoFd(self: anytype, owner: PrincipalId, rights: FdRights, flags: FdFlags, min_fd: Fd) KernelError!Fd {
+    @import("../memory/user_vm.zig").lockSharedVmObjects();
+    defer @import("../memory/user_vm.zig").unlockSharedVmObjects();
+    try self.requireActiveProcess(owner);
+    const granted = if (fdRightsToBits(rights) == 0) identity_rights else rights;
+    if (!isFdRightsSubset(granted, identity_rights)) return KernelError.InvalidState;
+    const ref = try createNativeIdentity(self);
+    const object = self.createKernelObject(.vmo, .{ .vmo = ref }) catch |err| {
+        self.releaseNativeVmo(ref);
+        return err;
+    };
+    return self.installFd(owner, object, granted, flags, min_fd) catch |err| {
+        if (self.kernelObjectSlot(object)) |slot| self.clearKernelObjectSlot(slot);
+        return err;
+    };
+}
+
+pub const LogicalBinding = struct { anchor: NativeVmoRef, origin_bytes: u64 };
+
+/// FD authority is validated in the same K/V transaction as view creation.
+/// Scalar refs alone are kernel-internal authority, never a user supplied ID.
+pub fn logicalBindingForFd(self: anytype, owner: PrincipalId, fd: Fd, origin: u64) KernelError!LogicalBinding {
+    @import("../memory/user_vm.zig").lockSharedVmObjects();
+    defer @import("../memory/user_vm.zig").unlockSharedVmObjects();
+    const entry = self.fdEntryConst(owner, fd) orelse return KernelError.InvalidState;
+    if (!entry.rights.share) return KernelError.InvalidState;
+    const ref = self.nativeVmoRefForFd(owner, fd) orelse return KernelError.InvalidState;
+    const anchor = self.nativeVmoSlotConst(ref) orelse return KernelError.InvalidState;
+    if (anchor.kind != .identity or origin % native_page_size != 0) return KernelError.InvalidState;
+    return .{ .anchor = ref, .origin_bytes = origin };
+}
+
+/// Binding is committed before any FD/VMA can see the new view. Failure drops
+/// both the physical-parent retain and the unpublished view; no partial alias
+/// can escape. Refresh has no binding parameter, so it cannot rename a word.
+pub fn createNativeBoundPageView(self: anytype, parent: NativeVmoRef, pages: usize, binding: ?LogicalBinding) KernelError!NativeVmoRef {
+    @import("../memory/user_vm.zig").lockSharedVmObjects();
+    defer @import("../memory/user_vm.zig").unlockSharedVmObjects();
+    if (binding) |b| {
+        const anchor = self.nativeVmoSlotConst(b.anchor) orelse return KernelError.InvalidState;
+        if (anchor.kind != .identity or b.origin_bytes % native_page_size != 0) return KernelError.InvalidState;
+        const bytes = std.math.mul(u64, @intCast(pages), native_page_size) catch return KernelError.InvalidState;
+        _ = std.math.add(u64, b.origin_bytes, bytes) catch return KernelError.InvalidState;
+    }
+    const view = try self.createNativePageView(parent, pages);
+    errdefer self.releaseNativeVmo(view);
+    if (binding) |b| {
+        try self.retainNativeVmo(b.anchor);
+        const slot = self.nativeVmoSlot(view) orelse unreachable;
+        const anchor = self.nativeVmoSlot(b.anchor) orelse unreachable;
+        slot.logical_anchor = b.anchor;
+        slot.logical_origin = b.origin_bytes;
+        anchor.references.connect(&slot.anchor_edge, .{ .kind = .anchor_view, .index = view.index, .generation = view.generation }, .{ .size = slot.size_bytes, .offset = b.origin_bytes }, true);
+    }
+    return view;
+}
+
+// zero=false keeps the historical host stub. Zero snapshots instead copy real
+// fixture payloads, so tests can distinguish old backing from private contents.
+// Runtime uses the existing guarded physical copier while V pins the source.
+pub fn copyPrivateZeroPhysicalPage(self: anytype, destination: u64, source: u64) bool {
+    _ = self;
+    if (!builtin.is_test or @import("../memory/user_vm.zig").test_require_fault_exclusion) userVmAssertSharedHeld();
+    return @import("vma.zig").copyPrivateZeroPhysicalPage(destination, source);
+}
+fn userVmAssertSharedHeld() void {
+    @import("../memory/user_vm.zig").assertSharedVmHeld();
+}
+
+// Returns a retained, unpublished table with independent PA ownership. No live
+// edge or old page is changed on failure; rejected returns remain in the draft
+// table's pending-return owner or the pre-reserved private page loan.
+fn preparePrivateZeroCowSnapshot(self: anytype, entry: *const VmaEntry, fl: *FreePageList) KernelError!NativeCowTableRef {
+    const count64 = entry.size_bytes / native_page_size;
+    if (entry.size_bytes % native_page_size != 0 or count64 == 0 or count64 > std.math.maxInt(u32)) return error.InvalidState;
+    const count: u32 = @intCast(count64);
+    const old = if (entry.cow_table.isNull()) null else self.nativeCowTableSlotConst(entry.cow_table) orelse return error.InvalidState;
+    const old_owner = if (old != null) vmoBackingStoreOwner(.native_cow, entry.cow_table.index, entry.cow_table.generation) else 0;
+    if (old) |table| {
+        if (table.page_store_start.owner != old_owner or entry.cow_page_offset > table.page_count or count > table.page_count - entry.cow_page_offset)
+            return error.InvalidState;
+    }
+    const ref = try self.createNativeCowTable(count, fl);
+    // Creation under V proves a fresh slot with zero refs and no pending return.
+    self.retainNativeCowTable(ref) catch unreachable;
+    errdefer self.releaseNativeCowTable(ref, fl);
+    if (old) |table| {
+        var pages: [64]types.BackedPage = undefined;
+        var cursor: usize = entry.cow_page_offset;
+        const end = cursor + count;
+        while (cursor < end) {
+            const found = try types.snapshotVmoBackingPagesChecked(table.page_store_start, table.page_count, old_owner, cursor, end, &pages);
+            if (found == 0) break;
+            cursor = @as(usize, pages[found - 1].index) + 1;
+            for (pages[0..found]) |page| {
+                var loan = try allocatePrivateZeroLoan(self, fl);
+                var transferred = false;
+                defer loan.finish(transferred);
+                if (!copyPrivateZeroPhysicalPage(self, loan.paddr, page.paddr)) return error.InvalidState;
+                try self.setNativeCowPagePaddr(ref, page.index - entry.cow_page_offset, loan.paddr, fl);
+                transferred = true;
+            }
+        }
+    }
+    return ref;
+}
+
+// Caller holds A/V and invalidated the whole VMA before replacing a shared
+// table. The candidate stays caller-owned until the LAST fallible insertion;
+// publishing the table then has no error path and no double-owned PA interval.
+pub fn installPrivateZeroPage(self: anytype, entry: *VmaEntry, va: u64, candidate: u64, fl: *FreePageList) KernelError!u64 {
+    // Publication consumes the new temporary reference through this VMA's
+    // pre-existing edge. Without it refresh would be a no-op after PA transfer.
+    if (!entry.active or entry.references == null or !entry.private_zero_base or !entry.flags.private or entry.flags.shared or candidate == 0 or candidate & 4095 != 0)
+        return error.InvalidState;
+    if (va < entry.start_va or va >= entry.endVa() or va % native_page_size != 0) return error.InvalidState;
+    if (self.entryDirtyPagePaddr(entry, va)) |winner| return winner;
+    if (!entry.cow_table.isNull() and self.nativeCowTableIsUnique(entry.cow_table)) {
+        const index = entryCowPageIndex(entry, va) orelse return error.InvalidState;
+        try self.setNativeCowPagePaddr(entry.cow_table, index, candidate, fl);
+        return candidate;
+    }
+    const ref = try preparePrivateZeroCowSnapshot(self, entry, fl);
+    var transferred = false;
+    defer if (!transferred) self.releaseNativeCowTable(ref, fl);
+    const index: u32 = @intCast((va - entry.start_va) / native_page_size);
+    try self.setNativeCowPagePaddr(ref, index, candidate, fl);
+    const old_ref = entry.cow_table;
+    // No allocation/retain follows the candidate/reference ownership transfer.
+    entry.cow_table = ref;
+    entry.cow_page_offset = 0;
+    self.refreshVmaReferences(entry);
+    if (!old_ref.isNull()) self.releaseNativeCowTable(old_ref, fl);
+    transferred = true;
+    return candidate;
+}
+
+pub fn installFreshPrivateZeroPage(self: anytype, entry: *VmaEntry, va: u64, page: *FreshFaultPage, fl: *FreePageList) KernelError!u64 {
+    const loan: *FreshLoan = @ptrCast(@alignCast(page));
+    if (loan.installed) return error.InvalidState;
+    const result = try installPrivateZeroPage(self, entry, va, loan.paddr, fl);
+    loan.installed = result == loan.paddr;
+    return result;
+}
+
+// All view changes are A/V-local. A shared-table change needs a completed full
+// VMA shootdown before entry here; the returned range records that obligation
+// for direct host callers, while the runtime wrapper clears it after its ACK.
+pub fn resolvePrivateZeroFaultLocked(self: anytype, owner: PrincipalId, va: u64, write: bool, exec: bool, fl: *FreePageList) KernelError!NativeVmaFaultMapping {
+    if (va % native_page_size != 0) return error.InvalidState;
+    const table = self.getVmaTable(owner) orelse return error.InvalidState;
+    const entry = table.entryForVa(va) orelse return error.InvalidState;
+    if (!entry.private_zero_base or !entry.flags.private or entry.flags.shared or
+        !@TypeOf(self.*).vmaProtAllowsFault(entry.prot, write, exec)) return error.InvalidState;
+    const shared = !entry.cow_table.isNull() and !self.nativeCowTableIsUnique(entry.cow_table);
+    if (self.entryDirtyPagePaddr(entry, va)) |pa| {
+        if (!write or !shared) return .{ .paddr = pa, .prot = self.dirtyCowMappingProt(entry) };
+        try self.detachSharedEntryCowTable(entry, fl);
+        return .{
+            .paddr = self.entryDirtyPagePaddr(entry, va) orelse unreachable,
+            .prot = self.dirtyCowMappingProt(entry),
+            .invalidate_start_va = entry.start_va,
+            .invalidate_size_bytes = entry.size_bytes,
+        };
+    }
+    var loan = try allocatePrivateZeroLoan(self, fl);
+    var installed = false;
+    defer loan.finish(installed);
+    const pa = try installPrivateZeroPage(self, entry, va, loan.paddr, fl);
+    installed = pa == loan.paddr;
+    return .{
+        .paddr = pa,
+        .prot = self.dirtyCowMappingProt(entry),
+        .invalidate_start_va = if (shared) entry.start_va else 0,
+        .invalidate_size_bytes = if (shared) entry.size_bytes else 0,
+    };
+}
+
+// The record is reserved before PMM allocation, so even rollback under OOM
+// and quarantine has a durable owner. This owns an allocated page, never a
+// live-store reclamation candidate (G3 is deliberately separate).
+pub const PrivateZeroLoan = struct {
+    batch: *@import("../memory/discard_pages.zig").Batch,
+    paddr: u64,
+    pub fn finish(loan: *@This(), installed: bool) void {
+        loan.batch.entries[0].paddr = loan.paddr;
+        loan.batch.owned = if (installed or loan.paddr == 0) 0 else 1;
+        @import("../memory/discard_pages.zig").global.push(loan.batch) catch unreachable;
+        loan.* = undefined;
+    }
+};
+fn returnPrivateZeroPage(context: *anyopaque, pa: u64) bool {
+    const fl: *FreePageList = @ptrCast(@alignCast(context));
+    fl.appendPage(pa) catch return false;
+    return true;
+}
+pub var test_private_zero_allocator: if (builtin.is_test) ?@import("../memory/owned_storage.zig").Allocator else void = if (builtin.is_test) null else {};
+pub fn allocatePrivateZeroLoan(self: anytype, fl: *FreePageList) KernelError!PrivateZeroLoan {
+    const allocator = if (builtin.is_test) test_private_zero_allocator orelse self.discard_storage_cache.allocator(try types.backingAllocator(fl)) else self.discard_storage_cache.allocator(try types.backingAllocator(fl));
+    const batch = @import("../memory/discard_pages.zig").prepare(allocator, fl, returnPrivateZeroPage, .{}, 1, &.{.{ .index = 0, .paddr = 0 }}) catch return error.OutOfFreePages;
+    var loan: PrivateZeroLoan = .{ .batch = batch, .paddr = 0 };
+    errdefer loan.finish(false);
+    // Record ownership before zeroing can fail. The general allocator's
+    // stack rollback cannot retain a PA rejected by PMM; this loan can.
+    loan.paddr = try fl.popPagePreferred(&.{
+        .{ .minimum = @TypeOf(self.*).low_memory_limit, .limit = std.math.maxInt(u64) },
+        .{ .minimum = 0, .limit = @TypeOf(self.*).low_memory_limit },
+    });
+    try self.zeroAllocatedPage(loan.paddr);
+    return loan;
 }

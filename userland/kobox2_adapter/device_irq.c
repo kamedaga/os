@@ -86,8 +86,11 @@ static int allocate_routes(void *context, enum kobox_linux_irq_mode mode,
     unsigned int kind;
     unsigned int step = 1;
     long raw = 0;
-    if (mode == KOBOX_IRQ_INTX) return -EOPNOTSUPP;
-    if (mode == KOBOX_IRQ_MSI) kind = PACHA_CAPSULE_IRQ_MSI;
+    if (mode == KOBOX_IRQ_INTX) {
+        if (!irq->config.allow_intx) return -EOPNOTSUPP;
+        if (index || count != 1) return -EINVAL;
+        kind = PACHA_CAPSULE_IRQ_INTX;
+    } else if (mode == KOBOX_IRQ_MSI) kind = PACHA_CAPSULE_IRQ_MSI;
     else if (mode == KOBOX_IRQ_MSIX) kind = PACHA_CAPSULE_IRQ_MSIX;
     else return -EINVAL;
     if (!routes || !count || index >= PH_IRQ_ROUTES || count > PH_IRQ_ROUTES - index ||
@@ -109,6 +112,7 @@ static int allocate_routes(void *context, enum kobox_linux_irq_mode mode,
             goto rollback;
         }
         irq->native[index + i].fd = (pacha_fd_t)fd;
+        irq->native[index + i].level = mode == KOBOX_IRQ_INTX;
         step = 3;
         raw = pacha_syscall1(PACHA_CAPSULE_SYSCALL_IRQ_QUIESCE, fd);
         result = irq_status(raw);
@@ -117,6 +121,8 @@ static int allocate_routes(void *context, enum kobox_linux_irq_mode mode,
         result = sample_route(irq, index + i, true);
         raw = result;
         if (result) goto rollback;
+        /* A wired line has no MSI message to program into PCI config. */
+        if (mode == KOBOX_IRQ_INTX) continue;
         step = 5;
         long words = pacha_syscall3(PACHA_CAPSULE_SYSCALL_IRQ_ROUTE,
             fd, (uintptr_t)&message, 3);
@@ -174,9 +180,30 @@ static int mask_route(void *context, uint64_t hwirq, uint64_t cookie, unsigned i
     struct ph_irq *irq = context;
     uint64_t previous = irq_lock(irq);
     int result;
-    if (!ph_irq_queue_lookup(&irq->queue, hwirq, cookie)) result = -ESTALE;
+    struct ph_irq_slot *slot = ph_irq_queue_lookup(&irq->queue, hwirq, cookie);
+    if (!slot) result = -ESTALE;
+    else if (masked > 1) result = -EINVAL;
     else if ((!irq->admitted || irq->native[hwirq].retired) && !masked) result = -ENODEV;
-    else result = ph_irq_queue_mask(&irq->queue, hwirq, cookie, masked);
+    else {
+        struct ph_irq_native_route *native = &irq->native[hwirq];
+        result = 0;
+        /* handle_level_irq masks and acknowledges before calling the handler.
+         * Its unmask after handling (including IRQF_ONESHOT threads) is the
+         * first point at which the physical line may be armed again. */
+        if (native->level && !native->retired && (masked || (!slot->pending && !slot->servicing))) {
+            long raw = pacha_syscall3(PACHA_CAPSULE_SYSCALL_IRQ_SET_MASK, native->fd,
+                masked, native->count);
+            /* A newer assertion may already be masked by the kernel while
+             * its count is still waiting for the collector. Deliver it first. */
+            result = irq_status(raw);
+            if (!masked && raw == PACHA_SYSCALL_ERR_NOT_READY) {
+                uint64_t observed = native->count;
+                result = sample_route(irq, (unsigned int)hwirq, false);
+                if (!result && observed == native->count) result = -EBUSY;
+            }
+        }
+        if (!result) result = ph_irq_queue_mask(&irq->queue, hwirq, cookie, masked);
+    }
     irq_unlock(irq, previous, !result);
     return result;
 }
@@ -330,9 +357,18 @@ int ph_irq_revoke(struct ph_irq *irq, uint64_t generation) {
     if (!irq || !irq->config.generation || irq->config.generation != generation) return -ESTALE;
     uint64_t previous = irq_lock(irq);
     irq->admitted = 0;
-    for (unsigned int i = 0; i < PH_IRQ_ROUTES; ++i) irq->slots[i].masked = 1;
+    int result = 0;
+    for (unsigned int i = 0; i < PH_IRQ_ROUTES; ++i) {
+        struct ph_irq_native_route *native = &irq->native[i];
+        if (native->level && !native->retired) {
+            int status = irq_status(pacha_syscall3(PACHA_CAPSULE_SYSCALL_IRQ_SET_MASK,
+                native->fd, 1, native->count));
+            if (status) result = status;
+        }
+        irq->slots[i].masked = 1;
+    }
     irq_unlock(irq, previous, false);
-    return 0;
+    return result;
 }
 
 int ph_irq_snapshot(struct ph_irq *irq, uint64_t *received,

@@ -1,0 +1,257 @@
+#!/usr/bin/python3 -I
+"""Password-authenticated root shell and apk service for the local desktop."""
+
+import fcntl
+import getpass
+import json
+import os
+import select
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+DIRECTORY = "/run/pacha/admin"
+ADDRESS = DIRECTORY + "/socket"
+CHECKER = "/usr/sbin/unix_chkpwd"
+USER_UID = 1000
+MAX_REQUEST = 65536
+
+
+def peer_uid(conn):
+    return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+
+
+def receive_line(conn, limit):
+    data = bytearray()
+    while len(data) <= limit:
+        part = conn.recv(1)
+        if not part:
+            raise ConnectionError("connection closed")
+        if part == b"\n":
+            return bytes(data)
+        data.extend(part)
+    raise ValueError("request too long")
+
+
+def authenticate(conn):
+    password = receive_line(conn, 512)
+    if not password or b"\0" in password:
+        return False
+    result = subprocess.run(
+        [CHECKER, "root", "nonull"], input=password + b"\0",
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    return result.returncode == 0
+
+
+def child_terminal(slave):
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+
+def session(conn):
+    conn.settimeout(30)
+    if peer_uid(conn) != USER_UID or not authenticate(conn):
+        conn.sendall(b"DENIED\n")
+        return
+    conn.sendall(b"OK\n")
+    request = json.loads(receive_line(conn, MAX_REQUEST))
+    args = request["args"]
+    if not isinstance(args, list) or any(not isinstance(a, str) or "\0" in a for a in args):
+        raise ValueError("invalid arguments")
+    action = request["action"]
+    environment = {
+        "HOME": "/root", "USER": "root", "LOGNAME": "root", "SHELL": "/bin/bash",
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "TERM": request.get("term", "xterm-256color"),
+    }
+    if action == "su":
+        executable = "/bin/bash"
+        argv = ["-bash" if request.get("login") else "bash"] + args
+        cwd = "/root" if request.get("login") else request["cwd"]
+    elif action == "apk":
+        executable = "/usr/local/libexec/pacha-apk"
+        argv = [executable] + args
+        cwd = request["cwd"]
+    else:
+        raise ValueError("invalid action")
+    _, descriptors, _, _ = socket.recv_fds(conn, 1, 1)
+    if len(descriptors) != 1:
+        raise ValueError("missing terminal")
+    slave = descriptors[0]
+    try:
+        if not stat.S_ISCHR(os.fstat(slave).st_mode) or not os.isatty(slave):
+            raise ValueError("invalid terminal")
+        process = subprocess.Popen(
+            argv, executable=executable, cwd=cwd, env=environment,
+            stdin=slave, stdout=slave, stderr=slave, close_fds=True,
+            preexec_fn=lambda: child_terminal(slave),
+        )
+    finally:
+        os.close(slave)
+    conn.settimeout(None)
+    # A disconnected client must not leave an orphaned privileged shell.
+    try:
+        while process.poll() is None:
+            ready, _, _ = select.select([conn], [], [], 0.1)
+            if ready and not conn.recv(1):
+                os.killpg(process.pid, signal.SIGHUP)
+                process.wait()
+                return
+        conn.sendall((str(process.returncode) + "\n").encode())
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGHUP)
+            process.wait()
+
+
+def serve():
+    if os.getuid() != 0:
+        raise PermissionError("root required")
+    os.umask(0o077)
+    try:
+        os.mkdir(DIRECTORY, 0o755)
+    except FileExistsError:
+        pass
+    info = os.lstat(DIRECTORY)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise PermissionError("unsafe service directory")
+    os.chmod(DIRECTORY, 0o755)
+    with open(DIRECTORY + "/lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with socket.socket(socket.AF_UNIX) as server:
+            try:
+                os.unlink(ADDRESS)
+            except FileNotFoundError:
+                pass
+            server.bind(ADDRESS)
+            os.chown(ADDRESS, 0, USER_UID)
+            os.chmod(ADDRESS, 0o660)
+            server.listen(4)
+            while True:
+                conn, _ = server.accept()
+                time.sleep(0.5)
+                while True:
+                    try:
+                        if os.waitpid(-1, os.WNOHANG)[0] == 0:
+                            break
+                    except ChildProcessError:
+                        break
+                pid = os.fork()
+                if not pid:
+                    server.close()
+                    try:
+                        with conn:
+                            session(conn)
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                        pass
+                    os._exit(0)
+                conn.close()
+
+
+def su_options(arguments):
+    login = False
+    command = None
+    i = 0
+    while i < len(arguments):
+        argument = arguments[i]
+        if argument in ("-", "-l", "--login"):
+            login = True
+        elif argument in ("-c", "--command"):
+            i += 1
+            command = arguments[i]
+        elif argument != "root":
+            raise ValueError("usage: su [-l|-] [-c command] [root]")
+        i += 1
+    return login, ["-c", command] if command is not None else ["-i"]
+
+
+def client(action, arguments):
+    if os.getuid() == 0:
+        binary = "/bin/busybox" if action == "su" else "/usr/local/libexec/pacha-apk"
+        os.execv(binary, [binary, "su", *arguments] if action == "su" else [binary, *arguments])
+    if os.getuid() != USER_UID:
+        raise PermissionError("this account cannot request administration")
+    login, args = su_options(arguments) if action == "su" else (False, arguments)
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.connect(ADDRESS)
+        if peer_uid(conn) != 0:
+            raise PermissionError("invalid administration service")
+        password = getpass.getpass("Root password: ")
+        conn.sendall(password.encode() + b"\n")
+        del password
+        if receive_line(conn, 64) != b"OK":
+            print("Authentication failed", file=sys.stderr)
+            return 1
+        request = {"action": action, "args": args, "login": login,
+                   "cwd": os.getcwd(), "term": os.environ.get("TERM", "xterm-256color")}
+        conn.sendall(json.dumps(request).encode() + b"\n")
+        master, slave = os.openpty()
+        original = termios.tcgetattr(0) if os.isatty(0) else None
+        try:
+            if original:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8)))
+            socket.send_fds(conn, [b"T"], [slave])
+            os.close(slave)
+            slave = -1
+            if original:
+                tty.setraw(0)
+            inputs = [master, conn, 0]
+            status = None
+            while status is None:
+                ready, _, _ = select.select(inputs, [], [])
+                for source in ready:
+                    if source == conn:
+                        status = int(receive_line(conn, 64))
+                    elif source == master:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError:
+                            data = b""
+                        if data:
+                            os.write(1, data)
+                        else:
+                            inputs.remove(master)
+                    else:
+                        data = os.read(0, 65536)
+                        if data:
+                            os.write(master, data)
+                        else:
+                            inputs.remove(0)
+                            os.write(master, b"\x04")
+            while select.select([master], [], [], 0)[0]:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if not data:
+                    break
+                os.write(1, data)
+            return status if status >= 0 else 128 - status
+        finally:
+            if original:
+                termios.tcsetattr(0, termios.TCSADRAIN, original)
+            os.close(master)
+            if slave >= 0:
+                os.close(slave)
+
+
+if __name__ == "__main__":
+    try:
+        if sys.argv[1:] == ["--serve"]:
+            serve()
+        else:
+            action = os.path.basename(sys.argv[0])
+            if action not in ("su", "apk"):
+                raise ValueError("invoke through su or apk")
+            sys.exit(client(action, sys.argv[1:]))
+    except (OSError, ValueError, IndexError) as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(1)

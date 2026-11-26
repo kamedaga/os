@@ -10,6 +10,7 @@ pub const Registry = struct {
     // Withdrawn grants already have no borrowers. Rejected physical returns
     // remain independently owned and reachable from PMM pressure.
     fd_retired: ?*storage.RetiredQueue = null,
+    futex_retired: ?*storage.RetiredQueue = null,
     discard_retired: ?*@import("discard_pages.zig").Queue = null,
     shared_discard_retired: ?*@import("shared_discard_slots.zig").Pool = null,
     pub fn register(self: *Registry, cache: *Cache) void {
@@ -33,6 +34,9 @@ pub const Registry = struct {
     }
     pub fn reclaim(self: *Registry) usize {
         var pages: usize = if (self.fd_retired) |domain| domain.reclaim() else 0;
+        // These are withdrawn grants, not live futex records. Pressure retry
+        // never enters F/T or borrows a queue node from a retiring owner.
+        if (self.futex_retired) |domain| pages += domain.reclaim();
         if (self.discard_retired) |domain| pages += domain.reclaim();
         if (self.shared_discard_retired) |domain| pages += domain.reclaim();
         var cursor = self.head;

@@ -1,0 +1,11 @@
+#!/bin/sh
+# BusyBox init starts this service before the interactive desktop.
+set -eu
+# A supervised service must not share stderr or stdin with console login.
+log=/run/pacha/NetworkManager.log
+touch "$log"
+chmod 600 "$log"
+exec </dev/null >>"$log" 2>&1
+
+while [ ! -S /run/dbus/system_bus_socket ]; do sleep 1; done
+exec /usr/local/libexec/pacha-network-manager --no-daemon

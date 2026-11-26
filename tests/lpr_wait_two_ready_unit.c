@@ -27,6 +27,8 @@ int lpr_thread_current_record(lpr_thread_record_t **out)
 void *lpr_memset(void *p, int c, size_t n) { return memset(p,c,n); }
 int64_t lpr_pacha_syscall4(uint64_t n,uint64_t a,uint64_t b,uint64_t c,uint64_t flags)
 { if(b) ((struct pacha_pollfd *)(uintptr_t)a)[0].revents=returned_events; if(two_ready && b>1)((struct pacha_pollfd *)(uintptr_t)a)[1].revents=PACHA_FD_EVENT_WRITABLE; assert(n==PACHA_FD_SYSCALL_WAIT_MANY); if(retained_mode){assert(retained_calls<8);retained_flags[retained_calls++]=flags;if(stale_once && flags==PACHA_FD_WAIT_SET_REUSE){stale_once=0;return PACHA_FD_WAIT_SET_INVALIDATED;}}else assert(flags==0); ++waits; if(c!=PACHA_FD_WAIT_FOREVER)now_ns+=c*1000000; return native_result; }
+int lpr_linux_input_fd_active(uint64_t fd) { (void)fd; return 0; }
+void lpr_input_mark_hangup(uint64_t fd) { (void)fd; assert(0); }
 int64_t lpr_pacha_syscall3(uint64_t n,uint64_t a,uint64_t b,uint64_t c)
 { (void)n;(void)a;(void)b;(void)c; return -1; }
 int64_t lpr_pacha_syscall2(uint64_t n,uint64_t a,uint64_t b)

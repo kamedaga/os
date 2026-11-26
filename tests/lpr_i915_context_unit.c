@@ -19,9 +19,9 @@ static int fail_aux, call_error, bad_reply;
 static uint32_t expected_count, expected_engines, expected_first;
 static gpud_i915_context_param_wire_t expected_params[64];
 static unsigned char expected_engine_data[256];
-static pacha_fd_t lpr_create_tty_wire_page(void **out)
+static pacha_fd_t lpr_create_drm_wire_page(void **out)
 { assert(!allocation); ++pages; *out=page; return 20; }
-static void lpr_destroy_tty_wire_page(pacha_fd_t fd,void *p)
+static void lpr_destroy_drm_wire_page(pacha_fd_t fd,void *p)
 { assert(fd==20 && p==page); ++frees; }
 static void *lpr_gpud_drm_payload(void *p) { return p; }
 static int lpr_drm_aux_create(uint64_t bytes,int reusable,pacha_fd_t *fd,void **out,uint64_t *size)

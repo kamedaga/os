@@ -36,6 +36,7 @@
 #define LPR_LINUX_SYS_SCHED_YIELD 24ull
 #define LPR_LINUX_SYS_MREMAP 25ull
 #define LPR_LINUX_SYS_MSYNC 26ull
+#define LPR_LINUX_SYS_MINCORE 27ull
 #define LPR_LINUX_SYS_MADVISE 28ull
 #define LPR_LINUX_SYS_DUP 32ull
 #define LPR_LINUX_SYS_DUP2 33ull
@@ -119,6 +120,7 @@
 #define LPR_LINUX_SYS_MKNOD 133ull
 #define LPR_LINUX_SYS_STATFS 137ull
 #define LPR_LINUX_SYS_FSTATFS 138ull
+#define LPR_LINUX_SYS_GETPRIORITY 140ull
 #define LPR_LINUX_SYS_SETPRIORITY 141ull
 #define LPR_LINUX_SYS_SCHED_SETPARAM 142ull
 #define LPR_LINUX_SYS_SCHED_GETPARAM 143ull
@@ -128,6 +130,8 @@
 #define LPR_LINUX_SYS_SCHED_GET_PRIORITY_MIN 147ull
 #define LPR_LINUX_SYS_MLOCK 149ull
 #define LPR_LINUX_SYS_MUNLOCK 150ull
+#define LPR_LINUX_SYS_MLOCKALL 151ull
+#define LPR_LINUX_SYS_MUNLOCKALL 152ull
 
 /* Extended attributes.  The rootfs image carries no xattr store, so these
  * report the same "filesystem does not support it" answer Linux gives for a
@@ -191,18 +195,21 @@
 #define LPR_LINUX_SYS_EVENTFD 284ull
 #define LPR_LINUX_SYS_TIMERFD_SETTIME 286ull
 #define LPR_LINUX_SYS_TIMERFD_GETTIME 287ull
+#define LPR_LINUX_SYS_ACCEPT4 288ull
 #define LPR_LINUX_SYS_SIGNALFD4 289ull
 #define LPR_LINUX_SYS_EVENTFD2 290ull
 #define LPR_LINUX_SYS_EPOLL_CREATE1 291ull
 #define LPR_LINUX_SYS_DUP3 292ull
 #define LPR_LINUX_SYS_PIPE2 293ull
 #define LPR_LINUX_SYS_INOTIFY_INIT1 294ull
+#define LPR_LINUX_SYS_PIDFD_OPEN 434ull
 #define LPR_LINUX_SYS_CLOSE_RANGE 436ull
 #define LPR_LINUX_SYS_RECVMMSG 299ull
 #define LPR_LINUX_SYS_PRLIMIT64 302ull
 #define LPR_LINUX_SYS_SYNCFS 306ull
 #define LPR_LINUX_SYS_SENDMMSG 307ull
 #define LPR_LINUX_SYS_KCMP 312ull
+#define LPR_LINUX_SYS_SECCOMP 317ull
 #define LPR_LINUX_SYS_GETRANDOM 318ull
 #define LPR_LINUX_SYS_MEMFD_CREATE 319ull
 #define LPR_LINUX_SYS_MEMBARRIER 324ull
@@ -222,3 +229,5 @@
 int64_t lpr_start(struct lpr_runtime_page *runtime);
 
 #endif
+
+#define LPR_LINUX_SYS_MOUNT 165ull

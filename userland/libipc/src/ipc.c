@@ -73,10 +73,13 @@ int pacha_ipc_reply(pacha_fd_t reply_fd, const struct pacha_ipc_msg *msg) {
 }
 
 pacha_fd_t pacha_process_create(uint64_t rights, uint32_t flags,
-    const struct pacha_process_fd_grant *grants, uint64_t count) {
+    const struct pacha_process_fd_grant *grants, uint64_t count,
+    const struct pacha_process_pkru_gate *gate) {
     if (count > PACHA_PROCESS_CREATE_MAX_GRANTS || (count && !grants)) return -1;
-    return pacha_fd_result(pacha_syscall5(PACHA_PROCESS_SYSCALL_CREATE,
-        0, rights, flags, (uint64_t)(uintptr_t)grants, count));
+    const uint64_t process_flags = gate ? PACHA_PROCESS_FLAG_SYSCALL_PKRU_GATE : 0;
+    const uint64_t gate_word = gate ? ((uint64_t)gate->value << 32) | gate->mask : 0;
+    return pacha_fd_result(pacha_syscall6(PACHA_PROCESS_SYSCALL_CREATE,
+        process_flags, rights, flags, (uint64_t)(uintptr_t)grants, count, gate_word));
 }
 
 pacha_fd_t pacha_process_clone(uint64_t rights, uint32_t flags) {
@@ -216,21 +219,23 @@ static long pacha_fd_ready_count(const struct pacha_pollfd *fds, uint64_t count)
 static int pacha_fd_wait_same(const struct pacha_fd_wait_retained *retained,
     const struct pacha_pollfd *fds, uint64_t count) {
     if (!retained->valid || retained->count != count) return 0;
+    const struct pacha_fd_wait_retained_item *items = retained->large ? *retained->large : retained->items;
     for (uint64_t i = 0; i < count; ++i)
-        if (retained->items[i].fd != fds[i].fd ||
-            retained->items[i].events != fds[i].events ||
-            retained->items[i].min_write_bytes != fds[i].min_write_bytes)
+        if (items[i].fd != fds[i].fd ||
+            items[i].events != fds[i].events ||
+            items[i].min_write_bytes != fds[i].min_write_bytes)
             return 0;
     return 1;
 }
 
 static void pacha_fd_wait_remember(struct pacha_fd_wait_retained *retained,
     const struct pacha_pollfd *fds, uint64_t count) {
+    struct pacha_fd_wait_retained_item *items = retained->large ? *retained->large : retained->items;
     retained->count = count;
     for (uint64_t i = 0; i < count; ++i) {
-        retained->items[i].fd = fds[i].fd;
-        retained->items[i].events = fds[i].events;
-        retained->items[i].min_write_bytes = fds[i].min_write_bytes;
+        items[i].fd = fds[i].fd;
+        items[i].events = fds[i].events;
+        items[i].min_write_bytes = fds[i].min_write_bytes;
     }
     retained->valid = 1;
 }
@@ -278,25 +283,23 @@ long pacha_fd_wait_many(struct pacha_pollfd *fds, uint64_t count, uint64_t timeo
 long pacha_fd_wait_many_retained(struct pacha_fd_wait_retained *retained,
     struct pacha_pollfd *fds, uint64_t count, uint64_t timeout_ticks) {
     if (!retained || !fds || !count || count > SIZE_MAX / sizeof(*fds)) return PACHA_ERR_INVALID;
-    if (count > PACHA_FD_WAIT_RETAINED_MAX_FDS)
+    if (count > (retained->large ? PACHA_PERSISTENT_POLL_MAX_FDS : PACHA_FD_WAIT_RETAINED_MAX_FDS))
         return pacha_fd_wait_many_batched(fds, count, timeout_ticks);
     return pacha_fd_wait_many_impl(retained, fds, count, timeout_ticks);
 }
 
 int pacha_service_wait_init(struct pacha_service_wait_set *set, pacha_fd_t endpoint_fd) {
     if (set == NULL || endpoint_fd < 16) return -1;
-    memset(set, 0, sizeof(*set));
     set->count = 1;
-    set->fds[0].fd = endpoint_fd;
-    set->fds[0].events = PACHA_FD_EVENT_READABLE;
+    set->fds[0] = (struct pacha_pollfd){.fd = endpoint_fd,
+        .events = PACHA_FD_EVENT_READABLE};
     return 0;
 }
 
 int pacha_service_wait_add(struct pacha_service_wait_set *set, pacha_fd_t fd, uint32_t events) {
     if (set == NULL || fd < 16 || events == 0 || set->count >= PACHA_SERVICE_WAIT_MAX_FDS)
         return -1;
-    set->fds[set->count].fd = fd;
-    set->fds[set->count].events = events;
+    set->fds[set->count] = (struct pacha_pollfd){.fd = fd, .events = events};
     set->count++;
     return 0;
 }

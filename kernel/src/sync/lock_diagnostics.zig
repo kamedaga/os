@@ -52,10 +52,14 @@ pub fn beforeAcquire(record: *Record, key: order.Key) void {
     }
 }
 
+// Host tests observe successful acquisitions, including locks released before
+// the resident read. Inspecting the held chain alone would miss a transient V.
+pub var test_acquired: if (builtin.is_test) ?*const fn(order.Key) void else void = if (builtin.is_test) null else {};
 pub fn acquired(record: *Record, key: order.Key) void {
     if (comptime enabled) {
         assertInterruptsDisabled();
         cpus[currentCpu()].acquired(record, key) catch |err| failure(err);
+        if (comptime builtin.is_test) if (test_acquired) |observe| observe(key);
     }
 }
 
@@ -142,6 +146,7 @@ pub fn acquiredTry(record: *Record, key: order.Key) void {
     if (comptime enabled) {
         assertInterruptsDisabled();
         cpus[currentCpu()].acquiredMode(record, key, .try_once) catch |err| failure(err);
+        if (comptime builtin.is_test) if (test_acquired) |observe| observe(key);
     }
 }
 
@@ -216,4 +221,30 @@ pub fn assertKernelStateHeld() void {
 pub fn testCpuIndex() usize {
     if (!builtin.is_test or !enabled) @compileError("diagnostic host CPU only");
     return currentCpu();
+}
+
+
+// A captured hold proves continuity, not merely that the same lock happens to
+// be held now. It is diagnostic-only and does not pin any PA or VM contents.
+pub const Hold = if (enabled) struct {
+    record: ?*Record = null,
+    serial: u64 = 0,
+    pub fn assertCurrent(self: @This()) void {
+        const record = self.record orelse return;
+        cpus[currentCpu()].validateHold(record, self.serial) catch |err| failure(err);
+    }
+} else struct { pub fn assertCurrent(_: @This()) void {} };
+pub fn captureHold(record: *Record) Hold {
+    if (comptime enabled) {
+        assertOwned(record);
+        return .{ .record = record, .serial = record.hold_serial };
+    }
+    return .{};
+}
+pub fn isOwned(record: *Record) bool {
+    if (comptime enabled) {
+        cpus[currentCpu()].assertOwned(record) catch return false;
+        return true;
+    }
+    return false;
 }

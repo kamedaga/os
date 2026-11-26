@@ -17,12 +17,12 @@ typedef int64_t pacha_fd_t;
 #define lpr_memset memset
 static unsigned char page[4096];static void *allocation;
 static unsigned pages,frees,calls;static int fail_aux,transport_error,driver_error,bad_reply;
-static pacha_fd_t lpr_create_tty_wire_page(void **out) {*out=page;++pages;return 20;}
-static void lpr_destroy_tty_wire_page(pacha_fd_t fd,void *p) {assert(fd==20 && p==page);++frees;}
+static pacha_fd_t lpr_create_drm_wire_page(void **out) {*out=page;++pages;return 20;}
+static void lpr_destroy_drm_wire_page(pacha_fd_t fd,void *p) {assert(fd==20 && p==page);++frees;}
 static void *lpr_gpud_drm_payload(void *p) {return p;}
 static int lpr_drm_aux_create(uint64_t bytes,int reusable,pacha_fd_t *fd,void **out,uint64_t *size)
 {
-    assert(!reusable && bytes==96 && !allocation);
+    assert(reusable && bytes==96 && !allocation);
     if(fail_aux) return -12;
     allocation=malloc(bytes);assert(allocation);*fd=21;*out=allocation;*size=bytes;return 0;
 }

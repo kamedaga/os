@@ -363,6 +363,13 @@ static int add_fb(struct kobox_linux_drm_file *file,
     return 0;
 }
 
+static unsigned close_fb_calls;
+static int close_fb(struct kobox_linux_drm_file *file, uint32_t fb_id) {
+    assert(file);
+    ++close_fb_calls;
+    return fb_id == 29 ? 0 : -ENOENT;
+}
+
 static int remove_fb(struct kobox_linux_drm_file *file, uint32_t fb_id) {
     assert(file && fb_id == 29);
     return 0;
@@ -937,6 +944,7 @@ void *ph_image_lookup(void *image, const char *name) {
         .dirty_fb = dirty_fb,
         .create_dumb = create_dumb,
         .add_fb = add_fb,
+        .close_fb = close_fb,
         .remove_fb = remove_fb,
         .destroy_dumb = destroy_dumb,
         .set_property = set_property,
@@ -1044,6 +1052,8 @@ void *ph_image_lookup(void *image, const char *name) {
         memcpy(&symbol, &api.create_dumb, sizeof(symbol));
     if (!strcmp(name, "kobox_linux_drm_add_fb"))
         memcpy(&symbol, &api.add_fb, sizeof(symbol));
+    if (!strcmp(name, "kobox_linux_drm_close_fb"))
+        memcpy(&symbol, &api.close_fb, sizeof(symbol));
     if (!strcmp(name, "kobox_linux_drm_remove_fb"))
         memcpy(&symbol, &api.remove_fb, sizeof(symbol));
     if (!strcmp(name, "kobox_linux_drm_destroy_dumb"))
@@ -1174,17 +1184,26 @@ long pacha_syscall2(uint64_t number, uint64_t a0, uint64_t a1) {
     return 0;
 }
 
+static uint64_t doorbell_value;
+static unsigned doorbell_reads;
+
 long pacha_syscall3(uint64_t number, uint64_t a0, uint64_t a1, uint64_t a2) {
     if (number == PACHA_FD_SYSCALL_EVENTFD_CREATE) {
         assert(!a0 && a1 && !a2);
+        doorbell_value = 0;
         return 17;
     }
     if (number == PACHA_FD_SYSCALL_READ) {
         assert(a0 == 17 && a1 && a2 == sizeof(uint64_t));
-        return PACHA_SYSCALL_ERR_NOT_READY;
+        ++doorbell_reads;
+        if (!doorbell_value) return PACHA_SYSCALL_ERR_NOT_READY;
+        *(uint64_t *)(uintptr_t)a1 = doorbell_value;
+        doorbell_value = 0;
+        return (long)a2;
     }
     assert(number == PACHA_FD_SYSCALL_WRITE);
     assert(a0 == 17 && a1 && a2 == sizeof(uint64_t));
+    doorbell_value += *(uint64_t *)(uintptr_t)a1;
     return (long)a2;
 }
 
@@ -1854,6 +1873,7 @@ static void display_execution(void) {
     const struct kobox_drm_query_api api = {
         .create_dumb = create_dumb,
         .add_fb = add_fb,
+        .close_fb = close_fb,
         .remove_fb = remove_fb,
         .object_properties = object_properties,
         .get_crtc = get_crtc,
@@ -2064,6 +2084,60 @@ static void display_execution(void) {
         completion_size);
     assert(!gpud_drm_ioctl_reply(&request, &translation, 45, reply,
         reply_size, output, sizeof(output)));
+
+    uint32_t close_args[2] = {framebuffer.fb_id, 0};
+    request.request = GPUD_DRM_IOCTL_MODE_CLOSEFB;
+    request.arg_size = request.data_size = sizeof(close_args);
+    memcpy(request.data, close_args, sizeof(close_args));
+    assert(!gpud_drm_ioctl_encode(&translation, &binding, &request, 0));
+    assert(!kobox_drm_query_prepare(&query, binding.generation,
+        binding.session_id, KB2_GPU_QUEUE_DISPLAY, translation.command,
+        translation.command_size, &region));
+    uint32_t close_inline;
+    memcpy(&close_inline, translation.command +
+        KB2_GPU_COMMAND_HEADER_INLINE_OFFSET_OFFSET, sizeof(close_inline));
+    /* Reject a stale epoch and nonzero canonical padding before dispatch. */
+    translation.command[close_inline] = 2;
+    assert(kobox_drm_query_prepare(&query, binding.generation,
+        binding.session_id, KB2_GPU_QUEUE_DISPLAY, translation.command,
+        translation.command_size, &region) == -EPROTO);
+    translation.command[close_inline] = 1;
+    translation.command[close_inline + 12] = 1;
+    assert(kobox_drm_query_prepare(&query, binding.generation,
+        binding.session_id, KB2_GPU_QUEUE_DISPLAY, translation.command,
+        translation.command_size, &region) == -EPROTO);
+    translation.command[close_inline + 12] = 0;
+    assert(!kobox_drm_query_prepare(&query, binding.generation,
+        binding.session_id, KB2_GPU_QUEUE_DISPLAY, translation.command,
+        translation.command_size, &region));
+    unsigned closes_before = close_fb_calls;
+    assert(!kobox_drm_query_execute(&query, &api, (void *)&calls,
+        output, sizeof(output), NULL, 0, completion, sizeof(completion),
+        &completion_size));
+    assert(close_fb_calls == closes_before + 1);
+    envelope.payload_length = completion_size;
+    reply_size = KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE + completion_size;
+    assert(!kb2_protocol_message_envelope_encode(reply, reply_size, &envelope));
+    memcpy(reply + KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE, completion, completion_size);
+    assert(!gpud_drm_ioctl_reply(&request, &translation, 45, reply,
+        reply_size, output, sizeof(output)));
+
+    close_args[0] = UINT32_MAX;
+    memcpy(request.data, close_args, sizeof(close_args));
+    assert(!gpud_drm_ioctl_encode(&translation, &binding, &request, 0));
+    assert(!kobox_drm_query_prepare(&query, binding.generation,
+        binding.session_id, KB2_GPU_QUEUE_DISPLAY, translation.command,
+        translation.command_size, &region));
+    assert(!kobox_drm_query_execute(&query, &api, (void *)&calls,
+        output, sizeof(output), NULL, 0, completion, sizeof(completion),
+        &completion_size));
+    envelope.payload_length = completion_size;
+    reply_size = KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE + completion_size;
+    assert(!kb2_protocol_message_envelope_encode(reply, reply_size, &envelope));
+    memcpy(reply + KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE, completion, completion_size);
+    assert(gpud_drm_ioctl_reply(&request, &translation, 45, reply,
+        reply_size, output, sizeof(output)) == -ENOENT);
+    puts("CLOSEFB dedicated callback/completion, missing ID, epoch and padding PASS");
 
     gpud_drm_mode_map_dumb_t map = {.handle = create.handle};
     request = (gpud_drm_ioctl_request_t) {
@@ -2277,10 +2351,15 @@ static void native_fence_events(unsigned int order) {
      * in order 0) and a temporarily missing posted event buffer. */
     fence_taken = 0;
     fence_results = 2 * batch;
+    unsigned reads_before = doorbell_reads;
     assert(!queue.event_host.notify_fences(queue.event_host.context));
     assert(!queue.event_host.notify_fences(queue.event_host.context));
     assert(service.next(service.context) == PH_LIFECYCLE_SERVICE_IDLE);
     assert(atomic_load(&queue.fence_pending) && !fence_taken);
+    assert(doorbell_reads == reads_before && doorbell_value);
+    assert(service.consume_wake && !service.consume_wake(service.context));
+    assert(doorbell_reads == reads_before + 1 && !doorbell_value);
+    assert(atomic_load(&queue.fence_pending));
     if (order) {
         assert(teardown_session(&service, &frontend, 4, render, 0) == render);
         assert(sessions.occupied == 1 && mock_closes == closes_before + 1);
@@ -2420,6 +2499,12 @@ static void native_cpu_sync_case(void) {
     puts("DMA-BUF CPU SYNC native queue: private snapshot, flags, errno and no file session PASS");
 }
 
+static unsigned queue_fences;
+static void count_queue_fence(void) {
+    ++queue_fences;
+    kb2_vq_x86_64_atomics.fence();
+}
+
 static void native_queue_case(unsigned int defect) {
     struct ph_gpu_queue queue = {0};
     struct gpud_gpu_sessions sessions = {0};
@@ -2432,8 +2517,10 @@ static void native_queue_case(unsigned int defect) {
     assert(
         !ph_gpu_channel_bind(&frontend, queue_vmo, 9, 27, KB2_VQ_DRIVER, &kb2_vq_x86_64_atomics));
     assert(!ph_gpu_sessions_init(&sessions, 9, 2));
+    kb2_vq_atomic_ops_t ops = kb2_vq_x86_64_atomics;
+    ops.fence = count_queue_fence;
     assert(!ph_gpu_queue_init_profile(&queue, &sessions, 7, 27, queue_profile,
-        &kb2_vq_x86_64_atomics, &service));
+        &ops, &service));
     assert(service.next(service.context) == PH_LIFECYCLE_SERVICE_IDLE);
     struct ph_ipc_packet packet = {
         .operation = PH_GPU_QUEUE_BIND,
@@ -2455,6 +2542,9 @@ static void native_queue_case(unsigned int defect) {
         return;
     }
     assert(result == PH_LIFECYCLE_SERVICE_IDLE && mapped == 1);
+    const unsigned armed_fences = queue_fences;
+    assert(service.next(service.context) == PH_LIFECYCLE_SERVICE_IDLE);
+    assert(queue_fences == armed_fences);
     /* Open through the control queue, not a preinstalled session fixture. */
     unsigned char *control = queue_vmo + GPUD_GPU_CONTROL_REQUEST_OFFSET;
     size_t control_size = KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE + KB2_GPU_SESSION_OPEN_REQUEST_SIZE;
@@ -2611,7 +2701,12 @@ static void native_queue_case(unsigned int defect) {
             memset(queue_vmo + GPUD_GPU_AUX_OFFSET, 0xcc, request.aux_size);
         assert(!service.dispatch(service.context, &calls) && calls == before + 1);
         struct ph_ipc ipc = {.generation = 9};
+        const size_t extent = queue.service.query.plan.output_size;
+        if (extent < GPUD_GPU_CHANNEL_PAGE)
+            queue_vmo[GPUD_GPU_OUTPUT_OFFSET + extent] = 0xa5;
         assert(service.complete(service.context, &ipc) == (defect == 4 ? -ENODEV : 0));
+        if (extent < GPUD_GPU_CHANNEL_PAGE)
+            assert(queue_vmo[GPUD_GPU_OUTPUT_OFFSET + extent] == 0xa5);
         assert(!service.release(service.context) && !unmapped && mapped == 1);
         assert(!aux_unmapped); /* Published requests relinquish ownership, not reusable backing. */
         assert(sends == correlation && sent.operation == PH_GPU_QUEUE_NOTIFY &&
@@ -3971,7 +4066,50 @@ static void attachment_failure_roundtrip(void){
  puts("native export headroom/one retry and resource-error pin rollback/typed nonterminal reply PASS");
 }
 
+static int atomic_modeset_mock(struct kobox_linux_drm_file *file, uint32_t flags,
+    const struct kobox_linux_drm_atomic_object *objects, size_t count,
+    const struct kobox_linux_drm_atomic_property *properties,
+    size_t property_count, uint64_t token) {
+    assert(file && flags == GPUD_DRM_MODE_ATOMIC_TEST_ONLY && !token);
+    assert(count == 42 && property_count == count);
+    for (size_t i = 0; i < count; ++i) {
+        assert(objects[i].object_id == 100 + i && objects[i].first_property == i);
+        assert(objects[i].property_count == 1 && properties[i].property_id == 20);
+    }
+    return 0;
+}
+
+static void intel_atomic_modeset_roundtrip(void) {
+    const struct gpud_drm_binding binding = {.generation = 7,
+        .frontend_handle = 51, .session_id = 103, .profile_kind = KB2_GPU_PROFILE_I915};
+    gpud_drm_mode_atomic_wire_t wire = {.flags = GPUD_DRM_MODE_ATOMIC_TEST_ONLY,
+        .count_objs = 42, .total_props = 42};
+    for (uint32_t i = 0; i < wire.count_objs; ++i) {
+        wire.objects[i] = 100 + i;
+        wire.object_prop_counts[i] = 1;
+        wire.props[i] = 20;
+    }
+    gpud_drm_ioctl_request_t request = {.handle = 51, .request = GPUD_DRM_IOCTL_MODE_ATOMIC,
+        .arg_size = 56, .data_size = sizeof(wire)};
+    memcpy(request.data, &wire, sizeof(wire));
+    struct gpud_drm_translation translation;
+    assert(!gpud_drm_ioctl_encode(&translation, &binding, &request, 1));
+    struct kobox_drm_query query;
+    assert(!kobox_drm_query_prepare_profile(&query, 7, 103, KB2_GPU_PROFILE_I915,
+        KB2_GPU_QUEUE_DISPLAY, translation.command, translation.command_size, &translation.region));
+    const struct kobox_drm_query_api api = {.atomic = atomic_modeset_mock};
+    unsigned char output[128], completion[4096];
+    size_t completion_size = 0;
+    assert(!kobox_drm_query_execute(&query, &api, (void *)&calls,
+        output, sizeof(output), translation.staged_input, translation.staged_input_size,
+        completion, sizeof(completion), &completion_size));
+    kb2_gpu_inline_completion_t result;
+    assert(!kb2_gpu_inline_completion_decode(completion, completion_size, 103, &result));
+    assert(result.status == KB2_GPU_STATUS_OK);
+}
+
 int main(void) {
+    intel_atomic_modeset_roundtrip();
  attachment_failure_roundtrip();
  create_ext_roundtrip();
     syncobj_file_query_roundtrip();

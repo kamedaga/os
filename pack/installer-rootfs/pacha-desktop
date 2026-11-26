@@ -41,6 +41,7 @@ unset GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE \
 # Diagnostics may retain the server log on the installed NVMe across reboot.
 # Defer hardware cursor updates to the main loop so synchronous GPU calls
 # do not hold up the input thread on high-rate mice.
+/usr/bin/pacha-desktop-power || echo "Power services failed to start; see /run/pacha." >&2
 exec /usr/bin/startx /root/.xinitrc -- :0 -nosilk -nolisten tcp \
     -logfile "${PACHA_XORG_LOG:-/run/pacha/Xorg.0.log}" \
     -verbose "${PACHA_XORG_VERBOSE:-0}"

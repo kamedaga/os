@@ -28,6 +28,7 @@ SEEDS = (
     "apk-tools", "xorg-server", "xinit", "xf86-input-libinput",
     "xfce4-session", "xfwm4", "xfdesktop", "xfce4-panel",
     "xfce4-settings", "xfce4-terminal", "gtk+3.0-demo",
+    "xfce4-power-manager", "upower",
     "xrandr", "font-dejavu", "dbus-x11",
     # Japanese glyph fallback is a runtime resource, not an ELF dependency.
     "font-ipaex",

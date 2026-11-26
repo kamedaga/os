@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <kobox2/filesystem.h>
 
+int filed_client_sync_root(pacha_fd_t endpoint);
+
 /* One immutable request VMO per control call. Queue sessions use the same raw
  * codec; this helper is also used before a queue can be negotiated. */
 int filed_client_call(pacha_fd_t endpoint, const kb2_fs_request_t *request,

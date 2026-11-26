@@ -83,6 +83,16 @@ pub const UserAddressSpace = struct {
     thread_identity_vmo: types.NativeVmoRef = .{},
     thread_identity_reference: types.references.Node = .{},
     thread_identity_cookie: u64 = 0,
+    // SYSCALL admission for every thread of the owning process. Kept here,
+    // not per thread, because each thread pins this body as identity_space
+    // at allocation: no thread-creation path can forget to copy it and fail
+    // open, and entry reads it from the CPU pin without a directory lookup.
+    // Written only while no thread of the owner can run in user mode:
+    // buildEmptyUserAddressSpace (before the process is published) and the
+    // exec commit (all siblings stopped, the caller is in the kernel).
+    // Every fresh owner goes through buildEmptyUserAddressSpace, so a reused
+    // slot never keeps a previous owner's gate.
+    syscall_pkru_gate: @import("../syscall_pkru_gate.zig").Gate = .none,
     // This object is address-stable: its page tables contain physical
     // pointers to its inline PML4.  Keep the lock with that lifetime
     // and never reset or copy it as address-space contents are recycled.
@@ -110,8 +120,17 @@ pub const UserAddressSpace = struct {
         return self.pt_store.descriptor(slot).?;
     }
 
-    pub fn ptPage(self: anytype, slot: usize) if (@typeInfo(@TypeOf(self)).pointer.is_const) *align(4096) const pt_storage.PtPage else pt_storage.PtPointer {
+    pub fn readPtPage(self: *const UserAddressSpace, slot: usize) *align(4096) const pt_storage.PtPage {
         return self.ptDescriptor(slot).page.?;
+    }
+
+    // Raw mutations require the AS lock. A borrow that can change a PFN
+    // must end before an alias walk, which may rebuild the bounds. Normal
+    // leaf publication uses writeUserPteAt to maintain them in place.
+    pub fn ptPage(self: anytype, slot: usize) if (@typeInfo(@TypeOf(self)).pointer.is_const) *align(4096) const pt_storage.PtPage else pt_storage.PtPointer {
+        const descriptor = self.ptDescriptor(slot);
+        if (comptime !@typeInfo(@TypeOf(self)).pointer.is_const) descriptor.physical_bounds = .{};
+        return descriptor.page.?;
     }
 
     pub fn ptPml4Index(self: anytype, slot: usize) if (@typeInfo(@TypeOf(self)).pointer.is_const) *const u16 else *u16 {
@@ -173,6 +192,10 @@ pub fn initializeUserAddressSpaceStorage(space: *UserAddressSpace) void {
     space.thread_identity_vmo = .{};
     space.thread_identity_reference = .{};
     space.thread_identity_cookie = 0;
+    // Storage is `undefined`-allocated, so the field default never applies.
+    // Not cleared in reset: teardown resets while a stopping sibling may
+    // still be checked at entry, and every builder assigns it explicitly.
+    space.syscall_pkru_gate = .none;
     space.reservations = .{};
     space.reservation_draft = .{};
     resetUserAddressSpaceStorage(space);
@@ -318,6 +341,13 @@ pub const UserAddressSpaceTable = struct {
         defer self.unlockDirectory(flags);
         std.debug.assert(space.borrowers != 0);
         space.borrowers -= 1;
+    }
+
+    pub fn testBorrowerCount(self: *UserAddressSpaceTable, index: usize) usize {
+        comptime std.debug.assert(builtin.is_test);
+        const flags = self.lockDirectory();
+        defer self.unlockDirectory(flags);
+        return (self.getLocked(index) orelse return 0).borrowers;
     }
 
     /// K and A exclude lifecycle writers. Keep the directory entry until all
@@ -739,6 +769,8 @@ test "MMIO overlay fresh AS initialization does not depend on zero BSS" {
     try std.testing.expect(!space.retiring);
     try std.testing.expect(space.retired_next == null);
     try std.testing.expectEqual(@as(u64, 0), space.reservations.live);
+    // 0xa5 residue would be an enabled gate denying the first SYSCALL.
+    try std.testing.expect(!space.syscall_pkru_gate.enabled());
 }
 
 test "IPC endpoint AS live pin delays retirement across two host threads" {

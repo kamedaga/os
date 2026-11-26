@@ -34,7 +34,9 @@ struct inputd_source_page {
     uint32_t source_kind;
     uint16_t pci_segment;
     uint8_t pci_bus, pci_device, pci_function;
-    uint8_t reserved[7];
+    uint8_t reserved;
+    uint16_t device_info_bytes;
+    uint8_t padding[4];
     unsigned char payload[];
 };
 

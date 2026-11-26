@@ -6,12 +6,14 @@
 #include <filed_client/module_image.h>
 #include <kobox2/closure.h>
 #include <kobox2/pci_function_layout.h>
+#include <kobox2/acpi_power_layout.h>
 #include <kobox2/platform_device_layout.h>
 #include <kobox2/resource_grant.h>
 #include <kobox2/sha256.h>
 #include <pacha/capsule.h>
 #include <pacha/ipc.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,13 +26,20 @@ static const char *package_root(uint32_t kind) {
     return NULL;
 }
 
+/* Owner-side package selection, independent of USB startup messages. */
+enum { PACKAGE_ACPI_POWER = 0x100 };
+static int is_platform(const struct usbd_package *package) {
+    return package->kind == USBD_KIND_PS2 || package->kind == PACKAGE_ACPI_POWER;
+}
+static const uint8_t power_schema[32] = KB2_ACPI_POWER_SCHEMA_SHA256_BYTES;
 static const uint8_t device_schema[32] = KB2_PCI_FUNCTION_SCHEMA_SHA256_BYTES;
 static const uint8_t platform_schema[32] = KB2_PLATFORM_DEVICE_SCHEMA_SHA256_BYTES;
 static const uint8_t *package_schema(const struct usbd_package *package) {
+    if (package->kind == PACKAGE_ACPI_POWER) return power_schema;
     return package->kind == USBD_KIND_PS2 ? platform_schema : device_schema;
 }
 static uint64_t package_native_rights(const struct usbd_package *package) {
-    return package->kind == USBD_KIND_PS2 ? PH_PLATFORM_CONTROLLER_RIGHTS : PH_DEVICE_FUNCTION_RIGHTS;
+    return is_platform(package) ? PH_PLATFORM_CONTROLLER_RIGHTS : PH_DEVICE_FUNCTION_RIGHTS;
 }
 
 static int make_blob(const void *bytes, size_t size, struct ph_bootstrap_item *item) {
@@ -95,19 +104,21 @@ static int load_manifest(pacha_fd_t filed_fd, struct usbd_package *package,
     package->artifact_count = kb2_closure_manifest_artifact_count(&package->decoded);
     if (package->artifact_count < 2 ||
         package->artifact_count > USBD_PACKAGE_MAX_ARTIFACTS ||
-        kb2_closure_manifest_resource_count(&package->decoded) != 1 ||
-        kb2_closure_manifest_binding_count(&package->decoded) != package->artifact_count)
+        kb2_closure_manifest_resource_count(&package->decoded) != (package->i2c_fd ? 2u : 1u) ||
+        kb2_closure_manifest_binding_count(&package->decoded) != package->artifact_count * (package->i2c_fd ? 2u : 1u))
         return -22;
-    kb2_closure_manifest_resource_t resource;
-    if (kb2_closure_manifest_resource(&package->decoded, 0, &resource) != KB2_PROTOCOL_OK ||
-        resource.slot_id != 1 || resource.type != KB2_CLOSURE_RESOURCE_DEVICE ||
-        resource.minimum_count != 1 || resource.maximum_count != 1 ||
-        resource.required_rights != KB2_PCI_FUNCTION_REQUIRED_RIGHTS ||
-        resource.maximum_rights != KB2_PCI_FUNCTION_REQUIRED_RIGHTS ||
-        resource.flags != (KB2_CLOSURE_RESOURCE_FLAG_REQUIRED |
-                           KB2_CLOSURE_RESOURCE_FLAG_SHARED) ||
-        memcmp(resource.interface_schema_digest, package_schema(package), 32))
-        return -22;
+    for (size_t i = 0; i < kb2_closure_manifest_resource_count(&package->decoded); ++i) {
+        kb2_closure_manifest_resource_t resource;
+        if (kb2_closure_manifest_resource(&package->decoded, i, &resource) != KB2_PROTOCOL_OK ||
+            resource.slot_id != i + 1 || resource.type != KB2_CLOSURE_RESOURCE_DEVICE ||
+            resource.minimum_count != 1 || resource.maximum_count != 1 ||
+            resource.required_rights != KB2_PCI_FUNCTION_REQUIRED_RIGHTS ||
+            resource.maximum_rights != KB2_PCI_FUNCTION_REQUIRED_RIGHTS ||
+            resource.flags != (KB2_CLOSURE_RESOURCE_FLAG_REQUIRED |
+                               KB2_CLOSURE_RESOURCE_FLAG_SHARED) ||
+            memcmp(resource.interface_schema_digest, i ? device_schema : package_schema(package), 32))
+            return -22;
+    }
     return 0;
 }
 
@@ -128,15 +139,41 @@ int usbd_package_open(struct usbd_package *package, pacha_fd_t filed_fd, pacha_f
     return usbd_package_open_root(package, filed_fd, device_fd, package_root(kind));
 }
 
+int usbd_package_open_power(struct usbd_package *package, pacha_fd_t filed_fd, pacha_fd_t device_fd) {
+    if (!package || package->device_fd) return -22;
+    package->kind = PACKAGE_ACPI_POWER;
+    return usbd_package_open_root(package, filed_fd, device_fd, "/srv/kobox2/acpi-power");
+}
+
+int usbd_package_open_touchpad(struct usbd_package *package, pacha_fd_t filed,
+    pacha_fd_t ec, pacha_fd_t i2c)
+{
+    if (!package || package->device_fd || i2c < 16) return -EINVAL;
+    struct pacha_capsule_info info = {0};
+    int error = pacha_capsule_query(i2c, &info);
+    if (error) return error;
+    const uint64_t rights = PH_DEVICE_FUNCTION_RIGHTS | PACHA_FD_RIGHT_TRANSFER;
+    if (info.kind != PACHA_CAPSULE_KIND_DEVICE || !info.device ||
+        (info.rights & rights) != rights || !(info.flags & PACHA_CAPSULE_DMA_TRANSLATED) ||
+        (info.flags & PACHA_CAPSULE_DMA_QUARANTINED)) return -EACCES;
+    package->kind = PACKAGE_ACPI_POWER;
+    package->i2c_fd = i2c;
+    package->device = (struct ph_device_authority){
+        .object_id = 2, .native_device = info.device, .slot_id = 2, .node_id = 1};
+    return usbd_package_open_root(package, filed, ec, "/srv/kobox2/i2c-touchpad");
+}
+
 int usbd_package_open_root(struct usbd_package *package, pacha_fd_t filed_fd,
     pacha_fd_t device_fd, const char *root) {
     if (!package || !root || package->device_fd || filed_fd < 16 || device_fd < 16)
         return -22;
     struct pacha_capsule_info info = {0};
     int error = pacha_capsule_query(device_fd, &info);
-    const int platform = package->kind == USBD_KIND_PS2;
+    const int platform = is_platform(package);
     const uint64_t device_rights = package_native_rights(package) | PACHA_FD_RIGHT_TRANSFER;
     if (error || info.kind != (platform ? PACHA_CAPSULE_KIND_PLATFORM_DEVICE : PACHA_CAPSULE_KIND_DEVICE) ||
+        (package->kind == PACKAGE_ACPI_POWER && (info.index != PACHA_PLATFORM_DEVICE_ACPI_EC ||
+            !(info.flags & PACHA_PLATFORM_ECDT))) ||
         (info.rights & device_rights) != device_rights || !info.device ||
         (!platform && (!(info.flags & PACHA_CAPSULE_DMA_TRANSLATED) ||
         (info.flags & PACHA_CAPSULE_DMA_QUARANTINED))))
@@ -204,17 +241,22 @@ int usbd_package_bind(struct usbd_package *package, uint64_t generation) {
     package->identity.generation = generation;
     package->device.generation = generation;
     package->platform.generation = generation;
-    kb2_resource_grant_slot_source_t slot = {.slot_id = 1,
-        .resource_type = KB2_CLOSURE_RESOURCE_DEVICE,
-        .state = KB2_RESOURCE_GRANT_SLOT_PRESENT};
-    memcpy(slot.interface_schema_digest, package_schema(package), 32);
-    kb2_resource_grant_object_source_t object = {.slot_id = 1, .object_id = 1,
-        .granted_rights = KB2_PCI_FUNCTION_REQUIRED_RIGHTS};
-    kb2_resource_grant_handle_binding_t handle = {.object_id = 1,
-        .role = KB2_PCI_FUNCTION_NATIVE_HANDLE_ROLE_DEVICE, .transfer_handle_index = 0};
-    kb2_resource_grant_source_t source = {.generation = generation, .slots = &slot,
-        .slot_count = 1, .objects = &object, .object_count = 1,
-        .handle_bindings = &handle, .handle_binding_count = 1};
+    const unsigned count = package->i2c_fd ? 2 : 1;
+    kb2_resource_grant_slot_source_t slots[2] = {0};
+    kb2_resource_grant_object_source_t objects[2] = {0};
+    kb2_resource_grant_handle_binding_t handles[2] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        slots[i] = (kb2_resource_grant_slot_source_t){.slot_id = i + 1,
+            .resource_type = KB2_CLOSURE_RESOURCE_DEVICE, .state = KB2_RESOURCE_GRANT_SLOT_PRESENT};
+        memcpy(slots[i].interface_schema_digest, i ? device_schema : package_schema(package), 32);
+        objects[i] = (kb2_resource_grant_object_source_t){.slot_id = i + 1, .object_id = i + 1,
+            .granted_rights = KB2_PCI_FUNCTION_REQUIRED_RIGHTS};
+        handles[i] = (kb2_resource_grant_handle_binding_t){.object_id = i + 1,
+            .role = KB2_PCI_FUNCTION_NATIVE_HANDLE_ROLE_DEVICE, .transfer_handle_index = i};
+    }
+    kb2_resource_grant_source_t source = {.generation = generation, .slots = slots,
+        .slot_count = count, .objects = objects, .object_count = count,
+        .handle_bindings = handles, .handle_binding_count = count};
     memcpy(source.closure_manifest_digest, package->identity.manifest_digest, 32);
     if (kb2_resource_grant_encode(package->grant, sizeof(package->grant),
             &package->grant_size, &source) != KB2_PROTOCOL_OK)
@@ -226,6 +268,10 @@ int usbd_package_bind(struct usbd_package *package, uint64_t generation) {
     package->items[package->artifact_count + 2] = (struct ph_bootstrap_item){
         .capability = {.fd = (uint64_t)package->device_fd,
             .rights = package_native_rights(package), .flags = PACHA_FD_FLAG_CLOEXEC}};
+    if (package->i2c_fd)
+        package->items[package->artifact_count + 3] = (struct ph_bootstrap_item){
+            .capability = {.fd = (uint64_t)package->i2c_fd, .rights = PH_DEVICE_FUNCTION_RIGHTS,
+                .flags = PACHA_FD_FLAG_CLOEXEC}};
     return 0;
 }
 
@@ -295,18 +341,20 @@ int usbd_package_configure_controller(
         status = kb2_closure_builder_add_dependency(builder,
             edge.consumer_node_id, edge.provider_node_id);
     }
-    if (status == KB2_STATUS_OK)
-        status = kb2_closure_builder_add_resource(builder, 1, KB2_RESOURCE_DEVICE,
-            package_schema(package), 32, 1, 1,
+    size_t resources = kb2_closure_manifest_resource_count(&package->decoded);
+    for (size_t i = 0; i < resources && status == KB2_STATUS_OK; ++i)
+        status = kb2_closure_builder_add_resource(builder, i + 1, KB2_RESOURCE_DEVICE,
+            i ? device_schema : package_schema(package), 32, 1, 1,
             KB2_PCI_FUNCTION_REQUIRED_RIGHTS, KB2_PCI_FUNCTION_REQUIRED_RIGHTS,
             KB2_RESOURCE_REQUIRED | KB2_RESOURCE_SHARED);
-    for (size_t i = 0; i < package->artifact_count && status == KB2_STATUS_OK; ++i) {
+    for (size_t i = 0; i < resources * package->artifact_count && status == KB2_STATUS_OK; ++i) {
         kb2_closure_manifest_binding_t binding;
         if (kb2_closure_manifest_binding(&package->decoded, i, &binding) != KB2_PROTOCOL_OK ||
-            binding.slot_id != 1 || binding.node_id != i + 1) {
+            binding.slot_id != i / package->artifact_count + 1 ||
+            binding.node_id != i % package->artifact_count + 1) {
             status = KB2_STATUS_INVALID_ARGUMENT; break;
         }
-        status = kb2_closure_builder_bind_resource(builder, 1, binding.node_id);
+        status = kb2_closure_builder_bind_resource(builder, binding.slot_id, binding.node_id);
     }
     if (status == KB2_STATUS_OK)
         status = kb2_closure_builder_seal(builder, &closure);
@@ -318,7 +366,10 @@ int usbd_package_configure_controller(
         return -22;
     uint8_t capability_digest[32], channel_digest[32];
     static const char channel_contract[] = PH_OWNER_CHANNEL_CONTRACT;
-    kb2_sha256(package_schema(package), 32, capability_digest);
+    uint8_t schemas[64];
+    memcpy(schemas, package_schema(package), 32);
+    if (package->i2c_fd) memcpy(schemas + 32, device_schema, 32);
+    kb2_sha256(schemas, resources * 32, capability_digest);
     kb2_sha256(channel_contract, sizeof(channel_contract) - 1, channel_digest);
     const uint8_t *const digests[] = {
         package->identity.manifest_digest, capability_digest, channel_digest,

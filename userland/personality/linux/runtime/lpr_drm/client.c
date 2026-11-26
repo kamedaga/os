@@ -1,6 +1,8 @@
+#include "../lpr_isolation.h"
 #include "../support/emfile_diag.h"
 #include "../lpr_filed_internal.h"
 #include "dmabuf.h"
+#include "../lpr_vfs/open_flags.h"
 #include "../support/unmap_profile.h"
 #include "../../../../../kobox2/linux-sandbox/kobox/boot/drm_limits.h"
 #include "../../../../../kobox2/protocol/generated/include/kobox2/gpu_drm_amdgpu_layout.h"
@@ -114,7 +116,7 @@ typedef struct lpr_drm_event_cookie {
 
 static volatile uint32_t lpr_drm_event_cookie_lock;
 static volatile uint64_t lpr_drm_event_token_counter;
-/* Owned with the cached tty/DRM wire page under termd_rpc.lock_word. */
+/* Owned with the cached DRM wire page under drm_rpc.lock_word. */
 static pacha_fd_t lpr_drm_request_channel_fd;
 static pacha_fd_t lpr_drm_aux_cache_fd;
 static void *lpr_drm_aux_cache;
@@ -300,7 +302,7 @@ int64_t lpr_drm_native_munmap(uint64_t address, uint64_t length)
 #if defined(LPR_UNMAP_PROFILE) && LPR_UNMAP_PROFILE
     stamp[1] = lpr_unmap_profile_clock();
 #endif
-    int64_t result = lpr_pacha_syscall2(PACHAOS_SYSCALL_MUNMAP, address, length);
+    int64_t result = lpr_guest_vm_munmap(address, length);
 #if defined(LPR_UNMAP_PROFILE) && LPR_UNMAP_PROFILE
     stamp[2] = lpr_unmap_profile_clock();
 #endif
@@ -337,7 +339,7 @@ int64_t lpr_drm_native_mmap(uint64_t fd, uint64_t address, uint64_t length,
         for (unsigned attempt = 0; attempt < 8; ++attempt) {
             if (candidate >= UINT64_C(0x800000000000) ||
                 span > UINT64_C(0x800000000000) - candidate) break;
-            result = lpr_pacha_syscall6(PACHAOS_SYSCALL_MMAP,
+            result = lpr_guest_vm_mmap(
                 fd, candidate, length, prot,
                 flags | PACHAOS_MMAP_FIXED_NOREPLACE, offset);
             if (result >= 4096) break;
@@ -345,7 +347,7 @@ int64_t lpr_drm_native_mmap(uint64_t fd, uint64_t address, uint64_t length,
         }
     }
     if (result < 4096) {
-        result = lpr_pacha_syscall6(PACHAOS_SYSCALL_MMAP,
+        result = lpr_guest_vm_mmap(
             fd, address, length, prot, flags, offset);
     }
     if (result >= 4096 && span && (flags & PACHAOS_MMAP_FIXED))
@@ -358,7 +360,7 @@ int64_t lpr_drm_native_mremap(uint64_t address, uint64_t length,
     uint64_t new_length, uint64_t flags, uint64_t target)
 {
     lpr_state_lock(&lpr_drm_mapping_lock);
-    int64_t result = lpr_pacha_syscall5(PACHA_VM_SYSCALL_MREMAP,
+    int64_t result = lpr_guest_vm_mremap(
         address, length, new_length, flags, target);
     if (result >= 4096)
         lpr_drm_mapping_remapped_locked(address, length, (uint64_t)result, new_length);
@@ -666,7 +668,7 @@ static void lpr_gpud_drm_drop_channel(pacha_fd_t endpoint)
 
 static pacha_fd_t lpr_gpud_drm_bind_page(pacha_fd_t page_fd, void *page)
 {
-    if (page_fd != lpr_tty_wire_page_fd || page != lpr_tty_wire_page)
+    if (page_fd != lpr_drm_wire_page_fd || page != lpr_drm_wire_page)
         return LPR_GPUD_DRM_ENDPOINT_FD;
     if (lpr_drm_request_channel_fd >= 16) return lpr_drm_request_channel_fd;
     const uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_TRANSFER |
@@ -749,9 +751,10 @@ static int64_t lpr_gpud_drm_call_transfers_many(
         out_received_fds[i] = -1;
     if (out_received_count != 0)
         *out_received_count = 0;
-    reply.fds = reply_fds;
-    reply.fd_capacity = PACHA_IPC_MAX_TRANSFER_FDS;
-    const uint64_t request_id = lpr_next_request_id(&lpr_termd_request_id);
+    /* Scalar replies install no descriptors and need no FD-table reservation. */
+    reply.fds = received_capacity ? reply_fds : NULL;
+    reply.fd_capacity = received_capacity;
+    const uint64_t request_id = lpr_next_request_id(&lpr_state.drm_rpc.request_id);
     pacha_service_envelope_t *header = (pacha_service_envelope_t *)page;
     lpr_memset(header, 0, sizeof(*header));
     header->magic = PACHA_SERVICE_REQUEST_MAGIC;
@@ -765,7 +768,9 @@ static int64_t lpr_gpud_drm_call_transfers_many(
     fds[0].fd = (uint64_t)(uint32_t)page_fd;
     fds[0].rights = PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_CLOSE |
         PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE;
-    for (uint32_t i = 0; i < transfer_count; i++) {
+    /* The bound auxiliary VMO is already mapped by the peer. Only inspect
+     * descriptors that will actually be transferred by this call. */
+    for (uint32_t i = (uint32_t)bound_aux; i < transfer_count; i++) {
         const pacha_fd_t transfer_fd = transfer_fds[i];
         const int temporary_vmo = temporary_vmos[i] != 0;
         struct pacha_fd_info info;
@@ -913,7 +918,7 @@ static int lpr_drm_aux_create(
         out_mapping == 0 || out_map_size == 0) {
         return -LPR_LINUX_EINVAL;
     }
-    /* All callers hold termd_rpc.lock_word through the synchronous reply.
+    /* All callers hold drm_rpc.lock_word through the synchronous reply.
      * A cached buffer must not be reused while that request owns it. */
     if (reusable && size <= GPUD_DRM_AUX_REUSE_BYTES && lpr_drm_aux_cache && !lpr_drm_aux_cache_busy) {
         lpr_drm_aux_cache_busy = 1;
@@ -1128,19 +1133,21 @@ int64_t lpr_drm_open_path(const char *path, uint64_t flags)
         return -LPR_LINUX_ENOENT;
     }
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         return page_fd;
     }
     gpud_drm_open_request_t *open = (gpud_drm_open_request_t *)lpr_gpud_drm_payload(page);
     lpr_memset(open, 0, sizeof(*open));
     open->device_minor = render ? 128u : 0u;
-    open->flags = flags;
+    /* These exact synthetic character nodes have no final symlink.
+     * O_NOFOLLOW is a pathname lookup constraint, not a DRM open flag. */
+    open->flags = flags & ~LPR_LINUX_O_NOFOLLOW;
     pacha_fd_t native_wait_fd = -1;
     pacha_fd_t remote_wait_fd = -1;
     const int pair_status = lpr_native_wait_pair(&native_wait_fd, &remote_wait_fd);
     if (pair_status != 0) {
-        lpr_destroy_tty_wire_page(page_fd, page);
+        lpr_destroy_drm_wire_page(page_fd, page);
         return pair_status;
     }
     uint64_t handle = 0;
@@ -1150,7 +1157,7 @@ int64_t lpr_drm_open_path(const char *path, uint64_t flags)
     (void)lpr_close_native_fd_if_open(
         (uint64_t)remote_wait_fd);
     remote_wait_fd = -1;
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (status != 0) {
         (void)lpr_close_native_fd_if_open((uint64_t)native_wait_fd);
         return status;
@@ -1192,7 +1199,7 @@ int64_t lpr_drm_stat_path(const char *path, uint64_t statbuf)
 int64_t lpr_drm_close_handle(uint64_t handle)
 {
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         return page_fd;
     }
@@ -1200,7 +1207,7 @@ int64_t lpr_drm_close_handle(uint64_t handle)
     lpr_memset(close, 0, sizeof(*close));
     close->handle = handle;
     const int64_t status = lpr_gpud_drm_call(GPUD_DRM_OP_HANDLE_CLOSE, page_fd, page, sizeof(*close), 0, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     lpr_drm_event_cookie_cancel_handle(handle);
     return status;
 }
@@ -1208,14 +1215,14 @@ int64_t lpr_drm_close_handle(uint64_t handle)
 int64_t lpr_drm_dup_handle(uint64_t handle)
 {
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     gpud_drm_handle_request_t *dup = (gpud_drm_handle_request_t *)lpr_gpud_drm_payload(page);
     lpr_memset(dup, 0, sizeof(*dup));
     dup->handle = handle;
     uint64_t result = 0;
     const int64_t status = lpr_gpud_drm_call(GPUD_DRM_OP_HANDLE_DUP, page_fd, page, sizeof(*dup), &result, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     return status == 0 && result == handle ? 0 : (status != 0 ? status : -LPR_LINUX_EIO);
 }
 
@@ -1227,7 +1234,7 @@ int64_t lpr_drm_transfer_dup_handle(
     if (out_handle == 0 || lease_fd < 16) return -LPR_LINUX_EINVAL;
     *out_handle = 0;
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     gpud_drm_handle_request_t *dup = (gpud_drm_handle_request_t *)lpr_gpud_drm_payload(page);
     lpr_memset(dup, 0, sizeof(*dup));
@@ -1241,7 +1248,7 @@ int64_t lpr_drm_transfer_dup_handle(
         0,
         lease_fd,
         0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (status == 0 && *out_handle == handle) {
         (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
         return 0;
@@ -1252,13 +1259,13 @@ int64_t lpr_drm_transfer_dup_handle(
 int64_t lpr_drm_prime_ref(uint32_t op, uint64_t token)
 {
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     gpud_drm_prime_token_request_t *request = (gpud_drm_prime_token_request_t *)lpr_gpud_drm_payload(page);
     lpr_memset(request, 0, sizeof(*request));
     request->token = token;
     const int64_t status = lpr_gpud_drm_call(op, page_fd, page, sizeof(*request), 0, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     return status;
 }
 
@@ -1266,7 +1273,7 @@ int64_t lpr_drm_prime_transfer_acquire(uint64_t token, pacha_fd_t lease_fd)
 {
     if (token == 0 || lease_fd < 16) return -LPR_LINUX_EINVAL;
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     gpud_drm_prime_token_request_t *request =
         (gpud_drm_prime_token_request_t *)lpr_gpud_drm_payload(page);
@@ -1281,7 +1288,7 @@ int64_t lpr_drm_prime_transfer_acquire(uint64_t token, pacha_fd_t lease_fd)
         0,
         lease_fd,
         0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (status == 0) {
         (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
     }
@@ -1417,7 +1424,7 @@ int64_t lpr_dmabuf_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
         (uint64_t)(uint32_t)sync->fd);
     if (wait_fd < 0) return wait_fd;
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
         return page_fd;
@@ -1435,7 +1442,7 @@ int64_t lpr_dmabuf_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
         0,
         wait_fd,
         0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
     return status;
 }
@@ -1443,7 +1450,7 @@ int64_t lpr_dmabuf_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
 static int64_t lpr_drm_prime_export(uint64_t drm_handle, uint32_t gem_handle, uint32_t flags)
 {
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     gpud_drm_prime_export_request_t *request = (gpud_drm_prime_export_request_t *)lpr_gpud_drm_payload(page);
     lpr_memset(request, 0, sizeof(*request));
@@ -1456,7 +1463,7 @@ static int64_t lpr_drm_prime_export(uint64_t drm_handle, uint32_t gem_handle, ui
     int64_t status = lpr_gpud_drm_call_transfers_many(
         GPUD_DRM_OP_PRIME_EXPORT, page_fd, page, sizeof(*request),
         &token, received, 2, &received_count, 0, 0, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (status != 0) return status;
     struct pacha_fd_info info;
     struct pacha_fd_info lease;
@@ -1513,7 +1520,7 @@ static int64_t lpr_drm_prime_import(uint64_t drm_handle, uint64_t prime_fd, uint
         import_vmo_fd = (pacha_fd_t)shared_vmo_fd;
     }
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         if (import_vmo_fd >= 16) (void)lpr_close_native_fd_if_open((uint64_t)(uint32_t)import_vmo_fd);
         return page_fd;
@@ -1527,7 +1534,7 @@ static int64_t lpr_drm_prime_import(uint64_t drm_handle, uint64_t prime_fd, uint
     const int64_t status = lpr_gpud_drm_call_transfer(
         GPUD_DRM_OP_PRIME_IMPORT, page_fd, page, sizeof(*request), &gem_handle, 0,
         import_vmo_fd, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (import_vmo_fd >= 16) {
         (void)lpr_close_native_fd_if_open((uint64_t)(uint32_t)import_vmo_fd);
     }
@@ -1855,12 +1862,11 @@ static int lpr_drm_prepare_amdgpu_gem_op(uint32_t command, uint64_t arg,
 #include "i915_create.h"
 #include "i915_exec.h"
 
-int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)))
+int64_t lpr_drm_ioctl(const lpr_drm_backend_t *drm, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)))
 {
 #if defined(LPR_DRM_STARTUP_PROFILE) && LPR_DRM_STARTUP_PROFILE
     const uint64_t profile_start = pacha_trace_read_tsc();
 #endif
-    lpr_drm_backend_t *drm = lpr_drm_backend(fd);
     const uint32_t command = (uint32_t)request;
     const int no_argument = command == GPUD_DRM_IOCTL_SET_MASTER || command == GPUD_DRM_IOCTL_DROP_MASTER;
     if (drm == 0 || (arg == 0 && !no_argument)) {
@@ -1901,7 +1907,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         return -LPR_LINUX_EOPNOTSUPP;
     }
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         return page_fd;
     }
@@ -1911,7 +1917,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
     gpud_drm_ioctl_request_t *ioctl = (gpud_drm_ioctl_request_t *)lpr_gpud_drm_payload(page);
     /* Temporary control pages cannot borrow a connection-owned auxiliary
      * mapping: their receiver still validates an exact-size temporary VMO. */
-    const int reusable_aux = page_fd == lpr_tty_wire_page_fd && page == lpr_tty_wire_page;
+    const int reusable_aux = page_fd == lpr_drm_wire_page_fd && page == lpr_drm_wire_page;
     lpr_memset(ioctl, 0, sizeof(*ioctl));
     ioctl->handle = drm->handle;
     /* Linux ioctl commands are unsigned 32-bit values.  musl's int
@@ -1970,7 +1976,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         gpud_drm_i915_mmap_offset_t input;
         lpr_memcpy(&input,(const void *)(uintptr_t)arg,sizeof(input));
         if(!input.handle || input.pad || input.extensions || (input.flags!=1 && input.flags!=2)) {
-            lpr_destroy_tty_wire_page(page_fd,page);
+            lpr_destroy_drm_wire_page(page_fd,page);
             return input.extensions || (input.flags!=1 && input.flags!=2) ? -LPR_LINUX_EOPNOTSUPP : -LPR_LINUX_EINVAL;
         }
         input.offset=0;
@@ -1980,7 +1986,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         gpud_drm_i915_getparam_t input;
         lpr_memcpy(&input, (const void *)(uintptr_t)arg, sizeof(input));
         if (!input.value_pointer) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EFAULT;
         }
         const gpud_drm_i915_getparam_wire_t wire = {.parameter = input.parameter};
@@ -1991,10 +1997,16 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         wire_kind = LPR_DRM_WIRE_I915_GETPARAM;
     } else if (kms_query) {
         lpr_memcpy(kms_snapshot, (const void *)(uintptr_t)arg, kms_shape.scalar_size);
+        /* drm_mode_get_plane_res ends with implicit alignment padding in
+         * the Linux ABI. Only its two named fields are input. */
+        if (command == GPUD_DRM_IOCTL_MODE_GETPLANERESOURCES)
+            lpr_memset(kms_snapshot + offsetof(gpud_drm_mode_get_plane_res_t, pad), 0, 4);
+        if (command == GPUD_DRM_IOCTL_MODE_OBJ_GETPROPERTIES)
+            lpr_memset(kms_snapshot + offsetof(gpud_drm_mode_obj_get_properties_t, pad), 0, 4);
         int result = lpr_kms_query_prepare(ioctl, &kms_shape, kms_snapshot,
             reusable_aux, &aux_fd, &aux_mapping, &aux_map_size);
         if (result) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return result;
         }
         wire_kind = LPR_DRM_WIRE_KMS_QUERY;
@@ -2009,7 +2021,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (wire.flags & ~15u) || (!(wire.flags & 8u) && wire.deadline_nsec) ||
             lpr_drm_aux_create(handles_bytes, reusable_aux, &aux_fd, &aux_mapping,
                 &aux_map_size) != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         lpr_memcpy(aux_mapping, (const void *)(uintptr_t)wire.handles,
@@ -2032,7 +2044,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             handles_bytes > GPUD_DRM_IOCTL_AUX_MAX_BYTES || wire.pad ||
             lpr_drm_aux_create(handles_bytes, reusable_aux, &aux_fd, &aux_mapping,
                 &aux_map_size) != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         lpr_memcpy(aux_mapping, (const void *)(uintptr_t)wire.handles,
@@ -2061,7 +2073,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             !wire.red || !wire.green || !wire.blue ||
             lpr_drm_aux_create(bytes * 3, reusable_aux, &aux_fd,
                 &aux_mapping, &aux_map_size) != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         gamma_pointer[0] = wire.red;
@@ -2087,7 +2099,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         if (connector_input.count_modes > 65536 ||
             connector_input.count_props > 65536 ||
             connector_input.count_encoders > 65536) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         gpud_drm_mode_get_connector_t value = connector_input;
@@ -2100,7 +2112,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
                 (uint64_t)value.count_encoders * 4;
             if (lpr_drm_aux_create(bytes, reusable_aux, &aux_fd,
                     &aux_mapping, &aux_map_size) != 0) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return -LPR_LINUX_EINVAL;
             }
             lpr_memcpy(ioctl->data, &value, sizeof(value));
@@ -2129,14 +2141,14 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         gpud_drm_wait_vblank_t wire;
         lpr_memcpy(&wire, (const void *)(uintptr_t)arg, sizeof(wire));
         if (wire.request.type & ~GPUD_DRM_VBLANK_FLAGS) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         if (wire.request.type & GPUD_DRM_VBLANK_EVENT) {
             const int cookie_status = lpr_drm_event_cookie_register(
                 drm->handle, wire.request.signal, &event_token);
             if (cookie_status != 0) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return cookie_status;
             }
             wire.request.signal = event_token;
@@ -2152,13 +2164,13 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         if (!wire.crtc_id || (wire.flags &
             ~(GPUD_DRM_CRTC_SEQUENCE_RELATIVE |
               GPUD_DRM_CRTC_SEQUENCE_NEXT_ON_MISS))) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         const int cookie_status = lpr_drm_event_cookie_register(
             drm->handle, wire.user_data, &event_token);
         if (cookie_status != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return cookie_status;
         }
         wire.user_data = event_token;
@@ -2176,14 +2188,14 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (!(wire.flags & (GPUD_DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE |
                              GPUD_DRM_MODE_PAGE_FLIP_TARGET_RELATIVE)) &&
              wire.reserved)) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         if (wire.flags & GPUD_DRM_MODE_PAGE_FLIP_EVENT) {
             const int cookie_status = lpr_drm_event_cookie_register(
                 drm->handle, wire.user_data, &event_token);
             if (cookie_status != 0) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return cookie_status;
             }
             wire.user_data = event_token;
@@ -2201,7 +2213,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (!!wire.num_clips != !!wire.clips_ptr) ||
             ((wire.flags & GPUD_DRM_MODE_DIRTY_ANNOTATE_COPY) &&
                 (wire.num_clips & 1u))) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         if (wire.num_clips) {
@@ -2210,7 +2222,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             const int aux_status = lpr_drm_aux_create(
                 rectangle_bytes, reusable_aux, &aux_fd, &aux_mapping, &aux_map_size);
             if (aux_status != 0) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return aux_status;
             }
             const lpr_drm_clip_rect_t *source =
@@ -2241,7 +2253,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             if (!value.data || value.length > KB2_GPU_DRM_MODE_MAX_BLOB_BYTES ||
                 lpr_drm_aux_create(value.length, reusable_aux, &aux_fd,
                     &aux_mapping, &aux_map_size) != 0) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return -LPR_LINUX_EINVAL;
             }
             blob_pointer = value.data;
@@ -2266,7 +2278,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         if (create->length == 0 ||
             create->length > GPUD_DRM_KMS_PROPERTY_BLOB_BYTES ||
             create->data == 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         gpud_drm_mode_create_blob_wire_t *wire =
@@ -2285,7 +2297,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         const int prepare_status =
             lpr_drm_prepare_atomic(arg, wire, &input_wait_fd);
         if (prepare_status != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return prepare_status;
         }
         const lpr_drm_mode_atomic_t *atomic =
@@ -2299,7 +2311,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
                     (void)lpr_close_native_fd_if_open(
                         (uint64_t)input_wait_fd);
                 }
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return cookie_status;
             }
             wire->user_data = event_token;
@@ -2315,19 +2327,19 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (const gpud_drm_syncobj_handle_t *)(uintptr_t)arg;
         if (user->flags !=
             GPUD_DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return user->flags == 0 ?
                 -LPR_LINUX_EOPNOTSUPP : -LPR_LINUX_EINVAL;
         }
         if (user->fd < 0 ||
             !lpr_linux_sync_file_fd_active((uint64_t)(uint32_t)user->fd)) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EBADF;
         }
         input_wait_fd = lpr_sync_file_duplicate_wait(
             (uint64_t)(uint32_t)user->fd);
         if (input_wait_fd < 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return input_wait_fd;
         }
         gpud_drm_syncobj_handle_t *wire =
@@ -2343,14 +2355,14 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (const gpud_drm_syncobj_handle_t *)(uintptr_t)arg;
         if (user->flags !=
             GPUD_DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return user->flags == 0 ?
                 -LPR_LINUX_EOPNOTSUPP : -LPR_LINUX_EINVAL;
         }
         const int pair_status = lpr_native_wait_pair(
             &output_wait_fd, &output_notify_fd);
         if (pair_status != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return pair_status;
         }
         const int64_t installed = lpr_sync_file_install_wait(output_wait_fd);
@@ -2358,7 +2370,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         if (installed < 0) {
             (void)lpr_close_native_fd_if_open(
                 (uint64_t)output_notify_fd);
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return installed;
         }
         output_sync_fd = (int)installed;
@@ -2375,7 +2387,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             reusable_aux, ioctl, &aux_fd, &aux_mapping, &aux_map_size, wait_not_ready);
         if (cs_status) {
             lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return cs_status;
         }
         wire_kind = LPR_DRM_WIRE_AMDGPU_CS;
@@ -2386,7 +2398,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             &aux_fd, &aux_mapping, &aux_map_size);
         if (error) {
             lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return error;
         }
         wire_kind = LPR_DRM_WIRE_AMDGPU_GEM_OP;
@@ -2397,13 +2409,13 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         amdgpu_info_capacity = wire.return_size;
         int prepared = lpr_amdgpu_info_prepare(&wire);
         if (prepared) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return amdgpu_info_failure(wire.query, amdgpu_info_capacity, "validate", prepared, wait_not_ready);
         }
         const int aux_status = lpr_drm_aux_create(wire.return_size,
             reusable_aux, &aux_fd, &aux_mapping, &aux_map_size);
         if (aux_status) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return amdgpu_info_failure(wire.query, amdgpu_info_capacity, "aux-map", aux_status, wait_not_ready);
         }
         amdgpu_info_pointer = wire.return_pointer;
@@ -2417,7 +2429,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         gpud_drm_virtgpu_getparam_t wire;
         lpr_memcpy(&wire, (const void *)(uintptr_t)arg, sizeof(wire));
         if (wire.value == 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         wire.value = 0;
@@ -2432,7 +2444,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             wire.size > GPUD_DRM_VIRTGPU_CAPSET_MAX_BYTES || wire.pad != 0 ||
             lpr_drm_aux_create(wire.size, reusable_aux, &aux_fd, &aux_mapping,
                 &aux_map_size) != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         wire.addr = 0;
@@ -2446,7 +2458,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             arg, reusable_aux, ioctl, &aux_fd, &aux_mapping, &aux_map_size);
         if (context_status) {
             lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return context_status;
         }
         wire_kind = LPR_DRM_WIRE_VIRTGPU_CONTEXT_INIT;
@@ -2457,14 +2469,14 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             GPUD_DRM_VIRTGPU_EXECBUF_FENCE_FD_OUT |
             GPUD_DRM_VIRTGPU_EXECBUF_RING_IDX;
         if (wire.flags & ~known_flags) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         if ((wire.flags & GPUD_DRM_VIRTGPU_EXECBUF_FENCE_FD_IN) ?
                 (wire.fence_fd < 0 || !lpr_linux_sync_file_fd_active(
                     (uint64_t)(uint32_t)wire.fence_fd)) :
                 wire.fence_fd != -1) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return wire.flags & GPUD_DRM_VIRTGPU_EXECBUF_FENCE_FD_IN ?
                 -LPR_LINUX_EBADF : -LPR_LINUX_EINVAL;
         }
@@ -2480,7 +2492,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             (!!wire.num_in_syncobjs != !!wire.in_syncobjs) ||
             (!!wire.num_out_syncobjs != !!wire.out_syncobjs) ||
             (wire.num_bo_handles != 0 && wire.bo_handles == 0)) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         const uint64_t command_bytes = ((uint64_t)wire.size + 7u) & ~UINT64_C(7);
@@ -2507,7 +2519,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
             total_bytes > GPUD_DRM_IOCTL_AUX_MAX_BYTES ||
             lpr_drm_aux_create(total_bytes, reusable_aux, &aux_fd,
                 &aux_mapping, &aux_map_size) != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         lpr_memcpy(aux_mapping, (const void *)(uintptr_t)wire.command, wire.size);
@@ -2528,7 +2540,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
                 (uint64_t)(uint32_t)wire.fence_fd);
             if (input_wait_fd < 0) {
                 lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return input_wait_fd;
             }
             ioctl->fd_flags |= GPUD_DRM_IOCTL_FD_INPUT_WAIT;
@@ -2541,7 +2553,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
                     (void)lpr_close_native_fd_if_open(
                         (uint64_t)input_wait_fd);
                 lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return pair_status;
             }
             const int64_t installed =
@@ -2555,7 +2567,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
                     (void)lpr_close_native_fd_if_open(
                         (uint64_t)input_wait_fd);
                 lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return installed;
             }
             output_sync_fd = (int)installed;
@@ -2578,7 +2590,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
     } else {
         const uint64_t size = (request >> 16u) & 0x3fffu;
         if (size == 0 || size > GPUD_DRM_IOCTL_DATA_BYTES) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EINVAL;
         }
         ioctl->arg_size = size;
@@ -2868,7 +2880,7 @@ int64_t lpr_drm_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wai
         lpr_memcpy((void *)(uintptr_t)arg, ioctl->data, ioctl->data_size);
     }
     lpr_drm_aux_destroy(aux_fd, aux_mapping, aux_map_size);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
 #if defined(LPR_DRM_STARTUP_PROFILE) && LPR_DRM_STARTUP_PROFILE
     const uint64_t profile_end = pacha_trace_read_tsc();
     lpr_drm_profile_record(
@@ -2905,7 +2917,7 @@ int64_t lpr_drm_mmap(
         return -LPR_LINUX_EBADF;
     }
     void *page = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) {
         return page_fd;
     }
@@ -2922,7 +2934,7 @@ int64_t lpr_drm_mmap(
     const int64_t status = lpr_gpud_drm_call_transfers_many(
         GPUD_DRM_OP_HANDLE_MMAP, page_fd, page, sizeof(*mmap),
         &mapping_length, received, 2, &received_count, 0, 0, 0);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     if (status != 0)
         return status;
     struct pacha_fd_info view;
@@ -2998,7 +3010,7 @@ int64_t lpr_drm_read_events(uint64_t fd, uint64_t buf, uint64_t count, unsigned 
         const int64_t hint_status = lpr_drm_drain_one_event_hint(drm);
         if (hint_status != 0) return hint_status;
         void *page = 0;
-        const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+        const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
         if (page_fd < 0) return page_fd;
         gpud_drm_read_request_t *read =
             (gpud_drm_read_request_t *)lpr_gpud_drm_payload(page);
@@ -3009,23 +3021,23 @@ int64_t lpr_drm_read_events(uint64_t fd, uint64_t buf, uint64_t count, unsigned 
         const int64_t status = lpr_gpud_drm_call(
             GPUD_DRM_OP_HANDLE_READ, page_fd, page, sizeof(*read), 0, 0);
         if (status != 0) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return status;
         }
         if (read->data_size > read->capacity || read->data_size > count) {
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return -LPR_LINUX_EIO;
         }
         uint64_t offset = 0;
         while (offset < read->data_size) {
             uint32_t header[2];
             if (read->data_size - offset < sizeof(header)) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return -LPR_LINUX_EIO;
             }
             lpr_memcpy(header, read->data + offset, sizeof(header));
             if (header[1] < sizeof(header) || header[1] > read->data_size - offset) {
-                lpr_destroy_tty_wire_page(page_fd, page);
+                lpr_destroy_drm_wire_page(page_fd, page);
                 return -LPR_LINUX_EIO;
             }
             offset += header[1];
@@ -3050,10 +3062,10 @@ int64_t lpr_drm_read_events(uint64_t fd, uint64_t buf, uint64_t count, unsigned 
         if (read->data_size) {
             const uint64_t bytes = read->data_size;
             lpr_memcpy((void *)(uintptr_t)buf, read->data, bytes);
-            lpr_destroy_tty_wire_page(page_fd, page);
+            lpr_destroy_drm_wire_page(page_fd, page);
             return (int64_t)bytes;
         }
-        lpr_destroy_tty_wire_page(page_fd, page);
+        lpr_destroy_drm_wire_page(page_fd, page);
         if ((drm->flags & LPR_LINUX_O_NONBLOCK) != 0) return -LPR_LINUX_EAGAIN;
         lpr_wait_graph_t graph;
         lpr_wait_deadline_t deadline;

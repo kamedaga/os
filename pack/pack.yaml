@@ -3,7 +3,10 @@ name: "CapabilityOS"
 artifacts: ".artifacts"
 state: ".artifacts/pack"
 storage:
-  sandboxRAMMiB: 0 # Auto: use runtime physical RAM; explicit values constrain the sandbox.
+  # The production storage sandbox commits its whole arena at VMO creation
+  # (no --lazy-arena), so 0/auto (all physical RAM) can never be allocated.
+  # Same value as the installed real-hardware bootfs.
+  sandboxRAMMiB: 2048
   queueSize: 64
   queueArenaMiB: 16
 kernel:
@@ -53,6 +56,9 @@ skip:
     - "alpine_key_6165ee59"
     - "alpine_key_61666e3f"
     - "alpine_sway"
+    - "alpine_plasma"
+    - "consolekit"
+    - "termd_vt"
     - "apk"
     - "apk_arch"
     - "apk_repositories"
@@ -159,6 +165,24 @@ recipes:
     needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_alpine_xfce.sh", "tools/rootfs_overlay.py", "tools/stage_void_webkit.py", "tools/manifests/alpine-epiphany-v3.22-x86_64.lock", "tools/manifests/void-webkit-x86_64-musl.lock", "tools/manifests/void-linux-public.pem", "userland/fixtures/linux/epiphany-launcher.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock", "tools/manifests/alpine-libreoffice-v3.22-x86_64.lock", "userland/fixtures/linux/libreoffice-launcher.sh", "tools/build_wsl_alpine_mesa.sh", "tools/build_wsl_alpine_input.sh", "tools/copy_lpr_linux_musl.sh"]
     outputs: [".artifacts/userland-fixtures/alpine-xfce-root"]
+  alpine_plasma:
+    run: ["python3", "tools/build_alpine_plasma.py"]
+    tools: ["python3", "tar", "fc-cache", "gtk-update-icon-cache", "update-mime-database"]
+    needs: ["wsl_alpine_mesa", "wsl_alpine_clang", "copy_lpr_linux_musl"]
+    inputs: ["tools/build_alpine_plasma.py", "tools/rootfs_overlay.py", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-plasma-v3.22-x86_64.lock", "userland/fixtures/linux/plasma-session.sh"]
+    outputs: [".artifacts/userland-fixtures/alpine-plasma-root"]
+  consolekit:
+    run: ["bash", "tools/build_consolekit.sh"]
+    tools: ["bash", "python3", "bwrap", "curl", "tar", "sha256sum"]
+    needs: ["alpine_plasma"]
+    inputs: ["tools/build_consolekit.sh", "tools/rootfs_overlay.py", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-consolekit-build-v3.22-x86_64.lock"]
+    outputs: [".artifacts/userland-fixtures/consolekit-root"]
+  termd_vt:
+    run: ["bash", "tools/build_termd_vt.sh"]
+    tools: ["bash", "python3", "nix", "make"]
+    inputs: ["tools/build_termd_vt.sh", "userland/kobox2_adapter/build-sandbox.sh", {path: "kobox2/linux-sandbox/kobox", exclude: ["*.c", "*.h", "*.S"]}]
+    discover: [{kind: kbuild, dir: ".artifacts/termd-vt/canonical"}, {kind: kbuild-dir-file, dir: ".artifacts/termd-vt/provider-kbuild-dir"}, {kind: depfile, glob: ".artifacts/termd-vt/**/*.d"}]
+    outputs: [".artifacts/userland-fixtures/termd-vt-root"]
   java25_linux_musl:
     run: ["bash", "tools/prepare_java25.sh"]
     tools: ["bash", "curl", "tar", "sha256sum", "readelf", "python3"]
@@ -367,12 +391,25 @@ recipes:
     inputs: ["musl/pachaos/build/build-runtime.sh", "musl/pachaos/build/runtime.mk", "musl/pachaos/syscall", "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src", "userland/filed/src/exec_payload.c", "userland/filed/include", "userland/libipc/include", "userland/libpacha/include", "musl/pachaos/include", "musl/upstream", "pack/scripts/lib/jobs.sh"]
     outputs: [".artifacts/musl-pachaos-runtime/rootfs/usr/lib/pachaos/libc.so", ".artifacts/musl-pachaos-runtime/rootfs/usr/lib/pachaos/ld-musl-x86_64.so.1", ".artifacts/musl-pachaos-runtime/install"]
   build_lpr:
-    run: ["bash", "userland/personality/linux/build-lpr.sh", ".artifacts/lpr-linux-x86_64.so"]
-    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname", "cmp", "cp", "mkdir", "mv", "readelf", "awk"]
+    run: ["bash", "userland/personality/linux/build-lpr.sh", "default", ".artifacts/lpr/default.so"]
+    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname", "cmp", "cp", "mkdir", "mv", "readelf", "awk", "od", "tr"]
     needs: ["musl_libc", "zydis_source", "kobox2_protocol_check"]
-    inputs: ["userland/personality/linux/CMakeLists.txt", "userland/personality/linux/build-lpr.sh", "userland/personality/linux/check-lpr-namespace.sh", "userland/personality/linux/runtime/lpr_namespace.map", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake"]
-    discover: [{kind: ninja, dir: ".artifacts/cmake/lpr"}]
-    outputs: [".artifacts/lpr-linux-x86_64.so"]
+    inputs: ["userland/personality/linux/CMakeLists.txt", "userland/personality/linux/build-lpr.sh", "userland/personality/linux/check-lpr-namespace.sh", "userland/personality/linux/check-lpr-wrpkru.sh", "userland/personality/linux/runtime/lpr_namespace.map", "userland/personality/linux/runtime/lpr_text_bounds.ld", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake"]
+    discover: [{kind: ninja, dir: ".artifacts/cmake/lpr-default"}]
+    outputs: [".artifacts/lpr/default.so"]
+  build_lpr_isolated:
+    run: ["bash", "userland/personality/linux/build-lpr.sh", "isolated", ".artifacts/lpr/isolated.so"]
+    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname", "cmp", "cp", "mkdir", "mv", "readelf", "awk", "od", "tr"]
+    needs: ["musl_libc", "zydis_source", "kobox2_protocol_check"]
+    inputs: ["userland/personality/linux/CMakeLists.txt", "userland/personality/linux/build-lpr.sh", "userland/personality/linux/check-lpr-namespace.sh", "userland/personality/linux/check-lpr-wrpkru.sh", "userland/personality/linux/runtime/lpr_namespace.map", "userland/personality/linux/runtime/lpr_text_bounds.ld", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake"]
+    discover: [{kind: ninja, dir: ".artifacts/cmake/lpr-isolated"}]
+    outputs: [".artifacts/lpr/isolated.so"]
+  pacha_run_linux:
+    run: ["bash", "userland/pacha_run/build.sh"]
+    tools: ["bash", "dirname", "mkdir", "x86_64-linux-musl-gcc"]
+    needs: ["kobox2_protocol_check"]
+    inputs: ["userland/pacha_run/build.sh", "userland/pacha_run/main.c", "userland/personality/include/personality/lpr_prctl.h", "userland/filed/include", "userland/libipc/include", "kobox2/protocol/include", "kobox2/protocol/generated/include"]
+    outputs: [".artifacts/pacha-run/pacha-run"]
   lpr_minimal_linux:
     run: ["bash", "tools/build_lpr_minimal_linux.sh", ".artifacts/userland-fixtures/lpr_minimal_linux.elf"]
     tools: ["bash", "clang"]
@@ -517,9 +554,9 @@ recipes:
     outputs: [".artifacts/userland-fixtures/lpr_service_account.static.elf"]
   dbus_system_config:
     run: ["bash", "tools/build_dbus_system_config.sh"]
-    tools: ["bash"]
+    tools: ["bash", "python3", "tar"]
     needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
-    inputs: ["tools/build_dbus_system_config.sh", "tools/build_wsl_alpine_xfce.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock"]
+    inputs: ["tools/build_dbus_system_config.sh", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-xfce-v3.22-x86_64.lock"]
     outputs: [".artifacts/userland-fixtures/dbus-system.conf"]
   lpr_pthread_smoke_lpr_real_service:
     run: ["bash", "pack/scripts/build_lpr_pthread_smoke.sh", ".artifacts/userland-fixtures/lpr_real_service", "userland/fixtures/src/wsl_musl/lpr_real_service.c"]
@@ -807,6 +844,13 @@ recipes:
     inputs: ["pack/scripts/build_ps2_package.sh", "pack/scripts/build_kobox2_sandbox.sh", "pack/scripts/lib/jobs.sh", {path: "kobox2/linux-sandbox/kobox", exclude: ["*.c", "*.h", "*.S"]}, "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src", "userland/kobox2_adapter/build-sandbox.sh"]
     discover: [{kind: kbuild, dir: ".artifacts/kobox2-ps2-canonical"}, {kind: kbuild-dir-file, dir: ".artifacts/kobox2-ps2-production/provider-kbuild-dir"}, {kind: depfile, glob: ".artifacts/kobox2-ps2-production/runtime/**/*.d"}, {kind: depfile, glob: ".artifacts/kobox2-ps2-production/sandbox.elf.d"}]
     outputs: [".artifacts/kobox2-ps2-production/package"]
+  acpi_power_package:
+    run: ["bash", "pack/scripts/build_ps2_package.sh", "--acpi-power"]
+    tools: ["bash", "clang-18", "make", "python3", "nix", "clang", "nm", "rg"]
+    needs: ["native_syscall_numbers", "kobox2_protocol_check"]
+    inputs: ["pack/scripts/build_ps2_package.sh", "pack/scripts/build_kobox2_sandbox.sh", "pack/scripts/lib/jobs.sh", {path: "kobox2/linux-sandbox/kobox", exclude: ["*.c", "*.h", "*.S"]}, "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src", "userland/kobox2_adapter/build-sandbox.sh"]
+    discover: [{kind: kbuild, dir: ".artifacts/kobox2-acpi-power-canonical"}, {kind: kbuild-dir-file, dir: ".artifacts/kobox2-acpi-power-production/provider-kbuild-dir"}, {kind: depfile, glob: ".artifacts/kobox2-acpi-power-production/runtime/**/*.d"}, {kind: depfile, glob: ".artifacts/kobox2-acpi-power-production/sandbox.elf.d"}]
+    outputs: [".artifacts/kobox2-acpi-power-production/package"]
   virtio_sound_package:
     run: ["bash", "pack/scripts/build_virtio_sound_package.sh"]
     tools: ["bash", "clang-18", "make", "python3", "nix"]
@@ -878,7 +922,7 @@ recipes:
     outputs: [".artifacts/kobox2-wifi-production/linux-package", ".artifacts/kobox2-wifi-production/firmware.bundle", ".artifacts/kobox2-wifi-production/firmware.sha256", ".artifacts/kobox2-wifi-firmware/LICENCE.iwlwifi_firmware"]
   wifi_supplicant:
     run: ["python3", "pack/scripts/build_wifi_supplicant.py"]
-    tools: ["python3", "musl-gcc", "make", "perl", "objcopy", "objdump", "readelf"]
+    tools: ["python3", "musl-gcc", "make", "meson", "ninja", "pkg-config", "perl", "objcopy", "objdump", "readelf"]
     inputs: ["pack/scripts/build_wifi_supplicant.py", "pack/wifi"]
     outputs: [".artifacts/kobox2-wifi-production/userspace", ".artifacts/wifi-build/openssl-prefix", ".artifacts/wifi-build/sysroot"]
   wifi_sandbox:
@@ -894,6 +938,13 @@ recipes:
     needs: ["wifi_supplicant"]
     inputs: ["pack/scripts/build_wifi_cli.sh", "userland/wifi/src/main.c"]
     outputs: [".artifacts/wifi-cli/wifi"]
+  cmake_app_powerd:
+    run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/powerd/CMakeLists.txt", ".artifacts/cmake/powerd", "powerd"]
+    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname"]
+    needs: ["native_syscall_numbers", "musl_libc"]
+    inputs: ["userland/powerd/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
+    discover: [{kind: ninja, dir: ".artifacts/cmake/powerd"}]
+    outputs: [".artifacts/cmake/powerd/powerd.elf"]
   cmake_app_audiod:
     run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/audiod/CMakeLists.txt", ".artifacts/cmake/audiod", "audiod"]
     tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname"]
@@ -1132,6 +1183,18 @@ apps:
   alpine_xfce:
     file: {recipe: wsl_alpine_xfce, path: ".artifacts/userland-fixtures/alpine-xfce-root"}
     out: "XFCEROOT"
+    rootfs: "/"
+  alpine_plasma:
+    file: {recipe: alpine_plasma, path: ".artifacts/userland-fixtures/alpine-plasma-root"}
+    out: "PLASMAROOT"
+    rootfs: "/"
+  consolekit:
+    file: {recipe: consolekit, path: ".artifacts/userland-fixtures/consolekit-root"}
+    out: "CONSOLEKITROOT"
+    rootfs: "/"
+  termd_vt:
+    file: {recipe: termd_vt, path: ".artifacts/userland-fixtures/termd-vt-root"}
+    out: "VTROOT"
     rootfs: "/"
   java25:
     file: {recipe: java25_linux_musl, path: ".artifacts/userland-fixtures/java25-root"}
@@ -1700,9 +1763,17 @@ apps:
     out: "PAMUSLLD.SO"
     rootfs: "/usr/lib/pachaos/ld-musl-x86_64.so.1"
   linux_lpr_runtime:
-    file: {recipe: build_lpr, path: ".artifacts/lpr-linux-x86_64.so"}
+    file: {recipe: build_lpr, path: ".artifacts/lpr/default.so"}
     out: "LPRLINUX.SO"
-    rootfs: "/lib/pacha/lpr-linux-x86_64.so"
+    rootfs: "/lib/pacha/lpr/default.so"
+  linux_lpr_runtime_isolated:
+    file: {recipe: build_lpr_isolated, path: ".artifacts/lpr/isolated.so"}
+    out: "LPRISOL.SO"
+    rootfs: "/lib/pacha/lpr/isolated.so"
+  pacha_run_linux:
+    file: {recipe: pacha_run_linux, path: ".artifacts/pacha-run/pacha-run"}
+    out: "PACHARUN.ELF"
+    rootfs: "/usr/bin/pacha-run"
   linux_lpr_third_party_license:
     file:
       path: "userland/personality/linux/THIRD_PARTY.md"
@@ -2257,6 +2328,10 @@ apps:
     file: {recipe: storage_sandbox, path: ".artifacts/kobox2-storage-production/package"}
     out: "K2STORAGE"
     bootfs: "/srv/kobox2/storage"
+  kobox2_acpi_power_package:
+    file: {recipe: acpi_power_package, path: ".artifacts/kobox2-acpi-power-production/package"}
+    out: "K2POWER"
+    rootfs: "/srv/kobox2/acpi-power"
   kobox2_ps2_package:
     file: {recipe: ps2_package, path: ".artifacts/kobox2-ps2-production/package"}
     out: "K2PS2"
@@ -2390,6 +2465,10 @@ apps:
     file: {recipe: wifi_supplicant, path: ".artifacts/kobox2-wifi-production/userspace/licenses/wpa_supplicant.txt"}
     out: "WPALIC.TXT"
     rootfs: "/usr/share/licenses/pachaos-wifi/wpa_supplicant.txt"
+  wifi_dbus_license:
+    file: {recipe: wifi_supplicant, path: ".artifacts/kobox2-wifi-production/userspace/licenses/dbus.txt"}
+    out: "DBUSLIC.TXT"
+    rootfs: "/usr/share/licenses/pachaos-wifi/dbus.txt"
   wifi_openssl_license:
     file: {recipe: wifi_supplicant, path: ".artifacts/kobox2-wifi-production/userspace/licenses/openssl.txt"}
     out: "OSSLLIC.TXT"
@@ -2494,6 +2573,11 @@ apps:
     file: {recipe: network_package, path: ".artifacts/kobox2-network-production/modules/virtio_net.ko"}
     out: "K2NVNET.KO"
     rootfs: "/srv/kobox2/network/modules/virtio_net.ko"
+  powerd:
+    role: "service"
+    file: {recipe: cmake_app_powerd, path: ".artifacts/cmake/powerd/powerd.elf"}
+    out: "POWERD.ELF"
+    rootfs: "/srv/powerd.elf"
   audiod:
     role: "service"
     file: {recipe: cmake_app_audiod, path: ".artifacts/cmake/audiod/audiod.elf"}

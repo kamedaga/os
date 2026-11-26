@@ -27,14 +27,14 @@ static __attribute__((noinline)) int64_t lpr_i915_create_ext_ioctl(uint64_t hand
         next=base.next;
     }
     void *page=0,*aux=0;uint64_t aux_size=0;pacha_fd_t aux_fd=-1;
-    const pacha_fd_t page_fd=lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd=lpr_create_drm_wire_page(&page);
     if(page_fd<0) return page_fd;
     int64_t status=0;
     if(count) {
         /* Only a cached, serialized wire-page owner may borrow its bound
          * auxiliary buffer. Temporary/concurrent owners keep exact-size VMOs.
          * call_transfer already validates/binds this cache and its lifetime. */
-        const int reusable=page_fd==lpr_tty_wire_page_fd && page==lpr_tty_wire_page;
+        const int reusable=page_fd==lpr_drm_wire_page_fd && page==lpr_drm_wire_page;
         status=lpr_drm_aux_create(count*4,reusable,&aux_fd,&aux,&aux_size);
         if(status) goto done;
         lpr_memcpy(aux,regions,count*4);
@@ -49,5 +49,5 @@ static __attribute__((noinline)) int64_t lpr_i915_create_ext_ioctl(uint64_t hand
         else {lpr_memcpy((void *)(uintptr_t)argument,r->data,8);lpr_memcpy((unsigned char *)(uintptr_t)argument+8,&result_handle,4);}
     }
 done:
-    lpr_drm_aux_destroy(aux_fd,aux,aux_size);lpr_destroy_tty_wire_page(page_fd,page);return status;
+    lpr_drm_aux_destroy(aux_fd,aux,aux_size);lpr_destroy_drm_wire_page(page_fd,page);return status;
 }

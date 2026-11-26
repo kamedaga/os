@@ -20,7 +20,10 @@ int64_t lpr_unix_socket_message(uint64_t fd, uint64_t raw, uint64_t flags, int w
     struct lpr_unix_ancillary ancillary = { .control = message.control, .capacity = message.control_length };
     if (writing && message.control_length) {
         int status = lpr_unix_rights_parse(&ancillary);
-        if (status) return status;
+        if (status) {
+            lpr_unix_diag('E', fd, status, 106, message.control_length);
+            return status;
+        }
     }
     lpr_fd_pin_t pin;
     if (fd > LPR_LINUX_FD_MAX || lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, &pin) != 0) return -EBADF;

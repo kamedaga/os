@@ -369,7 +369,11 @@ pub const Store = struct {
     pub fn installView(self: *Store, ref: Ref, count: u32, offset: usize, parent: Ref, parent_count: u32, indices: []const u64, sparse: bool, allocator: storage.Allocator) Error!void {
         if (indices.len == 0 or indices.len > 64 or offset > count or indices.len > count - offset or self == parent.store) return error.InvalidState;
         const source = parent.store orelse return error.InvalidState;
-        for (0..indices.len) |i| try self.prepare(ref, @intCast(offset + i), allocator);
+        // A chunk spans at most two 256-entry leaves. Preparing their
+        // endpoints covers every destination without repeated Store locks.
+        try self.prepare(ref, @intCast(offset), allocator);
+        const last = offset + indices.len - 1;
+        if (offset >> 8 != last >> 8) try self.prepare(ref, @intCast(last), allocator);
         self.lock.lock();
         var valid = self.matches(ref, ref.owner);
         for (0..indices.len) |i| {
@@ -398,13 +402,19 @@ pub const Store = struct {
                 source.lock.unlock();
                 return error.InvalidState;
             }
-            var multiplicity: u32 = 0;
-            for (indices) |other| if (other == index) {
-                multiplicity += 1;
-            };
-            if (@as(u32, source.viewRefsLocked(ix)) + multiplicity > std.math.maxInt(u16)) {
-                source.lock.unlock();
-                return error.OutOfMemory;
+            // No index can occur more often than the chunk length. Only
+            // references near saturation need an exact multiplicity scan;
+            // all checks still precede the first reference increment.
+            const refs: u32 = source.viewRefsLocked(ix);
+            if (refs + indices.len > std.math.maxInt(u16)) {
+                var multiplicity: u32 = 0;
+                for (indices) |other| if (other == index) {
+                    multiplicity += 1;
+                };
+                if (refs + multiplicity > std.math.maxInt(u16)) {
+                    source.lock.unlock();
+                    return error.OutOfMemory;
+                }
             }
             pages[i] = pa;
         }
@@ -950,6 +960,32 @@ test "shared discard view install all or nothing duplicate sparse and late failu
     view.releaseViewRefs(view_ref, root_ref, 8);
     try std.testing.expectEqual(@as(u16, 0), parent.viewRefsLocked(0));
     try std.testing.expectEqual(@as(u16, 0), parent.viewRefsLocked(256));
+}
+
+test "shared discard view chunk crosses leaves and admits exact saturation" {
+    var allocator: storage.TestAllocator = .{};
+    defer allocator.deinit();
+    var parent: Store = .{};
+    const root_ref = parent.init(21);
+    var view: Store = .{};
+    const view_ref = view.init(22);
+    defer { _ = view.clear(view_ref); _ = parent.clear(root_ref); reclaim(); }
+    try parent.prepare(root_ref, 7, allocator.interface());
+    parent.putLocked(7, 4096);
+    const leaf = Directory.get(parent.root, 0, levels).?;
+    const existing = std.math.maxInt(u16) - 63;
+    leaf.view_refs[7] = existing;
+    var indices: [64]u64 = @splat(7);
+    indices[3] = std.math.maxInt(u64);
+    try view.installView(view_ref, 320, 255, root_ref, 8, &indices, true, allocator.interface());
+    try std.testing.expectEqual(std.math.maxInt(u16), parent.viewRefsLocked(7));
+    for (255..319) |dest| {
+        try std.testing.expectEqual(@as(u64, if (dest == 258) 0 else 4096), view.getLocked(@intCast(dest)));
+    }
+    view.releaseViewRefs(view_ref, root_ref, 320);
+    try std.testing.expectEqual(existing, parent.viewRefsLocked(7));
+    // These preexisting references model other views, outside this test.
+    leaf.view_refs[7] = 0;
 }
 
 test "shared discard deferred rejects outside lock and survives forbidden one level reentry" {

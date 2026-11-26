@@ -108,7 +108,7 @@ func TestDefaultSpecUsesExistingAppsAndHasShellClosure(t *testing.T) {
 		"/lib/ld-musl-x86_64.so.1", "/lib/libc.so",
 		"/lib/linux/ld-musl-x86_64.so.1",
 		"/lib/libc.musl-x86_64.so.1",
-		"/lib/pacha/lpr-linux-x86_64.so",
+		"/lib/pacha/lpr/default.so",
 		"/sbin/filed.elf", "/sbin/lpr_supervisor.elf",
 		"/srv/termd.elf", "/srv/unixd.elf",
 		"/usr/lib/kobox/linux_tty_core.ko",

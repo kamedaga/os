@@ -13,6 +13,7 @@ struct ph_fs_channel_config;
  * Errors retain received capabilities for owner cleanup, never lose them. */
 int filed_storage_owner_take_shared(struct filed_storage_owner *, uint64_t id,
     uint64_t sequence, uint64_t length, pacha_fd_t *fd);
+int filed_storage_owner_bind_backlight(struct filed_storage_owner *, pacha_fd_t);
 int filed_storage_owner_cancel_shared(struct filed_storage_owner *);
 
 int filed_storage_owner_create(pacha_fd_t bootfs_fd, uint64_t bootfs_size,
@@ -34,7 +35,16 @@ int filed_storage_owner_client_config(struct filed_storage_owner *, uint64_t cli
     struct ph_fs_channel_config *);
 int filed_storage_owner_client_bind(struct filed_storage_owner *,
     const struct ph_fs_channel_config *, pacha_fd_t vmo_fd, pacha_fd_t doorbell_fd);
-int filed_storage_owner_client_release(struct filed_storage_owner *, uint64_t channel_id);
+/* Asynchronous retirement for a dead client. BEGIN sends RELEASE once; storage
+ * defers RELEASED until the queue's accepted jobs are collected, so the ACK
+ * may be consumed by any later management wait. POLL returns 1 and refunds
+ * the reservation after that ACK, 0 while it is pending. RECEIVE_PENDING
+ * drains management packets without blocking; EVENT_FD becomes readable when
+ * one is queued. All four require the same serialization as the calls. */
+int filed_storage_owner_client_release_begin(struct filed_storage_owner *, uint64_t channel_id);
+int filed_storage_owner_client_release_poll(struct filed_storage_owner *, uint64_t channel_id);
+int filed_storage_owner_receive_pending(struct filed_storage_owner *);
+pacha_fd_t filed_storage_owner_event_fd(const struct filed_storage_owner *);
 int filed_storage_owner_call(struct filed_storage_owner *owner,
     const uint8_t *request, size_t request_size, uint8_t *response,
     size_t response_capacity, size_t *used);

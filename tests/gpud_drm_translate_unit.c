@@ -211,11 +211,11 @@ static void amdgpu_atomic_multi_output(void) {
         .data_size = sizeof(gpud_drm_mode_atomic_wire_t)};
     gpud_drm_mode_atomic_wire_t wire = {.flags =
         GPUD_DRM_MODE_PAGE_FLIP_EVENT | GPUD_DRM_MODE_ATOMIC_NONBLOCK,
-        .count_objs = 6, .total_props = 48,
+        .count_objs = 42, .total_props = 84,
         .user_data = UINT64_C(0x123456789abcdef0)};
     for (unsigned i = 0; i < wire.count_objs; ++i) {
         wire.objects[i] = 100 + i;
-        wire.object_prop_counts[i] = 8;
+        wire.object_prop_counts[i] = i < 6 ? 8 : 1;
     }
     for (unsigned i = 0; i < wire.total_props; ++i) {
         wire.props[i] = 200 + i;
@@ -234,8 +234,8 @@ static void amdgpu_atomic_multi_output(void) {
     assert(length == KB2_GPU_DRM_MODE_RECORD_ATOMIC_REQUEST_SIZE);
     assert(read_u64(data + KB2_GPU_DRM_MODE_RECORD_ATOMIC_REQUEST_EVENT_TOKEN_OFFSET) ==
         wire.user_data);
-    assert(translation.staged_input_size == 6 *
-        KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT_SIZE + 48 *
+    assert(translation.staged_input_size == wire.count_objs *
+        KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT_SIZE + wire.total_props *
         KB2_GPU_DRM_MODE_RECORD_ATOMIC_PROPERTY_SIZE);
     wire.flags = GPUD_DRM_MODE_ATOMIC_NONBLOCK;
     memcpy(request.data, &wire, sizeof(wire));
@@ -566,6 +566,29 @@ static void legacy_framebuffer_commands(void) {
         read_u64(data) == 1 && data[8] == fb_id && !data[12]);
 
     memset(request.data, 0, sizeof(fb_id));
+    expect_failure(&request, -EINVAL);
+
+    uint32_t close_args[2] = {fb_id, 0};
+    request.request = GPUD_DRM_IOCTL_MODE_CLOSEFB;
+    request.arg_size = request.data_size = sizeof(close_args);
+    memcpy(request.data, close_args, sizeof(close_args));
+    assert(!gpud_drm_ioctl_encode(&translation, &binding, &request, 0));
+    command = decode_queue(&translation, KB2_GPU_QUEUE_DISPLAY);
+    data = kb2_gpu_command_inline_data(&command, &size);
+    assert(command.command_id == KB2_GPU_DRM_MODE_COMMAND_CLOSE_FB &&
+        size == KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_SIZE &&
+        read_u64(data) == 1 && data[8] == fb_id && !data[12]);
+    request.arg_size = 4;
+    expect_failure(&request, -EINVAL);
+    request.arg_size = 8;
+    request.data_size = 4;
+    expect_failure(&request, -EINVAL);
+    request.data_size = 8;
+    close_args[1] = 1;
+    memcpy(request.data, close_args, sizeof(close_args));
+    expect_failure(&request, -EINVAL);
+    close_args[0] = close_args[1] = 0;
+    memcpy(request.data, close_args, sizeof(close_args));
     expect_failure(&request, -EINVAL);
 }
 

@@ -116,3 +116,24 @@ int filedfs_call(pacha_fd_t endpoint,kb2_fs_request_t *r,const char *path,
     free(tail);
     return status;
 }
+
+int filed_client_sync_root(pacha_fd_t endpoint)
+{
+    kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_OPENAT2, .flags = 00200000};
+    kb2_fs_response_t response;
+    size_t count = 0;
+    int error = filedfs_call(endpoint, &request, "/", NULL, NULL, 0,
+        NULL, 0, &response, NULL, 0, NULL, &count);
+    if (error) return error;
+    if (response.result < 0) return (int)response.result;
+    uint64_t handle = response.handle;
+    request = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_SYNCFS, .handle = handle};
+    error = filedfs_call(endpoint, &request, NULL, NULL, NULL, 0,
+        NULL, 0, &response, NULL, 0, NULL, &count);
+    if (!error && response.result < 0) error = (int)response.result;
+    request = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_CLOSE, .handle = handle};
+    int closed = filedfs_call(endpoint, &request, NULL, NULL, NULL, 0,
+        NULL, 0, &response, NULL, 0, NULL, &count);
+    if (!closed && response.result < 0) closed = (int)response.result;
+    return error ? error : closed;
+}

@@ -25,8 +25,10 @@ int lpr_manifest_layout(
     uint64_t ofd_count,
     uint64_t capability_count,
     uint64_t record_bytes,
+    uint64_t seccomp_bytes,
     lpr_manifest_layout_t *out)
 {
+    uint64_t records_end = 0;
     uint64_t entries = 0;
     uint64_t ofds = 0;
     uint64_t capabilities = 0;
@@ -41,8 +43,13 @@ int lpr_manifest_layout(
     if (lpr_manifest_add(out->entry_offset, entries, &out->ofd_offset) != 0 ||
         lpr_manifest_add(out->ofd_offset, ofds, &out->capability_offset) != 0 ||
         lpr_manifest_add(out->capability_offset, capabilities, &out->record_offset) != 0 ||
-        lpr_manifest_add(out->record_offset, record_bytes, &out->byte_size) != 0)
+        lpr_manifest_add(out->record_offset, record_bytes, &records_end) != 0 ||
+        lpr_manifest_add(records_end, 7u, &out->seccomp_offset) != 0)
     {
+        return -1;
+    }
+    out->seccomp_offset &= ~(uint64_t)7u;
+    if (lpr_manifest_add(out->seccomp_offset, seccomp_bytes, &out->byte_size) != 0) {
         return -1;
     }
     return 0;
@@ -55,7 +62,9 @@ int lpr_manifest_begin(
     uint64_t entry_count,
     uint64_t ofd_count,
     uint64_t capability_count,
-    uint64_t record_bytes)
+    uint64_t record_bytes,
+    uint64_t seccomp_filter_count,
+    uint64_t seccomp_bytes)
 {
     if (memory == NULL || layout == NULL || layout->byte_size > capacity) {
         return -1;
@@ -75,9 +84,14 @@ int lpr_manifest_begin(
     manifest->capability_count = capability_count;
     manifest->record_offset = layout->record_offset;
     manifest->record_bytes = record_bytes;
+    manifest->seccomp_offset = layout->seccomp_offset;
+    manifest->seccomp_filter_count = seccomp_filter_count;
+    manifest->seccomp_bytes = seccomp_bytes;
     manifest->cwd_capability_index = UINT64_MAX;
     /* Initial launches (including seed0root) use Linux int FD policy.
      * Exec replaces these with the parent's snapshot before sealing. */
+    manifest->memlock_soft = 64 * 1024;
+    manifest->memlock_hard = UINT64_MAX;
     manifest->nofile_soft = manifest->nofile_hard = (uint64_t)INT32_MAX + 1u;
     return 0;
 }
@@ -120,12 +134,48 @@ int lpr_manifest_seal(lpr_manifest_t *manifest, uint64_t capacity)
     return 0;
 }
 
+/* The structure of the seccomp section; the programs themselves are
+ * verified by the runtime that installs them. */
+static int lpr_manifest_seccomp_valid(const lpr_manifest_t *manifest)
+{
+    if (manifest->seccomp_mode == LPR_MANIFEST_SECCOMP_DISABLED ||
+        manifest->seccomp_mode == LPR_MANIFEST_SECCOMP_STRICT)
+        return manifest->seccomp_filter_count == 0 && manifest->seccomp_bytes == 0;
+    if (manifest->seccomp_mode != LPR_MANIFEST_SECCOMP_FILTER ||
+        manifest->seccomp_filter_count == 0 ||
+        (manifest->seccomp_offset & 7u) != 0 ||
+        manifest->seccomp_offset > manifest->byte_size ||
+        manifest->seccomp_bytes > manifest->byte_size - manifest->seccomp_offset)
+        return 0;
+    const uint8_t *cursor = (const uint8_t *)manifest + manifest->seccomp_offset;
+    uint64_t left = manifest->seccomp_bytes;
+    uint64_t path = 0;
+    for (uint64_t i = 0; i < manifest->seccomp_filter_count; ++i) {
+        if (left < sizeof(lpr_manifest_seccomp_filter_t)) return 0;
+        const lpr_manifest_seccomp_filter_t *filter =
+            (const lpr_manifest_seccomp_filter_t *)cursor;
+        const uint64_t insns = filter->insn_count;
+        if (insns == 0 || insns > LPR_MANIFEST_SECCOMP_MAX_INSNS ||
+            (filter->flags & ~(uint32_t)LPR_MANIFEST_SECCOMP_FILTER_LOG) != 0)
+            return 0;
+        /* MAX_INSNS_PER_PATH for the whole chain, as each attach checked. */
+        path += insns + (i ? LPR_MANIFEST_SECCOMP_PENALTY : 0u);
+        if (path > LPR_MANIFEST_SECCOMP_MAX_PATH) return 0;
+        const uint64_t bytes = sizeof(*filter) + insns * 8u;
+        if (bytes > left) return 0;
+        cursor += bytes;
+        left -= bytes;
+    }
+    return left == 0;
+}
+
 int lpr_manifest_validate(const void *memory, uint64_t capacity)
 {
     const lpr_manifest_t *manifest = memory;
     if (manifest == NULL || capacity < sizeof(*manifest) ||
         manifest->magic != LPR_MANIFEST_MAGIC ||
         manifest->entry_offset != sizeof(*manifest) ||
+        manifest->memlock_soft > manifest->memlock_hard ||
         manifest->nofile_soft > manifest->nofile_hard ||
         manifest->nofile_hard > (uint64_t)INT32_MAX + 1u ||
         manifest->byte_size < sizeof(*manifest) || manifest->byte_size > capacity ||
@@ -136,7 +186,8 @@ int lpr_manifest_validate(const void *memory, uint64_t capacity)
         !lpr_manifest_range(manifest->capability_offset, manifest->capability_count,
             sizeof(lpr_manifest_capability_t), manifest->byte_size) ||
         manifest->record_offset > manifest->byte_size ||
-        manifest->record_bytes > manifest->byte_size - manifest->record_offset)
+        manifest->record_bytes > manifest->byte_size - manifest->record_offset ||
+        !lpr_manifest_seccomp_valid(manifest))
     {
         return 0;
     }

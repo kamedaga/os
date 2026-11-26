@@ -48,7 +48,9 @@ static struct ph_fs_shared_export **shared_find(struct ph_fs_queue *queue, uint6
     return link;
 }
 
-static int shared_create(void *context, uint64_t client, uint64_t sequence,
+static int wake(void *context);
+
+static int shared_create_mode(bool lazy, void *context, uint64_t client, uint64_t sequence,
     const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
     struct ph_fs_queue *queue = context;
     if (!count || flags & ~UINT64_C(3)) return -EINVAL;
@@ -61,7 +63,8 @@ static int shared_create(void *context, uint64_t client, uint64_t sequence,
     if (flags & 1) rights |= PACHA_FD_RIGHT_MAP_WRITE;
     if (flags & 2) rights |= PACHA_FD_RIGHT_MAP_EXEC;
     long fd = pacha_syscall5(PACHA_FD_SYSCALL_VMO_CREATE_PAGE_VIEW,
-        ph_core.ram_fd, (uintptr_t)pages, count, rights | PACHA_FD_RIGHT_REVOKE,
+        ph_core.ram_fd, (uintptr_t)pages, count, rights | PACHA_FD_RIGHT_REVOKE |
+            (lazy ? PACHA_FD_RIGHT_PAGER_ATTACH : 0),
         PACHA_FD_FLAG_CLOEXEC | PACHA_FD_FLAG_PRIVATE | PACHA_VMO_PAGE_VIEW_SPARSE);
     if (fd < 16) { ph_free(view, sizeof(*view)); return -ENOMEM; }
     uint64_t mask = shared_lock(queue);
@@ -74,10 +77,77 @@ static int shared_create(void *context, uint64_t client, uint64_t sequence,
     *view = (struct ph_fs_shared_export){.id = ++queue->next_shared,
         .client = client, .sequence = sequence, .fd = fd, .rights = rights,
         .next = queue->shared_exports, .state = FS_EXPORT_PENDING};
+    if (lazy) {
+        if (pacha_syscall4(PACHA_PAGER_SYSCALL_ATTACH, queue->pager_port, fd, view->id, 0)) {
+            shared_unlock(queue, mask);
+            pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, fd);
+            ph_free(view, sizeof(*view));
+            return -EIO;
+        }
+    }
     queue->shared_exports = view;
     *id = view->id;
     shared_unlock(queue, mask);
     return 0;
+}
+
+static void *pager_receive(void *arg) {
+    struct ph_fs_queue *queue = arg;
+    for (;;) {
+        struct pacha_pager_event event = {0};
+        unsigned state = atomic_load(&queue->pager_state);
+        if (state == 2) return NULL;
+        if (state == 1) {
+            ph_wait(&queue->pager_state, 1);
+            continue;
+        }
+        long status = pacha_syscall3(PACHA_PAGER_SYSCALL_WAIT, queue->pager_port,
+            (uintptr_t)&event, 0);
+        if (status == PACHA_SYSCALL_ERR_NOT_READY) continue;
+        if (status) return NULL;
+        if (event.kind != PACHA_PAGER_EVENT_FAULT) continue;
+        queue->pager_event = event;
+        unsigned idle = 0;
+        if (!atomic_compare_exchange_strong(&queue->pager_state, &idle, 1))
+            return NULL;
+        PH_OK(wake(queue));
+    }
+}
+
+static int shared_create(void *context, uint64_t client, uint64_t sequence,
+    const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
+    return shared_create_mode(false, context, client, sequence, pages, count, flags, id);
+}
+
+static int shared_create_lazy(void *context, uint64_t client, uint64_t sequence,
+    const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
+    struct ph_fs_queue *queue = context;
+    /* Creation is serialized by the filesystem export registry. Start the
+     * receiver before exposing a view that could park a faulting client. */
+    if (!queue->pager_receiver) {
+        long port = pacha_syscall1(PACHA_PAGER_SYSCALL_PORT_CREATE, PACHA_FD_FLAG_PRIVATE);
+        if (port < 16) return -ENOMEM;
+        queue->pager_port = port;
+        queue->pager_receiver = ph_thread_create(pager_receive, queue);
+        if (!queue->pager_receiver) {
+            pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, port);
+            queue->pager_port = 0;
+            return -ENOMEM;
+        }
+    }
+    return shared_create_mode(true, context, client, sequence, pages, count, flags, id);
+}
+
+static int shared_supply(void *context, uint64_t id, uint64_t generation,
+    uint64_t request, uint64_t offset, uint64_t pfn) {
+    struct ph_fs_queue *queue = context;
+    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, &pfn, 1, false))
+        return -EIO;
+    struct pacha_pager_supply reply = {.key=id, .vmo_generation=generation,
+        .request_id=request, .source_fd=ph_core.ram_fd, .source_offset=pfn*4096,
+        .target_offset=offset, .length=4096};
+    return pacha_syscall2(PACHA_PAGER_SYSCALL_SUPPLY, queue->pager_port,
+        (uintptr_t)&reply) ? -EIO : 0;
 }
 
 static int shared_refresh(void *context, uint64_t id, const uint64_t *pages, size_t count) {
@@ -402,6 +472,17 @@ static int client_prepare(struct ph_fs_queue *queue, struct ph_ipc_packet *packe
 static int prepare(void *context, struct ph_ipc_packet *packet) {
     struct ph_fs_queue *queue = context;
     if (queue->closing || packet->generation != queue->config[0].generation) return fault(queue);
+    if (packet->operation == PH_FS_BACKLIGHT_BIND) {
+        if (queue->next_backlight.generation || packet->fd_count != 1 ||
+            packet->correlation || packet->value ||
+            packet->fds[0].rights != PH_FS_BACKLIGHT_RIGHTS ||
+            packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC || packet->fds[0].transfer_flags)
+            return fault(queue);
+        int error = ph_ipc_init(&queue->next_backlight, packet->fds[0].fd, packet->generation);
+        if (error) return error;
+        packet->fds[0].fd = PH_IPC_NO_FD;
+        return PH_LIFECYCLE_SERVICE_IDLE;
+    }
     if (packet->operation == PACHA_PRESSURE_BIND) {
         if (queue->pressure.generation || packet->fd_count != 1 || packet->correlation || packet->value ||
             packet->fds[0].rights != PACHA_PRESSURE_RIGHTS ||
@@ -829,6 +910,7 @@ static int start(void *context, void *linux_service) {
     queue->filesystem = io->filesystem;
     struct kobox_linux_fs_shared_ops shared_ops = {.context = queue,
         .budget_bytes = ph_core.ram_size / 8, .create = shared_create,
+        .create_lazy = shared_create_lazy, .supply = shared_supply,
         .refresh = shared_refresh, .collect_dirty = shared_collect_dirty,
         .retire = shared_retire};
     int error = queue->shared_bind(io->filesystem, &shared_ops);
@@ -903,10 +985,45 @@ disconnected:
     return 0;
 }
 
+static int backlight_level(void *context, unsigned attr, bool write, unsigned level)
+{
+    struct ph_fs_queue *queue = context;
+    struct pacha_ipc_msg request = {.word0 = attr, .word1 = write, .word2 = level};
+    struct pacha_ipc_msg reply = {0};
+    long status = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_CALL, queue->backlight.fd,
+        &request, &reply, 5000, PACHA_WAIT_UNINTERRUPTIBLE, NULL);
+    return status ? -EIO : (int)(int64_t)reply.word0;
+}
+
+static void detach_backlight(struct ph_fs_queue *queue)
+{
+    if (!queue->backlight.generation) return;
+    queue->backlight_detach();
+    PH_OK(ph_ipc_destroy(&queue->backlight, queue->config[0].generation));
+}
+
 static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool quiescing) {
     struct ph_fs_queue *queue = context;
     (void)linux_service;
     if (!queue->workers) return -EPROTO;
+    if (atomic_load(&queue->pager_state) == 1) {
+        struct pacha_pager_event e = queue->pager_event;
+        int error = queue->shared_fault(queue->filesystem, e.key, e.vmo_generation,
+            e.request_id, e.page_offset);
+        if (error) pacha_syscall5(PACHA_PAGER_SYSCALL_FAIL, queue->pager_port, e.key,
+            e.vmo_generation, e.request_id, error == -ENXIO ?
+                PACHA_PAGER_FAIL_EOF_OR_TRUNCATE : PACHA_PAGER_FAIL_IO);
+        atomic_store(&queue->pager_state, 0);
+        ph_wake(&queue->pager_state);
+    }
+    if (queue->next_backlight.generation) {
+        detach_backlight(queue);
+        queue->backlight = queue->next_backlight;
+        memset(&queue->next_backlight, 0, sizeof(queue->next_backlight));
+        struct kobox_fs_backlight_ops ops = {.context = queue, .level = backlight_level};
+        int error = queue->backlight_attach("intel_backlight", &ops);
+        if (error) PH_OK(ph_ipc_destroy(&queue->backlight, queue->config[0].generation));
+    }
     if (quiescing && !queue->closing) {
         queue->closing = 1;
         int error = queue->close(queue->workers);
@@ -938,11 +1055,19 @@ static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool 
 static int finish(void *context, void *linux_service) {
     struct ph_fs_queue *queue = context;
     (void)linux_service;
+    detach_backlight(queue);
     queue->pressure_stop();
     if (!queue->workers) return 0;
     PH_CHECK(!queue->inflight);
     int error = queue->close(queue->workers);
     if (!error) error = queue->shared_close(queue->filesystem);
+    if (!error && queue->pager_receiver) {
+        atomic_store(&queue->pager_state, 2);
+        ph_wake(&queue->pager_state);
+        PH_OK(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, queue->pager_port));
+        PH_OK(ph_thread_join(queue->pager_receiver));
+        queue->pager_receiver = NULL;
+    }
     if (!error) error = queue->destroy(queue->workers);
     if (!error) queue->workers = NULL;
     return error;
@@ -1128,11 +1253,14 @@ int ph_fs_queue_init(struct ph_fs_queue *queue, void *core,
     if (!symbol) return -ENOENT; \
     memcpy(&queue->member, &symbol, sizeof(queue->member)); \
 } while (0)
+    LOAD(backlight_attach, "kobox_linux_fs_backlight_attach");
+    LOAD(backlight_detach, "kobox_linux_fs_backlight_detach");
     LOAD(pressure_start, "kobox_linux_pressure_start");
     LOAD(pressure_submit, "kobox_linux_pressure_submit");
     LOAD(pressure_collect, "kobox_linux_pressure_collect");
     LOAD(pressure_stop, "kobox_linux_pressure_stop");
     LOAD(create, "kobox_linux_fs_workers_create");
+    LOAD(shared_fault, "kobox_linux_fs_service_shared_fault");
     LOAD(shared_bind, "kobox_linux_fs_service_shared_bind");
     LOAD(shared_close, "kobox_linux_fs_service_shared_close");
     LOAD(submit, "kobox_linux_fs_workers_submit");

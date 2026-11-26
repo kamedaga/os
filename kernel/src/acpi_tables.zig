@@ -35,40 +35,81 @@ pub fn tableResultAt(address: u64, signature: *const [4]u8, minimum: usize) ?Tab
     return .{ .physical = .fromInt(address), .bytes = bytes };
 }
 
-fn fromRoot(address: u64, xsdt: bool, signature: *const [4]u8, minimum: usize) ?Table {
-    const root = (tableResultAt(address, if (xsdt) "XSDT" else "RSDT", header_size) orelse return null).bytes;
-    const stride: usize = if (xsdt) 8 else 4;
-    if ((root.len - header_size) % stride != 0) return null;
-    var offset: usize = header_size;
-    while (offset < root.len) : (offset += stride) {
-        const child: u64 = if (xsdt)
-            std.mem.readInt(u64, root[offset..][0..8], .little)
-        else
-            read32(root, offset);
-        if (tableResultAt(child, signature, minimum)) |table| return table;
-    }
-    return null;
-}
+pub const RootEntries = struct {
+    remaining: []const u8,
+    stride: usize,
 
-/// Firmware tables are only dereferenced in the checked high firmware window.
-/// This discovers bytes; each consumer validates its own table payload.
-pub fn findTable(rsdp_paddr: u64, signature: *const [4]u8, min_size: usize) ?Table {
+    fn init(address: u64, xsdt: bool) ?RootEntries {
+        const root = tableResultAt(address, if (xsdt) "XSDT" else "RSDT", header_size) orelse return null;
+        const stride: usize = if (xsdt) 8 else 4;
+        const entries = root.bytes[header_size..];
+        if (entries.len % stride != 0) return null;
+        return .{ .remaining = entries, .stride = stride };
+    }
+
+    fn nextAddress(self: *RootEntries) ?u64 {
+        if (self.remaining.len == 0) return null;
+        const entry = self.remaining;
+        self.remaining = entry[self.stride..];
+        return if (self.stride == 8) std.mem.readInt(u64, entry[0..8], .little) else read32(entry, 0);
+    }
+
+    pub fn nextMatching(self: *RootEntries, signature: *const [4]u8, minimum: usize) ?Table {
+        while (self.nextAddress()) |child| {
+            if (tableResultAt(child, signature, minimum)) |table| return table;
+        }
+        return null;
+    }
+
+    /// An AML consumer cannot safely use a partial namespace. Unlike lookup
+    /// for an optional device, surface unreadable entries and corrupt SSDTs.
+    pub fn nextSsdt(self: *RootEntries) error{InvalidTable}!?Table {
+        while (self.nextAddress()) |child| {
+            if (child == 0) continue;
+            const header = physicalBytes(child, header_size) orelse return error.InvalidTable;
+            if (std.mem.eql(u8, header[0..4], "SSDT"))
+                return tableResultAt(child, "SSDT", header_size) orelse error.InvalidTable;
+        }
+        return null;
+    }
+};
+
+const Roots = struct { xsdt: u64 = 0, rsdt: u32 };
+
+fn firmwareRoots(rsdp_paddr: u64) ?Roots {
     const legacy = physicalBytes(rsdp_paddr, 20) orelse return null;
     if (!std.mem.eql(u8, legacy[0..8], "RSD PTR ") or !checksumOk(legacy)) return null;
+    var roots: Roots = .{ .rsdt = read32(legacy, 16) };
     if (legacy[15] >= 2) {
         if (physicalBytes(rsdp_paddr, 36)) |extended| {
             const size = read32(extended, 20);
             if (size >= 36 and size <= 4096) {
                 if (physicalBytes(rsdp_paddr, size)) |rsdp| {
                     if (checksumOk(rsdp)) {
-                        const xsdt = std.mem.readInt(u64, rsdp[24..32], .little);
-                        if (fromRoot(xsdt, true, signature, min_size)) |table| return table;
+                        roots.xsdt = std.mem.readInt(u64, rsdp[24..32], .little);
                     }
                 }
             }
         }
     }
-    return fromRoot(read32(legacy, 16), false, signature, min_size);
+    return roots;
+}
+
+/// SSDTs augment a single AML namespace in firmware order. Mixing entries
+/// from both roots would publish definitions twice on dual-root firmware.
+pub fn rootEntries(rsdp_paddr: u64) ?RootEntries {
+    const roots = firmwareRoots(rsdp_paddr) orelse return null;
+    return RootEntries.init(roots.xsdt, true) orelse RootEntries.init(roots.rsdt, false);
+}
+
+pub fn findTable(rsdp_paddr: u64, signature: *const [4]u8, min_size: usize) ?Table {
+    const roots = firmwareRoots(rsdp_paddr) orelse return null;
+    if (RootEntries.init(roots.xsdt, true)) |entries| {
+        var it = entries;
+        if (it.nextMatching(signature, min_size)) |table| return table;
+    }
+    var it = RootEntries.init(roots.rsdt, false) orelse return null;
+    return it.nextMatching(signature, min_size);
 }
 
 test "ACPI checked physical ranges reject null overflow and inaccessible tables" {
@@ -110,11 +151,48 @@ pub fn tableAt(address: u64, signature: *const [4]u8, minimum: usize) ?[]const u
     return (tableResultAt(address, signature, minimum) orelse return null).bytes;
 }
 
+/// FADT stores the DSDT address outside the root pointer array. A nonzero
+/// extended address supersedes the legacy address, even if it is invalid.
+pub fn dsdtFromFadt(fadt: []const u8) ?Table {
+    if (fadt.len < 44) return null;
+    const extended = if (fadt.len >= 148) std.mem.readInt(u64, fadt[140..148], .little) else 0;
+    return tableResultAt(if (extended != 0) extended else read32(fadt, 40), "DSDT", header_size);
+}
+
 fn fixtureChecksum(bytes: []u8, index: usize) void {
     bytes[index] = 0;
     var sum: u8 = 0;
     for (bytes) |byte| sum +%= byte;
     bytes[index] = 0 -% sum;
+}
+
+test "ACPI SSDTs retain firmware order and reject an incomplete namespace" {
+    const fixture = @import("memory/physical_access_test.zig");
+    var storage: [4096]u8 align(4096) = @splat(0);
+    const base: u64 = 0x100000;
+    fixture.mapping = .{ .physical = base, .bytes = &storage };
+    defer fixture.mapping = null;
+    const root = storage[0..68];
+    @memcpy(root[0..4], "XSDT");
+    std.mem.writeInt(u32, root[4..8], root.len, .little);
+    inline for (.{ 512, 0, 384, 256 }, 0..) |offset, i|
+        std.mem.writeInt(u64, root[36 + 8*i ..][0..8], if (offset == 0) 0 else base + offset, .little);
+    fixtureChecksum(root, 9);
+    inline for (.{ 256, 384, 512 }) |offset| {
+        const child = storage[offset..][0..36];
+        @memcpy(child[0..4], if (offset == 384) "APIC" else "SSDT");
+        std.mem.writeInt(u32, child[4..8], child.len, .little);
+        fixtureChecksum(child, 9);
+    }
+    const entries = RootEntries.init(base, true).?;
+    var it = entries;
+    try std.testing.expectEqual(base + 512, (try it.nextSsdt()).?.physical.toInt());
+    try std.testing.expectEqual(base + 256, (try it.nextSsdt()).?.physical.toInt());
+    try std.testing.expect((try it.nextSsdt()) == null);
+    storage[265] +%= 1;
+    it = entries;
+    _ = try it.nextSsdt();
+    try std.testing.expectError(error.InvalidTable, it.nextSsdt());
 }
 
 test "ACPI address domains nonidentity traversal retains physical and rejects malformed tables" {

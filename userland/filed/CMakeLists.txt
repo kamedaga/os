@@ -32,6 +32,7 @@ set(FILED_EXTRA_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/image.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/map.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/plan.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/runtime_variant.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/script.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/start.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/native/native.c"

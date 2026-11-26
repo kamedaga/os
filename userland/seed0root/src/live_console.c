@@ -38,6 +38,7 @@ struct live_input_slot {
 };
 
 struct live_console {
+    int japanese_keymap;
     struct live_client termd, inputd;
     struct live_input_slot *slots;
     size_t slot_count;
@@ -521,6 +522,24 @@ static void input_slot_close(struct live_console *console, size_t index)
     *slot = (struct live_input_slot){.notify_fd = -1};
 }
 
+/* Japanese 106-key ASCII levels, matching the Niri XKB jp layout.
+ * Input-method keys do not emit characters in the text console. */
+static const struct {
+    char plain;
+    char shifted;
+} jp_keys[125] = {
+    [3] = {'2', '"'}, [7] = {'6', '&'}, [8] = {'7', '\''},
+    [9] = {'8', '('}, [10] = {'9', ')'}, [11] = {'0', '~'},
+    [12] = {'-', '='}, [13] = {'^', '~'}, [26] = {'@', '`'},
+    [27] = {'[', '{'}, [39] = {';', '+'}, [40] = {':', '*'},
+    [43] = {']', '}'}, [89] = {'\\', '_'}, [124] = {'\\', '|'},
+};
+
+void live_console_set_japanese_keymap(struct live_console *console, int enabled)
+{
+    if (console) console->japanese_keymap = enabled;
+}
+
 static void key_event(struct live_console *console, uint16_t code, int32_t value)
 {
     if ((code == 104 || code == 109) && value != 0 &&
@@ -589,10 +608,17 @@ static void key_event(struct live_console *console, uint16_t code, int32_t value
         [41]='~',[43]='|',[44]='Z',[45]='X',[46]='C',[47]='V',[48]='B',
         [49]='N',[50]='M',[51]='<',[52]='>',[53]='?',[57]=' '
     };
-    if (code < sizeof(plain) && plain[code]) {
-        const int shift = (console->modifiers & VTERM_MOD_SHIFT) != 0;
-        vterm_keyboard_unichar(console->vt,
-            (uint8_t)(shift ? shifted[code] : plain[code]),
+    const int shift = (console->modifiers & VTERM_MOD_SHIFT) != 0;
+    char character = 0;
+    if (console->japanese_keymap && code == 41) return;
+    if (console->japanese_keymap && code < sizeof(jp_keys) / sizeof(jp_keys[0]) &&
+        jp_keys[code].plain) {
+        character = shift ? jp_keys[code].shifted : jp_keys[code].plain;
+    } else if (code < sizeof(plain)) {
+        character = shift ? shifted[code] : plain[code];
+    }
+    if (character) {
+        vterm_keyboard_unichar(console->vt, (uint8_t)character,
             (VTermModifier)(console->modifiers & ~VTERM_MOD_SHIFT));
     }
 }
@@ -992,11 +1018,14 @@ void live_console_report_installer_error(struct live_console *console, int statu
 int live_console_step(struct live_console *console)
 {
     if (console == NULL) return -22;
-    /* The GPU owner still relies on this process's control endpoint. After
-     * handoff, neither background TTY/input failures nor desktop keystrokes
-     * belong to the boot console. Its timer loop keeps supervising services. */
-    if (console->display_handed_off) return 0;
     int changed = 0;
+    if (console->display_handed_off) {
+        /* startx and the session bus can still write to the boot shell's
+         * slave PTY. Keep consuming its output after DRM takes the screen.
+         * A terminal error must not stop GPU control endpoint supervision. */
+        (void)drain_master(console, &changed);
+        return 0;
+    }
     int status = scan_inputs(console);
     if (status == 0) {
         for (size_t i = 0; i < console->slot_count; i++) {

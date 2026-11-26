@@ -320,6 +320,21 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     if (thread_fd < 16) {
         return -12;
     }
+    if (plan->initial_pkru != 0) {
+        /* Set before START (and before EXEC_FROM installs the thread): a new
+         * thread otherwise begins with every key open, and its first
+         * instruction is guest code. */
+        struct pacha_thread_context context;
+        int context_status = pacha_thread_get_context(thread_fd, &context);
+        if (context_status == 0) {
+            context.pkru = plan->initial_pkru;
+            context_status = pacha_thread_set_context(thread_fd, &context);
+        }
+        if (context_status != 0) {
+            (void)pacha_fd_close(thread_fd);
+            return context_status;
+        }
+    }
     stage_start = lpr_exec_now_ns();
     stage_start_cycles = lpr_exec_now_cycles();
     if (start_thread) {

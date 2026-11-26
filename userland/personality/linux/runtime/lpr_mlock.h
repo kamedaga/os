@@ -4,6 +4,11 @@
 
 int64_t lpr_linux_mlock(uint64_t address,uint64_t length,uint64_t limit);
 int64_t lpr_linux_munlock(uint64_t address,uint64_t length);
+int64_t lpr_linux_mlockall(uint64_t flags, uint64_t limit, uint64_t heap_end,
+    uint64_t heap_reserve_end);
+int64_t lpr_linux_munlockall(void);
+int64_t lpr_mlock_admit_mapping(uint64_t address,uint64_t length,uint64_t limit);
+int64_t lpr_mlock_finish_mapping(uint64_t address,uint64_t length,uint64_t prot);
 /* Serialize application mapping replacement with the small set of locked
  * intervals. Successful begin owns the lock and reserves one possible split. */
 int64_t lpr_mlock_vm_begin(void);

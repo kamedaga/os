@@ -30,6 +30,9 @@ static struct { char path[128]; uint64_t cycles, count, bytes; } lpr_gui_preads[
 static unsigned lpr_gui_pread_count;
 static struct { char path[128]; uint64_t cycles, count, missing; } lpr_gui_stats[128];
 static unsigned lpr_gui_stat_count;
+static struct { uint64_t nr, count, cycles; char path[128]; } lpr_gui_path_ops[1024];
+static unsigned lpr_gui_path_op_count;
+
 
 /* The native debug UART can interleave bytes from different CPUs. Measured
  * applications redirect stderr to /dev/hvc0; TERMD serializes each short
@@ -78,6 +81,8 @@ static void lpr_gui_init(void)
     lpr_gui_pread_count = 0;
     lpr_memset(lpr_gui_preads, 0, sizeof(lpr_gui_preads));
     lpr_gui_stat_count = 0;
+    lpr_gui_path_op_count = 0;
+    lpr_memset(lpr_gui_path_ops, 0, sizeof(lpr_gui_path_ops));
     lpr_memset(lpr_gui_stats, 0, sizeof(lpr_gui_stats));
     lpr_gui_wait_dropped = lpr_gui_peer_dropped = 0;
     lpr_gui_file_seen[0] = lpr_gui_file_seen[1] = 0;
@@ -97,7 +102,16 @@ static void lpr_gui_init(void)
     else if (lpr_strcmp(base, "xfce4-mime-helper") == 0) lpr_gui_selected = 5;
     else if (lpr_strcmp(base, "xfce4-panel") == 0) lpr_gui_selected = 6;
     else if (lpr_strcmp(base, "Xorg") == 0) lpr_gui_selected = 7;
+    else if (lpr_strcmp(base, "dolphin") == 0) lpr_gui_selected = 8;
+    else if (lpr_strcmp(base, "netsurf-gtk3") == 0) lpr_gui_selected = 9;
+    else if (lpr_strcmp(base, "plasmashell") == 0) lpr_gui_selected = 10;
+    else if (lpr_strcmp(base, "firefox") == 0 || lpr_strcmp(base, "firefox-bin") == 0)
+        lpr_gui_selected = 11;
     else return;
+#if defined(LPR_GUI_PROFILE_APP_ID) && LPR_GUI_PROFILE_APP_ID
+    /* Keep unrelated application shutdown dumps out of a cold-start probe. */
+    if (lpr_gui_selected != LPR_GUI_PROFILE_APP_ID) { lpr_gui_selected = 0; return; }
+#endif
     lpr_gui_tid = (uint64_t)lpr_linux_gettid();
     lpr_memset(lpr_gui_bins, 0, sizeof(lpr_gui_bins));
     lpr_gui_start_ns = lpr_gui_now_ns();
@@ -290,6 +304,27 @@ static void lpr_gui_stat(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t cycles,
     if (pin.state) lpr_fd_unpin(&pin);
 }
 
+/* Bounded diagnostic aggregation; emit only after the measured interval. */
+static void lpr_gui_path_op(uint64_t nr, uint64_t a0, uint64_t a1,
+    uint64_t cycles, int64_t result)
+{
+    if (result == -LPR_LINUX_EFAULT) return;
+    const char *path = nr == 217 ? "(directory FD)" :
+        (const char *)(uintptr_t)((nr == 267 || nr == 269) ? a1 : a0);
+    if (!path) return;
+    unsigned i = 0;
+    while (i < lpr_gui_path_op_count &&
+        (lpr_gui_path_ops[i].nr != nr || lpr_strcmp(path, lpr_gui_path_ops[i].path))) i++;
+    if (i == 1024) return;
+    if (i == lpr_gui_path_op_count) {
+        lpr_gui_path_ops[i].nr = nr;
+        lpr_memcpy(lpr_gui_path_ops[i].path, path, lpr_strnlen(path, 127));
+        ++lpr_gui_path_op_count;
+    }
+    ++lpr_gui_path_ops[i].count;
+    lpr_gui_path_ops[i].cycles += cycles;
+}
+
 static void lpr_gui_dump(void)
 {
     if (lpr_gui_dumped) return;
@@ -298,6 +333,19 @@ static void lpr_gui_dump(void)
     const uint64_t tsc = pacha_trace_read_tsc();
     const uint64_t end[] = {lpr_gui_pid, tsc, ns};
     lpr_gui_log("end", end, 3);
+    for (unsigned i = 0; i < lpr_gui_path_op_count; i++) {
+        const uint64_t row[] = {lpr_gui_pid, lpr_gui_path_ops[i].nr,
+            lpr_gui_path_ops[i].count, lpr_gui_path_ops[i].cycles};
+        lpr_gui_log("path-op", row, 4);
+        char line[160];
+        char *out = line;
+        const char *p = "[gui-path-op] ";
+        while (*p) *out++ = *p++;
+        p = lpr_gui_path_ops[i].path;
+        while (*p) *out++ = *p++;
+        *out++ = '\n';
+        lpr_gui_emit(line, (uint64_t)(out-line));
+    }
     for (unsigned i = 0; i < lpr_gui_stat_count; i++) {
         const uint64_t row[] = { lpr_gui_pid, i, lpr_gui_stats[i].cycles,
             lpr_gui_stats[i].count, lpr_gui_stats[i].missing };

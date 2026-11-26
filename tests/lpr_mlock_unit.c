@@ -33,8 +33,14 @@ int64_t lpr_pacha_syscall1(uint64_t nr,uint64_t code)
 }
 int64_t lpr_pacha_syscall3(uint64_t nr,uint64_t addr,uint64_t size,uint64_t advice)
 {
+    if (nr == PACHA_VM_SYSCALL_QUERY) {
+        pacha_vm_mapping_info_t *vm = (void *)(uintptr_t)size;
+        if (addr > 0x200000) return PACHA_SYSCALL_ERR_EMPTY;
+        *vm = (pacha_vm_mapping_info_t){.start=0x200000,.size=8192,.prot=1};
+        return 0;
+    }
     assert(nr==PACHA_VM_SYSCALL_MADVISE && !(addr&4095) && !(size&4095));
-    assert(advice==0 || advice==PACHA_VM_MADV_POPULATE_WRITE);
+    assert(advice==0 || advice==PACHA_VM_MADV_POPULATE_WRITE || advice==PACHA_VM_MADV_POPULATE_READ);
     if (advice) { ++populates;if (fail_populate) return PACHA_SYSCALL_ERR_MAP; }
     return 0;
 }
@@ -90,5 +96,24 @@ int main(void)
     assert(locked.lock && allocations==allocation_before);lpr_mlock_vm_end();
     assert(!lpr_mlock_madvise_begin(0x2000,0));lpr_mlock_vm_end();
     assert(!lpr_linux_munlock(0x2000,4096));
+    assert(lpr_linux_mlockall(4,8192,0,0)==-LPR_LINUX_EINVAL);
+    assert(lpr_linux_mlockall(3,0,0,0)==-LPR_LINUX_EPERM);
+    assert(lpr_linux_mlockall(3,4096,0,0)==-LPR_LINUX_ENOMEM);
+    unsigned populated_before=populates;
+    assert(!lpr_linux_mlockall(7,8192,0,0) && populates==populated_before);
+    assert(lpr_mlock_madvise_begin(0x200000,4096)==-LPR_LINUX_EINVAL);
+    assert(!lpr_mlock_vm_begin());
+    assert(lpr_mlock_admit_mapping(0,4096,8192)==-LPR_LINUX_EAGAIN);
+    assert(!lpr_mlock_admit_mapping(0,4096,12288));
+    assert(!lpr_mlock_finish_mapping(0x300000,4096,2));
+    lpr_mlock_vm_end();
+    assert(lpr_mlock_madvise_begin(0x300000,4096)==-LPR_LINUX_EINVAL);
+    assert(!lpr_linux_munlockall() && !locked.count && !locked.future_flags);
+    fail_populate=1;
+    assert(lpr_linux_mlockall(1,8192,0,0)==-LPR_LINUX_ENOMEM && !locked.count);
+    fail_populate=0;
+    assert(!lpr_linux_mlockall(1,8192,0,0) && populates>populated_before);
+    lpr_mlock_fork_lock();lpr_mlock_after_fork_child();
+    assert(!locked.count && !locked.future_flags && !allocations);
     puts("mlock limits/overlap/split/unmap/fork and failed prefault/allocation PASS");
 }

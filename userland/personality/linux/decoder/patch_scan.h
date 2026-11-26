@@ -31,4 +31,9 @@ int lpr_patch_scan_syscalls_resolved(uint8_t *bytes, uint64_t size,
                                      void *context,
                                      lpr_patch_scan_result_t *result);
 
+/* Rewrites each `0F | 01 EF` whose split every decode path confirms into the
+ * equivalent `0F | 03 FD`. Returns 0 when no 0F 01 EF remains, 1 when some
+ * occurrence was left (the caller must refuse the range), -1 on error. */
+int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten);
+
 #endif

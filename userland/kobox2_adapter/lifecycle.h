@@ -30,7 +30,7 @@ struct ph_lifecycle_service {
     int (*wake)(void *context);
     /* The receiver prepares the first request, then transfers exclusive
      * IPC/staging ownership to the opening task. For a ring service that
-     * task also prepares subsequent requests until its bounded poll ends.
+     * task also prepares subsequent requests while the ring has work.
      * release retires staging after completion, or failed preparation. */
     /* May retain a received capability by replacing its fd with NO_FD;
      * lifecycle releases all entries that remain owned by the packet. */
@@ -50,17 +50,18 @@ struct ph_lifecycle_service {
      */
     int (*next)(void *context);
     /* Optional non-consuming ring peek, only while the opening task owns
-     * staging. Empty burst polling can avoid a native receive syscall; the
-     * bounded Linux poll still returns IPC ownership to the receiver. This
-     * is never admission: control is checked before next consumes a chain. */
+     * staging. An empty peek avoids a native receive before returning IPC
+     * ownership to the receiver. Control is checked before next consumes
+     * a chain. */
     int (*poll_ready)(void *context);
     /* After admission ends and no dispatch is active, including failures.
      * Async: opening Linux task, after helper/worker join. Otherwise receiver.
      * Start failure must roll back Linux resources before returning. */
     int (*stop)(void *context);
-    /* Optional preallocated native doorbell. next drains and validates it;
-     * lifecycle only includes it in the receiver's blocking wait. */
+    /* Optional preallocated native doorbell. A synchronous service can
+     * consume the hint when the receiver observes readiness. */
     pacha_fd_t wake_fd;
+    int (*consume_wake)(void *context);
     /* Synchronous: exclusive staging owner. Async: readiness helper only;
      * snapshot endpoint numbers under a short metadata lock, never access
      * mutable ring/request state or retain client pointers across the wait.

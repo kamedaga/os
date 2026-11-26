@@ -24,11 +24,25 @@ enum personality_status {
     PERSONALITY_STATUS_NOT_READY = 4,
 };
 
+/* The runtime image needs a per-process SYSCALL PKRU gate on isolation_pkey.
+ * The launcher derives the gate from the image it maps, never from the name
+ * a requester used, so a renamed file cannot select weaker enforcement. */
+#define PERSONALITY_LPR_NOTE_FLAG_ISOLATED (1ull << 0)
+#define PERSONALITY_LPR_NOTE_KNOWN_FLAGS PERSONALITY_LPR_NOTE_FLAG_ISOLATED
+/* Variant name bytes including the NUL; the name rule is
+ * filed_exec_lpr_variant_valid in filed/payload.h, the wire contract. */
+#define PERSONALITY_LPR_VARIANT_BYTES 32u
+
 struct personality_lpr_note {
     uint64_t magic;
     uint32_t size;
     uint32_t personality_id;
     uint64_t flags;
+    /* Zero unless ISOLATED; then 1..15 (key 0 is every page's default). */
+    uint64_t isolation_pkey;
+    /* The variant this image was built as; must equal the name it was
+     * resolved by, and is what an exec from this image inherits. */
+    char variant[PERSONALITY_LPR_VARIANT_BYTES];
     uint64_t lpr_start_offset;
     uint64_t syscall_entry_offset;
     uint64_t trap_entry_offset;
@@ -53,7 +67,7 @@ struct personality_trap_frame {
     uint64_t reserved0;
 };
 
-_Static_assert(sizeof(struct personality_lpr_note) == 80, "personality_lpr_note size");
+_Static_assert(sizeof(struct personality_lpr_note) == 120, "personality_lpr_note size");
 _Static_assert(sizeof(struct personality_trap_frame) == 128, "personality_trap_frame size");
 
 #endif

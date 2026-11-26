@@ -203,19 +203,19 @@ int gpud_gpu_rpc_take_dma_buf(struct gpud_gpu_rpc *rpc,
         correlation, exchange_id, fd);
 }
 
-int gpud_gpu_rpc_release_mapping(struct gpud_gpu_rpc *rpc,
-    uint64_t correlation, uint64_t mapping_id) {
-    if (!rpc || !rpc->ipc || !correlation || !mapping_id)
+static int scalar_request(struct gpud_gpu_rpc *rpc, uint64_t operation,
+    uint64_t correlation, uint64_t value) {
+    if (!rpc || !rpc->ipc || !correlation)
         return -EINVAL;
     if (rpc->error)
         return rpc->error;
     if (rpc->attachment.fd_count || rpc->incoming.fd_count)
         goto protocol_error;
     struct ph_ipc_packet request = {
-        .operation = PH_GPU_MAPPING_RELEASE,
+        .operation = operation,
         .generation = rpc->ipc->generation,
         .correlation = correlation,
-        .value = mapping_id,
+        .value = value,
     };
     int error = ph_ipc_send(rpc->ipc, &request);
     if (error)
@@ -238,9 +238,11 @@ int gpud_gpu_rpc_release_mapping(struct gpud_gpu_rpc *rpc,
                 }
                 continue;
             }
-            int valid = reply->operation == PH_GPU_MAPPING_RELEASED &&
+            const int backlight = operation == PH_GPU_BACKLIGHT;
+            int64_t result = (int64_t)reply->value;
+            int valid = reply->operation == (backlight ? PH_GPU_BACKLIGHT : PH_GPU_MAPPING_RELEASED) &&
                 reply->generation == rpc->ipc->generation &&
-                reply->correlation == correlation && reply->value == mapping_id &&
+                reply->correlation == correlation && (backlight ? (result >= INT32_MIN && result <= INT32_MAX) : reply->value == value) &&
                 !reply->fd_count;
             int cleanup = ph_ipc_packet_release(&rpc->incoming);
             if (cleanup) {
@@ -249,7 +251,7 @@ int gpud_gpu_rpc_release_mapping(struct gpud_gpu_rpc *rpc,
             }
             if (!valid)
                 goto protocol_error;
-            return 0;
+            return backlight ? (int)result : 0;
         }
         if (error != -EAGAIN)
             goto failed;
@@ -258,6 +260,18 @@ protocol_error:
     error = -EPROTO;
 failed:
     return RPC_FAIL(rpc, error);
+}
+
+int gpud_gpu_rpc_release_mapping(struct gpud_gpu_rpc *rpc,
+    uint64_t correlation, uint64_t mapping_id) {
+    return mapping_id ? scalar_request(rpc, PH_GPU_MAPPING_RELEASE, correlation, mapping_id) : -EINVAL;
+}
+
+int gpud_gpu_rpc_backlight(struct gpud_gpu_rpc *rpc, uint64_t correlation,
+    unsigned attribute, int write, unsigned level) {
+    if (attribute > 2 || (write && attribute)) return -EINVAL;
+    uint64_t op = write ? 3 : attribute;
+    return scalar_request(rpc, PH_GPU_BACKLIGHT, correlation, (op << 32) | level);
 }
 
 int gpud_gpu_rpc_call(struct gpud_gpu_rpc *rpc, unsigned int queue,

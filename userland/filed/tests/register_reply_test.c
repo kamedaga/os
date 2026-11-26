@@ -123,6 +123,7 @@ int filed_storage_exec_open(filed_runtime_t *a,uint64_t b,const char *c,uint64_t
 int filed_storage_exec_close(filed_runtime_t *a,uint64_t b) { abort(); }
 int filed_client_credentials(filed_runtime_t *a,const kb2_fs_request_t *b,const uint8_t *c,size_t d) { abort(); }
 int filed_client_release(filed_runtime_t *a,struct filed_client *b) { abort(); }
+int filed_clients_reap(filed_runtime_t *a) { (void)a; return 0; }
 int filed_owner_control(filed_runtime_t *a,kb2_fs_request_t *b,const uint8_t *c,size_t d,kb2_fs_response_t *e) {
     assert(opcode==KB2_FILESYSTEM_OP_SHARED_FILE_VMO && a->actor && !c && d==KB2_FILESYSTEM_REQUEST_SIZE);
     assert(b->opcode==opcode && b->client==9 && b->credential_generation==7);
@@ -149,7 +150,7 @@ int ph_fs_channel_layout(const struct ph_fs_channel_config *a,size_t *b,size_t *
 int ph_fs_channel_bind(struct ph_fs_channel *a,void *b,size_t c,const struct ph_fs_channel_config *d,kb2_vq_side_t e,const kb2_vq_atomic_ops_t *f,kb2_vq_chain_t **g,uint16_t *h) { abort(); }
 const kb2_vq_atomic_ops_t kb2_vq_x86_64_atomics={0};
 int filed_exec_handle(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,const pacha_fd_t *d,uint64_t e,pacha_fd_t f,pacha_fd_t *g,pacha_fd_t *h) { abort(); }
-int filed_exec_linux_lpr_prepare_self(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,pacha_fd_t *d,pacha_fd_t *e) { abort(); }
+int filed_exec_linux_lpr_prepare_self(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,pacha_fd_t *d,pacha_fd_t *e,uint64_t *f) { abort(); }
 #pragma GCC diagnostic pop
 
 static void encode_request(void)
@@ -250,3 +251,10 @@ int filed_storage_snapshot_pread(filed_runtime_t *rt,uint64_t handle,uint64_t of
 
 int pacha_fd_table(uint64_t minimum,struct pacha_fd_table_info *out)
 { assert(!minimum && idle_test);*out=(struct pacha_fd_table_info){.capacity=512,.maximum=4096,.free_slots=256};return 0; }
+
+/* relay.c asks for it only when building a FILE_VMO, which this test never does. */
+int filed_storage_memory_backed(filed_runtime_t *rt,uint64_t handle)
+{ (void)rt; (void)handle; abort(); }
+/* SERVICE_BIND for the backlight is not exercised here. */
+int filed_storage_owner_bind_backlight(struct filed_storage_owner *owner,pacha_fd_t fd)
+{ (void)owner; (void)fd; abort(); }

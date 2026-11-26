@@ -15,6 +15,7 @@ fn Probe(comptime Front: type) type {
         var wakes: usize = 0;
         var resident = true;
         var writable = true;
+        var retry_once = false;
 
         fn lock(proc: kernel.PrincipalId) bool {
             std.debug.assert(proc == owner and Front.locked() and !locked);
@@ -34,6 +35,10 @@ fn Probe(comptime Front: type) type {
         fn cas(proc: kernel.PrincipalId, address: u64, expected: u32, desired: u32) ?u32 {
             std.debug.assert(locked and Front.locked());
             exchanges += 1;
+            if (retry_once) {
+                retry_once = false;
+                return expected ^ 1;
+            }
             return if (writable) fixture.cas(proc, address, expected, desired) else null;
         }
         fn wake(_: usize, _: u32, _: kernel.PrincipalId, _: u64, _: u64) scheduler.KeyedWakeResult {
@@ -61,6 +66,7 @@ fn Probe(comptime Front: type) type {
             wakes = 0;
             resident = true;
             writable = true;
+            retry_once = false;
         }
     };
 }
@@ -137,12 +143,12 @@ pub fn mappings(comptime Front: type) !void {
     // A stale ordinary registration cannot mask a valid PI probe. A current
     // token must reject it before reading or changing the ownership word.
     P.reset();
-    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 4, .thread_generation = 17, .user_va = fixture.key.address, .wait_token = 999 });
+    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 4, .thread_generation = 17, .key = Front.privateKey(owner, fixture.key.address), .wait_token = 999 });
     try expectDone(Front.attempt(P.hooks(), state, owner, &frame, .try_lock), .acquired);
     try std.testing.expectEqual(@as(usize, 1), P.exchanges);
     const token = scheduler.reserveCurrentWaitToken(17).?;
     defer scheduler.cancelCurrentWaitToken(17, token);
-    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 4, .thread_generation = 17, .user_va = fixture.key.address, .wait_token = token });
+    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 4, .thread_generation = 17, .key = Front.privateKey(owner, fixture.key.address), .wait_token = token });
     P.reset();
     const word_before = fixture.word;
     try expectDone(Front.attempt(P.hooks(), state, owner, &frame, .lock), .invalid);
@@ -162,7 +168,7 @@ pub fn mixed(comptime Front: type) !void {
     const token = try fixture.queue(5);
     const word_before = fixture.word;
     const address = fixture.key.address;
-    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .user_va = address + 4096, .wait_token = 99 });
+    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .key = Front.privateKey(owner, address + 4096), .wait_token = 99 });
     const negative_invalid = 0 -% sc.syscall_err_invalid;
     try std.testing.expectEqual(negative_invalid, Front.wake(P.wake, owner, address, 1));
     try std.testing.expectEqual(negative_invalid, Front.requeue(P.wake, owner, address, 1, 1, address + 4096));
@@ -170,7 +176,7 @@ pub fn mixed(comptime Front: type) !void {
     try std.testing.expectEqual(@as(usize, 0), P.wakes);
     try std.testing.expectEqual(word_before, fixture.word);
     const normal = Front.normalValue(0);
-    try std.testing.expect(normal.active and normal.user_va == address + 4096 and normal.wait_token == 99);
+    try std.testing.expect(normal.active and normal.key.private.va == address + 4096 and normal.wait_token == 99);
     try std.testing.expect(scheduler.waitTokenIsCurrent(owner, 5, 17, token));
     try std.testing.expect(scheduler.futexPiHasAddress(owner, address));
     // A legitimate positive count of one must remain distinguishable from
@@ -245,7 +251,7 @@ pub fn discardIdentity(comptime Front: type) !void {
     const token = try fixture.queue(5);
     try expectDone(fixture.operation(4, .try_lock), .deadlock);
     const word = fixture.word;
-    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .user_va = fixture.key.address + 4096, .wait_token = 99 });
+    Front.normal(0, .{ .active = true, .principal = owner, .thread_index = 6, .thread_generation = 17, .key = Front.privateKey(owner, fixture.key.address + 4096), .wait_token = 99 });
     const normal = Front.normalValue(0);
     var issuer: storage.TestAllocator = .{};
     defer issuer.deinit();
@@ -273,4 +279,80 @@ pub fn discardIdentity(comptime Front: type) !void {
     try std.testing.expect(scheduler.futexPiHasAddress(owner, fixture.key.address));
     try std.testing.expectEqual(word, fixture.word);
     try expectDone(fixture.operation(4, .try_lock), .deadlock);
+}
+
+// The actual frontend must attempt ownership even when its absolute deadline
+// is past; testing only the scheduler operation would miss a premature return.
+pub fn deadlines(comptime Front: type) !void {
+    const P = Probe(Front);
+    const H = struct {
+        var pages: kernel.FreePageList = .{};
+        var parks: usize = 0;
+        var deadline_ns: u64 = 0;
+        fn block(_: *TrapFrame, _: bool, _: bool, _: u64, deadline: scheduler.WaitDeadline, _: u64, _: ?scheduler.BeforeCurrentThreadLeaveCallback) bool {
+            parks += 1;
+            deadline_ns = deadline.encoded();
+            return false;
+        }
+    };
+    try fixture.start();
+    defer fixture.end();
+    Front.reset();
+    defer Front.reset();
+    const state = try std.testing.allocator.create(kernel.KernelState);
+    defer std.testing.allocator.destroy(state);
+    state.* = .{};
+    var refs: @import("state/types.zig").VmaReferences = .{};
+    var entry: kernel.VmaEntry = .{
+        .active = true, .start_va = fixture.key.address, .size_bytes = 4096,
+        .prot = .{ .read = true, .write = true }, .flags = .{ .private = true },
+        .vmo = .{ .index = fixture.key.backing_index, .generation = fixture.key.backing_generation }, .references = &refs,
+    };
+    state.vma_tables[kernel.processIndexFromPrincipal(owner).?].address_index.root = &entry;
+    const saved_tick = scheduler.lapic_tick_count;
+    defer scheduler.lapic_tick_count = saved_tick;
+    scheduler.lapic_tick_count = 10;
+    for ([_]bool{ false, true }) |busy| {
+        P.reset();
+        H.parks = 0;
+        fixture.word = if (busy) 6 else 0;
+        var frame: TrapFrame = std.mem.zeroes(TrapFrame);
+        frame.rdi = fixture.key.address;
+        frame.rsi = @intFromEnum(abi.FutexPiOperation.lock);
+        frame.rdx = 1;
+        const h = P.hooks();
+        const result = Front.pi(.{
+            .futex_lock_address_space = h.futex_lock_address_space,
+            .futex_unlock_address_space = h.futex_unlock_address_space,
+            .resident_read_user_u32_with_address_space_locked = h.resident_read_user_u32_with_address_space_locked,
+            .resident_cmpxchg_user_u32_with_address_space_locked = h.resident_cmpxchg_user_u32_with_address_space_locked,
+            .free_list = &H.pages, .block_current_thread_for_event = H.block,
+            .before_current_thread_leave = @as(?scheduler.BeforeCurrentThreadLeaveCallback, null),
+        }, state, owner, &frame);
+        try std.testing.expectEqual(@as(u64, @intFromEnum(if (busy) abi.FutexPiResult.timed_out else abi.FutexPiResult.acquired)), result);
+        try std.testing.expect(P.reads > 0);
+        try std.testing.expectEqual(@as(usize, 0), H.parks);
+        if (!busy) try std.testing.expectEqual(@as(usize, 1), P.exchanges);
+    }
+    P.reset();
+    P.retry_once = true;
+    H.parks = 0;
+    fixture.word = 6;
+    var frame: TrapFrame = std.mem.zeroes(TrapFrame);
+    frame.rdi = fixture.key.address;
+    frame.rsi = @intFromEnum(abi.FutexPiOperation.lock);
+    frame.rdx = 20;
+    const h = P.hooks();
+    const result = Front.pi(.{
+        .futex_lock_address_space = h.futex_lock_address_space,
+        .futex_unlock_address_space = h.futex_unlock_address_space,
+        .resident_read_user_u32_with_address_space_locked = h.resident_read_user_u32_with_address_space_locked,
+        .resident_cmpxchg_user_u32_with_address_space_locked = h.resident_cmpxchg_user_u32_with_address_space_locked,
+        .free_list = &H.pages, .block_current_thread_for_event = H.block,
+        .before_current_thread_leave = @as(?scheduler.BeforeCurrentThreadLeaveCallback, null),
+    }, state, owner, &frame);
+    try std.testing.expectEqual(@as(u64, @intFromEnum(abi.FutexPiResult.interrupted_or_busy)), result);
+    try std.testing.expectEqual(@as(usize, 1), H.parks);
+    try std.testing.expectEqual(@as(u64, 20_000_000), H.deadline_ns);
+    try std.testing.expect(P.exchanges >= 2);
 }

@@ -17,6 +17,7 @@ const kernel_log_abi = @import("kernel_abi_root").kernel_log_abi;
 const syscall_lock_policy = @import("syscall/lock_policy.zig");
 const capsule_syscalls = @import("syscall/capsule.zig");
 const ram_cache_syscalls = @import("syscall/ram_cache.zig");
+const cache_diag = @import("memory/ram_cache_diag.zig");
 const fd_syscalls = @import("syscall/fd.zig");
 const native_ipc_syscalls = @import("syscall/native_ipc.zig");
 const process_syscalls = @import("syscall/process.zig");
@@ -52,6 +53,7 @@ pub const Hooks = struct {
     futex_lock_address_space: ?*const fn (kernel.PrincipalId) bool = null,
     futex_unlock_address_space: ?*const fn (kernel.PrincipalId) void = null,
     resident_read_user_u32_with_address_space_locked: ?*const fn (kernel.PrincipalId, u64) ?u32 = null,
+    resident_read_futex_vma_u32_with_address_space_locked: ?*const fn (kernel.PrincipalId, u64) ?u32 = null,
     resident_cmpxchg_user_u32_with_address_space_locked: ?*const fn (kernel.PrincipalId, u64, u32, u32) ?u32 = null,
     resident_atomic_user_u32_with_address_space_locked: ?*const fn (kernel.PrincipalId, u64, @import("kernel_abi_root").runtime_abi.FutexAtomicOperation, u32) ?u32 = null,
     iovec_snapshot: ?*const IovecSnapshot = null,
@@ -64,8 +66,8 @@ pub const Hooks = struct {
     wake_blocked_thread_for_principal: *const fn (kernel.PrincipalId) void,
     before_current_thread_leave: ?scheduler.BeforeCurrentThreadLeaveCallback = null,
     reacquire_kernel_state_lock: ?scheduler.BeforeCurrentThreadLeaveCallback = null,
-    block_current_thread_for_event_preferred: *const fn (*TrapFrame, bool, bool, u64, u64, u64, ?scheduler.BeforeCurrentThreadLeaveCallback, ?kernel.ThreadWakeTarget) bool = scheduler.blockCurrentThreadPreferred,
-    block_current_thread_for_event: *const fn (*TrapFrame, bool, bool, u64, u64, u64, ?scheduler.BeforeCurrentThreadLeaveCallback) bool,
+    block_current_thread_for_event_preferred: *const fn (*TrapFrame, bool, bool, u64, scheduler.WaitDeadline, u64, ?scheduler.BeforeCurrentThreadLeaveCallback, ?kernel.ThreadWakeTarget) bool = scheduler.blockCurrentThreadPreferred,
+    block_current_thread_for_event: *const fn (*TrapFrame, bool, bool, u64, scheduler.WaitDeadline, u64, ?scheduler.BeforeCurrentThreadLeaveCallback) bool,
     exit_current_process: *const fn (kernel.PrincipalId, *TrapFrame, ?scheduler.BeforeCurrentThreadLeaveCallback, ?scheduler.BeforeCurrentThreadLeaveCallback) void,
     total_usable_memory_bytes: u64,
 };
@@ -90,6 +92,7 @@ const KernelStateSpinLock = struct {
     }
 
     fn lock(self: *KernelStateSpinLock, kind: lock_profile.OptionalKind) void {
+        var freeze_wait = cache_diag.Wait{};
         const lock_sample = if (comptime lock_profile.enabled) lock_profile.begin() else {};
         const start = perf.timestamp();
         var contended = false;
@@ -104,7 +107,7 @@ const KernelStateSpinLock = struct {
                 lock_diagnostics.restoreInterrupts(diagnostic_if);
                 if (perf.enabled) {
                     self.profile_start = perf.timestamp();
-                    lock_profile.acquired(kind, lock_sample, false);
+                    if (comptime lock_profile.enabled) lock_profile.acquired(kind, lock_sample, false);
                     perf.add(.kernel_lock_wait_cycles, self.profile_start -% start);
                     perf.add(.kernel_lock_acquires, 1);
                     if (contended) perf.add(.kernel_lock_contended, 1);
@@ -115,6 +118,7 @@ const KernelStateSpinLock = struct {
             contended = true;
             while (@atomicLoad(u8, &self.value, .monotonic) != 0) {
                 waitWithInterruptWindow();
+                freeze_wait.poll("k-lock-wait", @atomicLoad(u8, &self.value, .monotonic), 0, 0);
             }
         }
     }
@@ -130,7 +134,7 @@ const KernelStateSpinLock = struct {
         smp.beginKernelStateWakeDeferral();
         if (perf.enabled) {
             self.profile_start = perf.timestamp();
-            lock_profile.acquired(.irq, lock_profile.begin(), true);
+            if (comptime lock_profile.enabled) lock_profile.acquired(.irq, lock_profile.begin(), true);
             perf.add(.kernel_lock_acquires, 1);
         }
         return true;
@@ -185,7 +189,6 @@ pub fn unlockKernelStateForBoot() void {
     kernel_state_lock.unlock();
 }
 
-
 pub const ExternalPrincipalTeardownAcquire = enum {
     acquired,
     handled_by_existing_lifecycle,
@@ -196,10 +199,15 @@ pub const ExternalPrincipalTeardownAcquire = enum {
 /// dispatch. On success the lifecycle gate and KernelState lock remain held.
 pub fn beginExternalPrincipalTeardown(
     principal: kernel.PrincipalId,
+    code: u32,
 ) ExternalPrincipalTeardownAcquire {
     while (!scheduler.tryBeginPrincipalLifecycle(principal)) {
         if (scheduler.principalLifecycleTargets(principal)) {
-            return .handled_by_existing_lifecycle;
+            kernel_state_lock.lock(if (lock_profile.enabled) .teardown else {});
+            const recorded = scheduler.requestPrincipalLifecycleAction(principal, .kill, code);
+            kernel_state_lock.unlock();
+            if (recorded) return .handled_by_existing_lifecycle;
+            continue;
         }
         KernelStateSpinLock.waitWithInterruptWindow();
     }
@@ -298,6 +306,7 @@ pub fn kernelStaticStorageEndAddr() usize {
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(syscall_hooks_ready), &syscall_hooks_ready));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(kernel_state_lock), &kernel_state_lock));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(irq_fd_completion_pending), &irq_fd_completion_pending));
+    end = maxStaticEnd(end, staticStorageEnd(@TypeOf(timer_fd_completion_pending_ns), &timer_fd_completion_pending_ns));
     end = maxStaticEnd(end, runtime_syscalls.kernelStaticStorageEndAddr());
     end = maxStaticEnd(end, runtime_nr_profile.staticEnd());
     end = maxStaticEnd(end, ram_cache_syscalls.kernelStaticStorageEndAddr());
@@ -338,7 +347,7 @@ fn getHooks() *const Hooks {
 // delay retains the periodic tick, so deferral does not disarm that opportunity.
 // For IRQ FDs that tick is only the fallback: a deferred device IRQ leaves
 // irq_fd_completion_pending set, and the next generic syscall K release
-// completes it (see handOffIrqFdWaitersAfterRelease).
+// completes it (see handOffFdWaitersAfterRelease).
 fn interruptCanCompleteUserWait(from_user: bool) bool {
     return from_user or scheduler.currentCpuInLockFreeIdleWait();
 }
@@ -356,8 +365,13 @@ fn interruptCanCompleteUserWait(from_user: bool) bool {
 /// owner that made tryLock fail is the one place guaranteed to leave K soon.
 var irq_fd_completion_pending: bool = false;
 
+// The BSP publishes a monotonic sample for a due timer. A safe K owner can
+// complete that deadline without reading or converting a clock on an AP.
+// Zero means there is no sample to drain.
+var timer_fd_completion_pending_ns: u64 = 0;
+
 /// Device-IRQ entry. The seq_cst store is a locked XCHG on x86, so the flag is
-/// globally visible before tryLock reads K. handOffIrqFdWaitersAfterRelease
+/// globally visible before tryLock reads K. handOffFdWaitersAfterRelease
 /// fences between its release store and its flag load, which makes the pair a
 /// Dekker handshake: either this tryLock observes K free and completes the
 /// waiters itself, or the releasing owner observes the flag. A deferral for an
@@ -388,7 +402,7 @@ pub fn completePendingIrqFdWaitersFromInterrupt(from_user: bool) void {
     kernel_state_lock.unlock();
     // This context passed the copyout checks above, so it can also take over
     // a device IRQ that lost tryLock to this hold.
-    handOffIrqFdWaitersAfterRelease();
+    handOffFdWaitersAfterRelease(false);
 }
 
 /// Under K at a generic syscall release: complete IRQ FD waiters whose device
@@ -400,26 +414,41 @@ fn completeDeferredIrqFdWaitersLocked(h: *const Hooks) void {
         completePendingIrqFdWaitersLocked(h);
 }
 
+fn completeDeferredTimerFdWaitersLocked(h: *const Hooks) void {
+    // Claim the observation before scanning. A later IRQ can publish while
+    // this owner holds K, and its sample must remain pending for the handoff.
+    const now_ns = @atomicRmw(u64, &timer_fd_completion_pending_ns, .Xchg, 0, .acquire);
+    if (now_ns != 0) completePendingTimerFdWaitersLocked(h, now_ns);
+}
+
 /// After a K release in a context where the K-holding completion is legal
 /// (generic syscall release, or an IRQ that passed the copyout checks): pick
-/// up a device IRQ that lost tryLock during the hold just released. If K was
+/// up FD completions that lost tryLock during the hold just released. If K was
 /// taken again meanwhile, that owner inherits the work at its own release.
 /// Releases that skip this check fall back to the next checked release or the
 /// BSP tick: the scalar IPC fast paths (their callees are scalar-gated) and
 /// the blocking-leave release, which can run inside a handler that still holds
 /// its VM transaction and therefore must not start a foreign copyout.
-fn handOffIrqFdWaitersAfterRelease() void {
+fn handOffFdWaitersAfterRelease(comptime allow_timer: bool) void {
     if (!syscall_hooks_ready or !getHooks().kernel_state_ready.*) return;
+    var accept_timer = allow_timer;
     while (true) {
         // x86 may reorder the plain release store of K with this later load;
         // without the fence both sides could miss each other (see above).
         asm volatile ("mfence" ::: .{ .memory = true });
-        if (!@atomicLoad(bool, &irq_fd_completion_pending, .monotonic)) return;
+        const irq_pending = @atomicLoad(bool, &irq_fd_completion_pending, .monotonic);
+        const timer_pending = accept_timer and @atomicLoad(u64, &timer_fd_completion_pending_ns, .monotonic) != 0;
+        if (!irq_pending and !timer_pending) return;
         if (user_copy.tlbShootdownActiveOnCurrentCpu()) return;
         if (!kernel_state_lock.tryLock()) return;
         const h = getHooks();
         native_ipc_syscalls.drainCancellations(h, h.state);
-        completePendingIrqFdWaitersLocked(h);
+        if (irq_pending) completePendingIrqFdWaitersLocked(h);
+        if (timer_pending) {
+            // Repeated BSP retries must not keep this release path spinning.
+            accept_timer = false;
+            completeDeferredTimerFdWaitersLocked(h);
+        }
         kernel_state_lock.unlock();
     }
 }
@@ -445,19 +474,29 @@ pub fn completePendingTimerFdWaitersFromInterrupt(now_ns: u64, from_user: bool) 
     if (!syscall_hooks_ready or !getHooks().kernel_state_ready.*) return;
     const clockevent = @import("clockevent.zig");
     if (!clockevent.waiterIsDue(now_ns)) return;
-    if (!interruptCanCompleteUserWait(from_user) or user_copy.tlbShootdownActiveOnCurrentCpu()) {
+    // As for device IRQs, publish before trying K so the IRQ and releasing
+    // owner cannot both miss the work. Hardware retry remains the fallback
+    // for releases where copyout would be unsafe.
+    @atomicStore(u64, &timer_fd_completion_pending_ns, now_ns, .seq_cst);
+    const eligible = interruptCanCompleteUserWait(from_user);
+    // Profiling distinguishes a nested shootdown from other ineligible
+    // contexts. Without profiling keep the original short circuit.
+    const shootdown = (eligible or clockevent.delivery_profile_enabled) and user_copy.tlbShootdownActiveOnCurrentCpu();
+    if (!eligible or shootdown) {
+        clockevent.recordDeliveryOutcome(if (shootdown) .fd_shootdown else .fd_ineligible);
         clockevent.deferContendedDelivery(now_ns);
         return;
     }
     if (!kernel_state_lock.tryLock()) {
+        clockevent.recordDeliveryOutcome(.fd_lock_busy);
         clockevent.deferContendedDelivery(now_ns);
         return;
     }
     defer kernel_state_lock.unlock();
-    completePendingTimerFdWaitersLocked(getHooks(), now_ns);
+    completeDeferredTimerFdWaitersLocked(getHooks());
 }
 
-// Only an eligible interrupt holding K completes groups. Persistent links
+// Only a copyout-safe K owner completes groups. Persistent links
 // preserve the whole ready set while claimed groups are copied in batches.
 noinline fn completePendingTimerFdWaitersLocked(h: *const Hooks, now_ns: u64) void {
     // The published deadline is due: always republish on this unlock, even
@@ -635,10 +674,26 @@ fn preflightUserBuffers(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame,
             return null;
         },
         sc.syscall_fd_poll, sc.syscall_fd_wait_many => {
-            if (frame.rsi > preflight_fd_abi.max_pollfds) return sc.syscall_err_invalid;
+            if (frame.rsi > preflight_fd_abi.pollLimit(nr == sc.syscall_fd_wait_many, frame.r10)) return sc.syscall_err_invalid;
             return probeBuffer(h, proc, frame, frame.rdi, frame.rsi * preflight_fd_abi.pollfd_size, true);
         },
         sc.syscall_fd_ioctl => {
+            if (frame.rsi == preflight_fd_abi.ioctl_gpio_windows)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.GpioWindows), true);
+            if (frame.rsi == preflight_fd_abi.ioctl_acpi_reserve_gpio)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.GpioWindows), false);
+            if (frame.rsi == preflight_fd_abi.ioctl_acpi_mmio_write)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.AcpiMmioAccess), false);
+            if (frame.rsi == preflight_fd_abi.ioctl_acpi_mmio_read)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.AcpiMmioAccess), true);
+            if (frame.rsi == preflight_fd_abi.ioctl_intel_opregion_outputs)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.IntelOpregionOutputs), false);
+            if (frame.rsi == preflight_fd_abi.ioctl_intel_opregion_snapshot)
+                return probeBuffer(h, proc, frame, frame.rdx, preflight_fd_abi.intel_opregion_bytes, true);
+            if (frame.rsi == preflight_fd_abi.ioctl_acpi_nvs_read)
+                return probeBuffer(h, proc, frame, frame.rdx, @sizeOf(preflight_fd_abi.AcpiNvsRead), true);
+            if (frame.rsi == preflight_fd_abi.ioctl_task_usage)
+                return probeBuffer(h, proc, frame, frame.rdx, preflight_fd_abi.task_usage_size, true);
             if (frame.rsi == preflight_fd_abi.ioctl_tiocgwinsz)
                 return probeBuffer(h, proc, frame, frame.rdx, preflight_fd_abi.winsize_size, true);
             return null;
@@ -651,6 +706,10 @@ fn preflightUserBuffers(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame,
         },
         sc.syscall_timerfd_gettime => return probeBuffer(h, proc, frame, frame.rsi, preflight_fd_abi.timerfd_spec_size, true),
         sc.syscall_process_create => {
+            // Scalar refusal (including a gate on a CPU without PKE) must not
+            // first touch the grant array, which could raise a pager request.
+            _ = @import("syscall_pkru_gate.zig").decodeCreate(frame.rdi, frame.r9, @import("arch/x86_64/platform.zig").pku_enabled != 0) catch
+                return sc.syscall_err_invalid;
             if (frame.r8 > abi.process_abi.process_create_max_grants) return sc.syscall_err_invalid;
             return probeBuffer(h, proc, frame, frame.r10, frame.r8 * @sizeOf(abi.process_abi.ProcessFdGrant), false);
         },
@@ -851,7 +910,6 @@ test "stage4b pager preflight populate validates access and preserves retry addr
     try std.testing.expectEqual(calls, Mock.calls);
 }
 
-
 test "lifecycle admission does not report byte progress for a rejected syscall" {
     const not_ready: u64 = 0 -% sc.syscall_err_not_ready;
     for ([_]u64{ sc.syscall_fd_read, sc.syscall_fd_write, sc.syscall_fd_readv, sc.syscall_fd_writev, sc.syscall_getrandom, sc.syscall_futex_wake_op, sc.syscall_capsule_io_read }) |nr| {
@@ -894,6 +952,7 @@ fn dispatchCompactSyscall(frame: *TrapFrame) u64 {
 }
 
 fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
+    const freeze_cache_call = frame.rax == sc.syscall_vmo_cache_policy;
     const generic_admission = b3.now();
     const runtime_path = perf.runtimePath(frame.rax, frame.rdi);
     const profile_kind = if (lock_profile.enabled) lock_profile.classify(frame.rax) else {};
@@ -943,7 +1002,7 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
     // reacquire callbacks. A private K section inside an otherwise K-free
     // handler would not carry those lifetime/retirement hooks.
     const profile_snapshot_lock = if (comptime lock_profile.enabled and kernel_log.ring_enabled) frame.rax == sc.syscall_kernel_log_read else false;
-    const hold_kernel_state_lock = (profile_snapshot_lock or syscall_lock_policy.needsKernelStateLock(frame.rax)) and
+    const hold_kernel_state_lock = (profile_snapshot_lock or syscall_lock_policy.needsKernelStateLock(frame.rax, frame.rdi)) and
         !(frame.rax == sc.syscall_clock_gettime and runtime_syscalls.clockGettimeMaySkipK(frame.rdi));
     if (comptime lock_profile.enabled) {
         if (hold_kernel_state_lock) runtime_nr_profile.recordLocked(frame.rax);
@@ -981,14 +1040,18 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
     const runtime_lock_start = perf.runtimeTimestamp(runtime_path);
     if (hold_kernel_state_lock) {
         const b3_lock = b3.now();
+        if (freeze_cache_call) cache_diag.note("syscall-k-before", frame.rdi, frame.rsi, frame.rdx);
         kernel_state_lock.lock(profile_kind);
+        if (freeze_cache_call) cache_diag.note("syscall-k-after", frame.rdi, frame.rsi, frame.rdx);
         b3.end(100, b3_lock);
         lock_held = true;
         const drain_start = b3.now();
         native_ipc_syscalls.drainCancellations(h, state);
+        if (freeze_cache_call) cache_diag.note("entry-cancellations-done", 0, 0, 0);
         // Reevaluate a previous self-exit after the switch, before process
         // allocation can select its now CPU-quiescent slot for reuse.
         @import("memory/user_vm.zig").retryRetiredAddressSpaces();
+        if (freeze_cache_call) cache_diag.note("entry-retired-as-done", 0, 0, 0);
         b3.end(507, drain_start);
     }
     perf.runtimeElapsed(runtime_path, .lock_wait_cycles, runtime_lock_start);
@@ -997,6 +1060,7 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
     const discard_retire = frame.rax == sc.syscall_madvise or frame.rax == sc.syscall_vmo_discard;
     const runtime_body_start = perf.runtimeTimestamp(runtime_path);
     defer {
+        if (freeze_cache_call) cache_diag.note("exit-cleanup-begin", 0, 0, 0);
         perf.runtimeElapsed(runtime_path, .locked_body_cycles, runtime_body_start);
         const runtime_unlock_start = perf.runtimeTimestamp(runtime_path);
         const trace_retire = b3.now();
@@ -1009,46 +1073,58 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 @import("memory/user_vm.zig").retryRetiredAddressSpaces();
+                if (freeze_cache_call) cache_diag.note("exit-retired-as-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_address_spaces, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 state.retryInvocationStorage();
+                if (freeze_cache_call) cache_diag.note("exit-invocation-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_invocation_storage, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 state.retryReferenceStorage();
+                if (freeze_cache_call) cache_diag.note("exit-reference-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_reference_storage, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 native_ipc_syscalls.drainCancellations(h, state);
+                if (freeze_cache_call) cache_diag.note("exit-cancellations-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_cancellations, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 capsule_syscalls.drainDeviceMemoryRetirements(state);
+                if (freeze_cache_call) cache_diag.note("exit-device-memory-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_device_memory, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 ram_cache_syscalls.drain(state, h.free_list);
+                if (freeze_cache_call) cache_diag.note("exit-ram-cache-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_ram_cache, sample);
             }
             // A device IRQ that lost tryLock to this hold completes here,
             // ahead of the persistent drain that delivers retained sets.
             completeDeferredIrqFdWaitersLocked(h);
+            if (@atomicLoad(u64, &timer_fd_completion_pending_ns, .monotonic) != 0 and
+                !user_copy.tlbShootdownActiveOnCurrentCpu())
+                completeDeferredTimerFdWaitersLocked(h);
+            if (freeze_cache_call) cache_diag.note("exit-irq-waiters-done", 0, 0, 0);
             // E guards have ended. Complete retained native subscriptions
             // under K before publishing any user return or releasing storage.
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 fd_syscalls.completePersistentWaiters(h, state);
+                if (freeze_cache_call) cache_diag.note("exit-persistent-waiters-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_persistent_waiters, sample);
             }
             {
                 const sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
                 if (state.hasPendingDataReturns()) {
+                    if (freeze_cache_call) cache_diag.note("exit-pending-returns-before", 0, 0, 0);
                     // Never acquire all-AS while a syscall's inner AS/shared
                     // transaction is held. Handler defers have run before this
                     // outer drain, and KernelState still excludes VMO finalizers.
@@ -1056,6 +1132,7 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
                     state.drainPendingDataReturns();
                     @import("memory/user_vm.zig").unlockAllVmTransactions();
                 }
+                if (freeze_cache_call) cache_diag.note("exit-pending-returns-done", 0, 0, 0);
                 if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_pending_returns, sample);
             }
             const audit_sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
@@ -1074,6 +1151,7 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
                 }
             }
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire_reference_audit, audit_sample);
+            if (freeze_cache_call) cache_diag.note("exit-audit-done", 0, 0, 0);
             if (comptime lock_profile.enabled) lock_profile.stageEnd(.retire, retire_sample);
             // Stage counters are committed at unlock; finish while the K hold
             // is still active, otherwise stageEnd deliberately discards it.
@@ -1081,13 +1159,16 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
                 if (dma_retire) lock_profile.stageEnd(.dma_exit_retire, dma_sample);
             }
             kernel_state_lock.unlock();
-            handOffIrqFdWaitersAfterRelease();
+            if (freeze_cache_call) cache_diag.note("exit-k-unlocked", 0, 0, 0);
+            handOffFdWaitersAfterRelease(true);
+            if (freeze_cache_call) cache_diag.note("exit-irq-handoff-done", 0, 0, 0);
         }
         // Handler defers ended every AS/shared borrow, and K is now released.
         // Only detached independent records reach this callback; PMM pressure
         // may also reclaim the same domain without acquiring K/AS/shared VM.
         if (discard_retire) reclaimDiscardAfterExit();
         if (@import("memory/vmo_backing.zig").hasDeferred()) reclaimDeferredAfterExit();
+        if (freeze_cache_call) cache_diag.note("exit-reclaim-done", 0, 0, 0);
         perf.runtimeElapsed(runtime_path, .unlock_cycles, runtime_unlock_start);
     }
 
@@ -1137,6 +1218,11 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
         return result;
     }
     b3.end(510, dispatch_probe_start);
+    // SEND often finds a queued message or a persistent poll observer. Try
+    // the scalar transfer under this admission's K so a miss can use the
+    // ordinary send path without releasing and reacquiring the same lock.
+    if (frame.rax == sc.syscall_ipc_send)
+        return native_ipc_syscalls.dispatch(h, state, proc, frame).?;
     if (native_ipc_syscalls.dispatchAfterScalarMiss(h, state, proc, frame)) |result| {
         return result;
     }
@@ -1156,6 +1242,7 @@ fn dispatchCompactSyscallBody(frame: *TrapFrame) u64 {
             // Header validation precedes capture. The normal admission above
             // owns K; ring.snapshot releases its leaf before copyout takes A.
             if (comptime lock_profile.enabled) if (reply.cursor == 0) lock_profile.dumpDmaStages();
+            if (comptime perf.enabled) if (reply.cursor == 0) perf.dumpTimerPc();
             if (comptime @import("ipc_metric.zig").enabled) if (reply.cursor == 0) @import("ipc_metric.zig").dumpWakeDetails();
             if (!kernel_log.readDebug(reply.cursor, reply.bytes[0..@intCast(reply.limit)], &reply))
                 break :blk sc.syscall_err_empty;
@@ -1195,8 +1282,28 @@ pub fn initDirectIpcStorage(count: usize) !void {
 // all code reachable here is covered by the live-XState scalar ELF gate.
 // Branches on the same table that generated the entry routing, so a renumbered
 // ABI cannot route a syscall here that prepare would misclassify.
+/// One predicate for all three SYSCALL entry points. A denial in a fast path
+/// only declines the fast path (return 0) before any side effect; the slow
+/// dispatcher is the single place that handles it. A direct-IPC denial is
+/// thus evaluated up to three times on its way down; ungated processes pay a
+/// pin lookup and a compare, never RDPKRU.
+const PkruAdmission = enum { admit, deny, no_pin };
+
+fn syscallPkruAdmission() PkruAdmission {
+    const gate = scheduler.currentSyscallPkruGate() orelse return .no_pin;
+    if (!gate.enabled()) return .admit;
+    // The kernel never changes PKRU on entry, so this is the value that was
+    // live at the SYSCALL instruction. enabled() implies PKE on every CPU.
+    return if (gate.admits(@import("arch/x86_64/platform.zig").readPkru())) .admit else .deny;
+}
+
+fn syscallPkruGateDenies() bool {
+    return syscallPkruAdmission() != .admit;
+}
+
 pub export fn syscallDirectIpcPrepare(frame: *const TrapFrame) callconv(.winapi) u64 {
     if (@import("builtin").is_test) return 0;
+    if (syscallPkruGateDenies()) return 0;
     const kind = direct_ipc_entry.directIpcKind(frame.rax) orelse return 0;
     // A receive FD array needs an AS probe before K can publish the wait.
     // The compact path owns that probe and can return PAGER_ABSENT + VA.
@@ -1404,7 +1511,7 @@ noinline fn commitDirectNotifyEntry(frame: *TrapFrame) u64 {
         var held = true;
         var drop = KernelStateLockDropContext{ .lock_held = &held };
         if (lock_profile.enabled) drop.kind = lock_profile.classify(nr);
-        const ok = syscall_hooks_storage.block_current_thread_for_event(frame, true, uninterruptible, result.block_token, 0, sc.syscall_err_not_ready, .{ .context = &drop, .run = dropKernelStateLockBeforeCurrentThreadLeave });
+        const ok = syscall_hooks_storage.block_current_thread_for_event(frame, true, uninterruptible, result.block_token, .forever, sc.syscall_err_not_ready, .{ .context = &drop, .run = dropKernelStateLockBeforeCurrentThreadLeave });
         if (held) {
             if (!ok) {
                 scheduler.cancelCurrentWaitToken(generation, result.block_token);
@@ -1429,11 +1536,16 @@ noinline fn commitDirectNotifyEntry(frame: *TrapFrame) u64 {
 // entry. After delivery commits, only the existing block/cancel path may run.
 pub export fn syscallIpcScalarDispatch(frame: *TrapFrame) callconv(.winapi) u64 {
     if (@import("builtin").is_test) return 0;
+    // Before any diagnostic update: a denied call leaves no trace except its
+    // fault (the slow path repeats the check and delivers it).
+    if (syscallPkruGateDenies()) return 0;
+    const all_as_context = cache_diag.enterSyscall(frame.rax);
+    defer cache_diag.leaveSyscall(all_as_context);
     if (frame.rax == sc.syscall_ipc_send) @import("ipc_metric.zig").recordElapsed(.entry_fail_opcode, 0);
     b3.begin(frame);
     const nr = frame.rax;
     const admission_start = b3.now();
-    if (frame.rax != sc.syscall_ipc_send and frame.rax != sc.syscall_ipc_call and frame.rax != sc.syscall_ipc_reply_recv) return 0;
+    if (nr != sc.syscall_ipc_call and nr != sc.syscall_ipc_reply_recv) return 0;
     if (!native_ipc_syscalls.fastRegistersAdmit(frame)) return 0;
     if (!syscall_hooks_ready) return 0;
     const base_hooks = getHooks();
@@ -1475,6 +1587,26 @@ pub export fn syscallIpcScalarDispatch(frame: *TrapFrame) callconv(.winapi) u64 
 }
 
 pub export fn syscallDispatch(frame: *TrapFrame) callconv(.winapi) u64 {
+    // Before every dispatch shortcut: a denied SYSCALL must have no effect
+    // other than its error result. Any shortcut taken first could run part
+    // of the call under a PKRU the gate refuses.
+    if (!@import("builtin").is_test) switch (syscallPkruAdmission()) {
+        .admit => {},
+        .deny => {
+            frame.rax = sc.syscall_err_invalid;
+            return frame.rax;
+        },
+        // A user SYSCALL always runs on an allocated, pinned context with an
+        // identity_space. Without one the gate cannot be known; terminating
+        // "the current principal" could pick an unrelated default process,
+        // and admitting would fail open. Stop instead of guessing.
+        .no_pin => @import("halt.zig").haltWithMessage("syscall entry without pinned address space"),
+    };
+    // After admission, so a denied call opens no diagnostic scope.
+    const all_as_context = cache_diag.enterSyscall(frame.rax);
+    defer cache_diag.leaveSyscall(all_as_context);
+    const freeze_cache_call = frame.rax == sc.syscall_vmo_cache_policy;
+    if (freeze_cache_call) cache_diag.note("syscall-entry", frame.rsi, frame.rdx, frame.r10);
     defer b3.finish();
     if (b3.enabled and frame.rax == b3.empty_nr) {
         frame.rax = 0;
@@ -1488,10 +1620,13 @@ pub export fn syscallDispatch(frame: *TrapFrame) callconv(.winapi) u64 {
         perf.runtimeElapsed(runtime_path, .total_cycles, runtime_start);
     }
     const result = dispatchCompactSyscall(frame);
+    if (freeze_cache_call) cache_diag.note("syscall-dispatched", result, 0, 0);
     frame.rax = result;
     const runtime_stage_start = perf.runtimeTimestamp(runtime_path);
     _ = scheduler.consumeWakeReschedule(frame);
+    if (freeze_cache_call) cache_diag.note("syscall-reschedule-done", result, 0, 0);
     @import("traps.zig").stagePendingSignalForUserReturn(frame);
+    if (freeze_cache_call) cache_diag.note("syscall-return", frame.rax, 0, 0);
     perf.runtimeElapsed(runtime_path, .return_stage_cycles, runtime_stage_start);
     return frame.rax;
 }
@@ -1551,9 +1686,8 @@ const InterruptWaiterTest = struct {
     }
 
     /// Who completes the waiter once the deferral checks have run: an eligible
-    /// interrupt, or (IRQ FDs only) the K owner whose hold made a device IRQ
-    /// lose tryLock, either before its release or right after it.
-    const Completion = enum { interrupt, owner_drain, release_handoff };
+    /// interrupt or the safe K owner, either before or after unlocking.
+    const Completion = enum { interrupt, owner_drain, owner_drain_after_rearm, release_handoff };
 
     fn run(timer: bool, kernel_interruption: bool, resume_idle: bool, completion: Completion) !void {
         comptime std.debug.assert(@import("builtin").is_test);
@@ -1587,7 +1721,7 @@ const InterruptWaiterTest = struct {
         syscall_hooks_storage.kernel_state_ready = &state_ready;
         syscall_hooks_storage.write_user_u64 = copy;
         syscall_hooks_ready = true;
-        const rights = kernel.FdRights{ .poll = true, .read = true, .irq_wait = true, .close = true };
+        const rights = kernel.FdRights{ .poll = true, .read = true, .write = timer, .irq_wait = true, .close = true };
         const fd = if (timer) try state.createTimerFd(owner, 100, 0, .{}, rights, 16) else try state.createIrqFd(owner, .{ .source = .{ .pci = 0x1001 }, .kind = .msix, .vector = 1 }, rights, .{}, 16);
         const group = try state.beginFdWaitGroup(owner, tid, generation, token);
         state.fd_wait_groups.get(group.index).?.pollfds_va = poll_address;
@@ -1629,14 +1763,29 @@ const InterruptWaiterTest = struct {
         defer scheduler.testSetCurrentCpuLockFreeIdleWait(false);
         switch (completion) {
             .interrupt => complete(timer, !resume_idle),
-            .owner_drain, .release_handoff => {
-                std.debug.assert(!timer);
-                // An eligible device IRQ that loses tryLock to a K owner.
+            .owner_drain, .owner_drain_after_rearm, .release_handoff => {
                 try std.testing.expect(kernel_state_lock.tryLock());
-                completeDeviceIrqFdWaitersFromInterrupt(true);
+                if (timer) {
+                    complete(timer, !kernel_interruption);
+                    try std.testing.expectEqual(@as(u64, 100), timer_fd_completion_pending_ns);
+                } else {
+                    completeDeviceIrqFdWaitersFromInterrupt(true);
+                }
                 try std.testing.expectEqual(@as(usize, 1), registered(state));
-                if (completion == .owner_drain) {
-                    completeDeferredIrqFdWaitersLocked(getHooks());
+                if (completion != .release_handoff) {
+                    if (timer) {
+                        if (completion == .owner_drain_after_rearm) {
+                            try state.setTimerFd(owner, fd, 200, 0, 0);
+                            completeDeferredTimerFdWaitersLocked(getHooks());
+                            try std.testing.expectEqual(@as(usize, 1), registered(state));
+                            try std.testing.expectEqual(@as(u64, 0), timer_fd_completion_pending_ns);
+                            try state.setTimerFd(owner, fd, 100, 0, 0);
+                            complete(timer, !kernel_interruption);
+                        }
+                        completeDeferredTimerFdWaitersLocked(getHooks());
+                    } else {
+                        completeDeferredIrqFdWaitersLocked(getHooks());
+                    }
                     try std.testing.expectEqual(@as(usize, 0), registered(state));
                     kernel_state_lock.unlock();
                 } else {
@@ -1644,9 +1793,10 @@ const InterruptWaiterTest = struct {
                     // pending; only the checked release completes it.
                     kernel_state_lock.unlock();
                     try std.testing.expectEqual(@as(usize, 1), registered(state));
-                    handOffIrqFdWaitersAfterRelease();
+                    handOffFdWaitersAfterRelease(true);
                 }
                 try std.testing.expect(!irq_fd_completion_pending);
+                try std.testing.expectEqual(@as(u64, 0), timer_fd_completion_pending_ns);
             },
         }
         try std.testing.expectEqual(@as(usize, 0), registered(state));
@@ -1776,6 +1926,18 @@ test "device IRQ losing K is completed by that owner before its release" {
 
 test "device IRQ losing K is completed by the owner's checked release" {
     try InterruptWaiterTest.run(false, true, false, .release_handoff);
+}
+
+test "timer FD handoff completes an ineligible IRQ at the safe K owner tail" {
+    try InterruptWaiterTest.run(true, true, false, .owner_drain);
+}
+
+test "timer FD handoff completes IRQ contention after a checked K release" {
+    try InterruptWaiterTest.run(true, false, false, .release_handoff);
+}
+
+test "timer FD handoff rechecks a timer rearmed beyond the IRQ sample" {
+    try InterruptWaiterTest.run(true, true, false, .owner_drain_after_rearm);
 }
 
 test "lock ordering K actual blocking and IRQ try failure success" {

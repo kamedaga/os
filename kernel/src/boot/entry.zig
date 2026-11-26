@@ -252,6 +252,7 @@ fn initKernelRuntimeOrHalt() void {
         kernel_log.write(if (pku_enabled) "enabled\n" else "unavailable\n");
         x86_platform.hardenKernelMappingsSupervisorOnly();
         pci.initEcam(boot_rsdp_paddr);
+        @import("acpi_snapshot.zig").prepare(boot_rsdp_paddr);
         platform_device.prepareBootMmio(boot_rsdp_paddr);
         if (!iommu.prepareBootMmio(boot_rsdp_paddr)) {
             halt.haltWithMessage("IOMMU boot MMIO mapping failed");
@@ -530,7 +531,7 @@ pub export fn resumeAfterFatalUserException(principal: kernel.PrincipalId, fault
     kernel_log.write(" rsp=");
     kernel_log.writeHexRaw(out_frame.rsp);
     kernel_log.write("\n");
-    switch (syscalls.beginExternalPrincipalTeardown(principal)) {
+    switch (syscalls.beginExternalPrincipalTeardown(principal, fault_vector)) {
         .acquired => {
             teardownFaultedProcess(principal, fault_vector);
             syscalls.endExternalPrincipalTeardown();
@@ -556,7 +557,7 @@ fn exitCurrentProcess(
     var external_teardown_acquired = false;
     var teardown_owned_elsewhere = false;
     if (before_ap_idle == null) {
-        switch (syscalls.beginExternalPrincipalTeardown(principal)) {
+        switch (syscalls.beginExternalPrincipalTeardown(principal, 0)) {
             .acquired => external_teardown_acquired = true,
             .handled_by_existing_lifecycle => teardown_owned_elsewhere = true,
         }
@@ -781,6 +782,7 @@ fn initKernelSubsystems(memory_stats: boot_static.MemoryStats) *kernel.KernelSta
     kernel_runtime.global_free_list.reclaimable.register(&state.wait_storage_cache);
     kernel_runtime.global_free_list.reclaimable.register(&state.discard_storage_cache);
     kernel_runtime.global_free_list.reclaimable.fd_retired = &state.fd_retired;
+    kernel_runtime.global_free_list.reclaimable.futex_retired = @import("../syscall/runtime.zig").retiredFutexStorage();
     kernel_runtime.global_free_list.reclaimable.discard_retired = &@import("../memory/discard_pages.zig").global;
     const shared_retired = &@import("../memory/shared_discard_slots.zig").global;
     shared_retired.init(smp.cpuCount(), kernel_runtime.global_free_list);
@@ -896,7 +898,7 @@ fn checkHighRam(state: *kernel.KernelState, principal: kernel.PrincipalId) !void
 fn assertBootConstructionBoundary() void {
     @import("../sync/lock_diagnostics.zig").assertRootEmpty();
     if (comptime @import("../sync/lock_diagnostics.zig").enabled) {
-        if (smp.currentCpuSlotIfKnown() != 0 or kernel_runtime.kernel_state_ready or scheduler.apUserDispatchReady())
+        if (!@import("construction_boundary.zig").permits(smp.currentCpuSlotIfKnown(), kernel_runtime.kernel_state_ready, scheduler.apUserDispatchReady()))
             @panic("invalid boot construction boundary");
     }
     smp.assertKernelStateWakeDeferralEnded();
@@ -937,6 +939,7 @@ fn constructBootProcesses(state: *kernel.KernelState, res: PreparedBootResources
         staged_pages,
         res.bootfs_size,
         res.framebuffer_info,
+        boot_rsdp_paddr,
         kernel_runtime.global_free_list,
     );
     // The init VMO now owns independent copies. Release staged RAM before
@@ -980,6 +983,7 @@ fn constructBootProcesses(state: *kernel.KernelState, res: PreparedBootResources
     if (!pci.captureBootFunctions())
         halt.haltWithMessage("PCI function catalog capture failed");
     assertBootConstructionBoundary();
+    platform_device.retainRoutingTable();
     boot_scratch.seal() catch halt.haltWithMessage("boot scratch has unfinished staging");
     assertBootConstructionBoundary();
     reclaimBootScratchOrHalt();
@@ -1044,6 +1048,7 @@ fn wireRuntimeSubsystems(state: *kernel.KernelState, memory_stats: boot_static.M
         .futex_lock_address_space = user_vm.lockAddressSpace,
         .futex_unlock_address_space = user_vm.unlockAddressSpace,
         .resident_read_user_u32_with_address_space_locked = user_copy.readUserU32ResidentWithAddressSpaceLocked,
+        .resident_read_futex_vma_u32_with_address_space_locked = user_copy.readFutexVmaU32ResidentWithAddressSpaceLocked,
         .resident_cmpxchg_user_u32_with_address_space_locked = user_copy.compareExchangeUserU32ResidentWithAddressSpaceLocked,
         .resident_atomic_user_u32_with_address_space_locked = user_copy.atomicUserU32ResidentWithAddressSpaceLocked,
         .wake_waiting_thread_for_principal = scheduler.wakeMailboxWaiter,
@@ -1127,6 +1132,7 @@ pub fn bootWithResources(resources: PreparedBootResources, comptime checkpoint: 
             clock.bootstrapCounterFrequencyHz(),
         });
     }
+    @import("../clockevent.zig").activateThreadDeadlines();
     checkpoint('E');
     iommu.init(boot_rsdp_paddr, kernel_runtime.global_free_list, checkpoint);
     platform_device.initialize();

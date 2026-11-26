@@ -1,0 +1,12 @@
+#!/bin/sh
+# Request fresh APs when opening the PachaOS network menu. The upstream
+# connection list follows NetworkManager's AP notifications as results arrive.
+program=${0##*/}
+case "$program/${1:-}" in
+    nmtui/|nmtui/connect|nmtui-connect/)
+        if [ -d /run/pachaos/wifi ]; then
+            /usr/bin/nmcli -w 5 device wifi rescan ifname net0 || :
+        fi
+        ;;
+esac
+exec "/usr/bin/$program" "$@"

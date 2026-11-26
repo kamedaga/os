@@ -44,4 +44,21 @@ struct ph_sandbox_config {
     struct kobox_linux_pci_topology pci_topology;
 };
 
+/* Only the power owner supplies this extended record and snapshot FD. */
+#define PH_POWER_TABLES_FD 18
+#define PH_POWER_PCI_FD 19
+#define PH_POWER_REGISTER_FD 20
+#define PH_GPIO_DEVICE_FD 21
+#define PH_GPU_HOTPLUG_FD 22
+#define PH_POWER_REGISTERS_ADDRESS UINT64_C(0x49000000)
+#define PH_POWER_SUPPLY_PUBLISH 2u
+#define PH_POWER_PRIVATE_STORE 3u
+#define PH_POWER_VIDEO_SHADOW_READ 4u
+#define PH_POWER_QUERY_STORE 5u
+struct ph_power_register { uint64_t address, bytes; uint8_t mask, value; };
+struct ph_power_sandbox_config {
+    struct ph_sandbox_config common;
+    uint64_t snapshot_bytes, pci_bytes, register_count, has_gpio;
+};
+
 #endif

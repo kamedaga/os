@@ -859,7 +859,7 @@ pub export fn pageFaultDispatch(frame: *ExceptionTrapFrame) callconv(.winapi) u6
             inline for (std.meta.fields(TrapFrame)) |field| @field(resumed, field.name) = @field(frame, field.name);
             user_vm.unlockAddressSpace(principal);
             address_locked = false;
-            const blocked = scheduler.blockCurrentThreadPreferred(&resumed, true, false, token, 0, resumed.rax, null, null);
+            const blocked = scheduler.blockCurrentThreadPreferred(&resumed, true, false, token, .forever, resumed.rax, null, null);
             if (!blocked) scheduler.cancelCurrentWaitToken(generation, token);
             stagePendingSignalForUserReturn(&resumed);
             fatalExceptionResumeWorkFrameForCurrentCpuFromAsm().* = resumed;
@@ -1005,14 +1005,20 @@ pub export fn fatalUserTrapDispatch(vec: u64, frame: *const TrapFrame) callconv(
 
 const NativeSignalFrame = extern struct {
     magic: u64,
-    size: u64,
-    signo: u64,
-    reserved0: u64,
+    size: u32,
+    signo: u32,
+    pkru: u64,
+    xstate_features: u64,
     context: TrapFrame,
     x_state: [process_abi.signal_xstate_size]u8,
 };
 
 comptime {
+    if (@offsetOf(NativeSignalFrame, "size") != process_abi.signal_frame_size_offset or
+        @offsetOf(NativeSignalFrame, "signo") != process_abi.signal_frame_signo_offset or
+        @offsetOf(NativeSignalFrame, "pkru") != process_abi.signal_frame_pkru_offset or
+        @offsetOf(NativeSignalFrame, "xstate_features") != process_abi.signal_frame_xstate_features_offset)
+        @compileError("native signal frame header offsets mismatch");
     if (@offsetOf(NativeSignalFrame, "context") != process_abi.signal_frame_context_offset) @compileError("native signal frame context offset mismatch");
     if (@offsetOf(NativeSignalFrame, "x_state") != process_abi.signal_frame_xstate_offset) @compileError("native signal frame xstate offset mismatch");
     if (@sizeOf(NativeSignalFrame) != process_abi.signal_frame_size) @compileError("native signal frame size mismatch");
@@ -1034,11 +1040,14 @@ pub fn stagePendingSignalForUserReturn(frame: *TrapFrame) void {
         .magic = process_abi.signal_frame_magic,
         .size = process_abi.signal_frame_size,
         .signo = claimed.signo,
-        .reserved0 = process_abi.signal_xstate_feature_mask,
+        .pkru = undefined,
+        .xstate_features = process_abi.signal_xstate_feature_mask,
         .context = frame.*,
         .x_state = undefined,
     };
-    if (!scheduler.copyCurrentSignalXState(&signal_frame.x_state)) {
+    // PKRU and XState come from the same saved image of the interrupted
+    // thread; hardware PKRU is deliberately not changed for the handler.
+    if (!scheduler.copyCurrentSignalState(&signal_frame.x_state, &signal_frame.pkru)) {
         scheduler.restoreClaimedSignal(claimed);
         return;
     }
@@ -1069,7 +1078,8 @@ fn stageFaultForUserReturn(vector: u64, error_code: u64, address: u64, frame: *T
             .magic = process_abi.signal_frame_magic,
             .size = process_abi.fault_frame_size,
             .signo = 0,
-            .reserved0 = process_abi.signal_xstate_feature_mask,
+            .pkru = undefined,
+            .xstate_features = process_abi.signal_xstate_feature_mask,
             .context = frame.*,
             .x_state = undefined,
         },
@@ -1077,7 +1087,7 @@ fn stageFaultForUserReturn(vector: u64, error_code: u64, address: u64, frame: *T
         .error_code = error_code,
         .address = address,
     };
-    if (!scheduler.copyCurrentSignalXState(&fault.signal.x_state) or
+    if (!scheduler.copyCurrentSignalState(&fault.signal.x_state, &fault.signal.pkru) or
         !user_copy.copyBytesToUserVa(scheduler.currentPrincipal(), delivery.frame_va, std.mem.asBytes(&fault)))
     {
         _ = scheduler.completeCurrentFault(delivery.frame_va);
@@ -1092,6 +1102,7 @@ fn stageFaultForUserReturn(vector: u64, error_code: u64, address: u64, frame: *T
 }
 
 pub export fn timerInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void {
+    if (comptime @import("smp_perf.zig").enabled) @import("smp_perf.zig").sampleTimerPc(frame.cs & 3 == 3, frame.rip);
     if (comptime @import("wake_trace.zig").enabled) @import("wake_trace.zig").record(.timer_receive, frame.cs & 3, 0, scheduler.currentThread());
     const diagnostic_scope = lock_diagnostics.enterInterrupt((frame.cs & 3) == 3);
     const profile_from_user = if (@import("lock_profile.zig").enabled) (frame.cs & 3) == 3 else false;
@@ -1143,6 +1154,8 @@ pub export fn timerInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void {
     }
     const clock = @import("realtime_clock.zig");
     const clockevent = @import("clockevent.zig");
+    // Every BSP timer IRQ keeps the 32-bit HPET extension alive in HPET
+    // mode, including before runtime readiness; clockevent retains a 1ms tick.
     const now_ns = clock.monotonicNs();
     const next_tick = if (now_ns) |now| now / 1_000_000 else clock.bootstrapFallbackTick(scheduler.lapic_tick_count);
     const tick_elapsed = next_tick > scheduler.lapic_tick_count;
@@ -1152,6 +1165,14 @@ pub export fn timerInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void {
     @import("realtime_clock.zig").updateFromBootstrapTimer();
     if (!kernel_runtime.kernel_state_ready) return;
     syscalls.completePendingTimerFdWaitersFromInterrupt(now_ns orelse next_tick *| 1_000_000, user_mode);
+    // Thread deadlines use this IRQ's true now even between maintenance ticks.
+    // Ring-0 returns retain wake_reschedule for the existing safe user return
+    // or idle dispatch; never save an interrupted kernel frame as user state.
+    switch (scheduler.wakeExpiredTimers(now_ns orelse scheduler.lapic_tick_count *| 1_000_000)) {
+        .complete => {},
+        .more_due => clockevent.recordDeliveryOutcome(.thread_more_due),
+        .publish_failed => clockevent.recordDeliveryOutcome(.thread_publish_failed),
+    }
     // A sub-ms deadline IRQ is not a scheduler tick.
     if (!tick_elapsed) {
         if (user_mode) {
@@ -1163,7 +1184,6 @@ pub export fn timerInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void {
     syscalls.completeProcessSignalTimersFromInterrupt(scheduler.lapic_tick_count, user_mode);
     syscalls.completePendingIrqFdWaitersFromInterrupt(user_mode);
     scheduler.retryPendingThreadMaintenance();
-    scheduler.wakeExpiredTimers(scheduler.lapic_tick_count);
     if (!user_mode) return;
     if (boot_static.scheduler_slice_ticks != 0) {
         _ = scheduler.preemptBootstrapThread(boot_static.scheduler_slice_ticks, frame);
@@ -1186,13 +1206,19 @@ pub export fn deviceInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void 
         lapic.eoi();
         return;
     };
+    const sci = active_vector == platform_device.sci_vector;
+    platform_device.maskWiredBeforeEoi(active_vector);
+    const gpio = active_vector == platform_device.gpio_vector;
+    const id: platform_device.ResourceId = if (sci) .acpi_ec else if (gpio) .gpio else .i8042;
+    if ((sci or gpio) and !platform_device.maskLevelBeforeEoi(id))
+        @panic("platform level IRQ could not be masked before EOI");
     lapic.eoi();
     if (!kernel_runtime.kernel_state_ready) return;
     var ignored_wake_owners: [16]kernel.PrincipalId = undefined;
-    if (active_vector == platform_device.interrupt_vector) {
-        const source = platform_device.interruptSource() orelse return;
+    if (sci or gpio or active_vector == platform_device.interrupt_vector) {
+        const source = platform_device.interruptSourceFor(id) orelse return;
         _ = kernel_runtime.kernel_state_global.recordInterruptEvent(.{ .platform = source },
-            @intCast(platform_device.interruptGsi()), ignored_wake_owners[0..]);
+            @intCast(platform_device.interruptGsi(id)), ignored_wake_owners[0..]);
     } else {
         const route = pci.interruptRouteForVector(active_vector) orelse return;
         _ = kernel_runtime.kernel_state_global.recordDeviceInterruptEvent(route.device, route.entry, ignored_wake_owners[0..]);

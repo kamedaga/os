@@ -1005,6 +1005,8 @@ static int mode_plan(struct command_plan *plan,
             (wire.flags & ~GPUD_DRM_MODE_ATOMIC_FLAGS) ||
             (!(wire.flags & GPUD_DRM_MODE_PAGE_FLIP_EVENT) && wire.user_data))
             return -EINVAL;
+        memset(out->staged_input, 0, wire.count_objs * KB2_GPU_DRM_MODE_RECORD_ATOMIC_OBJECT_SIZE +
+            wire.total_props * KB2_GPU_DRM_MODE_RECORD_ATOMIC_PROPERTY_SIZE);
         uint32_t first = 0;
         for (size_t i = 0; i < wire.count_objs; ++i) {
             if (!wire.objects[i] || !wire.object_prop_counts[i] ||
@@ -1102,6 +1104,19 @@ static int mode_plan(struct command_plan *plan,
             framebuffer.handle);
         return 0;
     }
+    case GPUD_DRM_IOCTL_MODE_CLOSEFB:
+        if (request->arg_size != 8 || request->data_size != 8 ||
+            !read_u32(request->data) || read_u32(request->data + 4))
+            return -EINVAL;
+        plan->id = KB2_GPU_DRM_MODE_COMMAND_CLOSE_FB;
+        plan->record = KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST;
+        plan->size = KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_SIZE;
+        write_u64(plan->data +
+            KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_TOPOLOGY_EPOCH_OFFSET, 1);
+        write_u32(plan->data +
+            KB2_GPU_DRM_MODE_RECORD_OBJECT_ID_REQUEST_OBJECT_ID_OFFSET,
+            read_u32(request->data));
+        return 0;
     case GPUD_DRM_IOCTL_MODE_RMFB:
         if (request->arg_size != sizeof(uint32_t) ||
             request->data_size != sizeof(uint32_t) ||
@@ -1308,6 +1323,7 @@ static int mode_plan(struct command_plan *plan,
             (wire.value.mode_valid && sizeof(wire.value.mode) >
                 sizeof(out->staged_input) - mode_offset))
             return -EINVAL;
+        memset(out->staged_input, 0, mode_offset + wire.value.mode_valid * sizeof(wire.value.mode));
         for (size_t i = 0; i < wire.value.count_connectors; ++i) {
             if (!wire.connectors[i])
                 return -EINVAL;
@@ -1849,6 +1865,14 @@ static int virtgpu_plan(
     }
 }
 
+static void init_translation(struct gpud_drm_translation *candidate,
+    const struct gpud_drm_binding *binding) {
+    memset(candidate, 0, offsetof(struct gpud_drm_translation, staged_input));
+    candidate->generation = binding->generation;
+    candidate->frontend_handle = binding->frontend_handle;
+    candidate->session_id = binding->session_id;
+}
+
 static int encode_plan(struct gpud_drm_translation *out,
     const struct gpud_drm_binding *binding,
     struct gpud_drm_translation *candidate, struct command_plan *plan) {
@@ -1889,7 +1913,10 @@ static int encode_plan(struct gpud_drm_translation *out,
     candidate->command_set_id = plan->set;
     candidate->command_id = plan->id;
     candidate->queue_class = source.queue_class;
-    *out = *candidate;
+    memcpy(out, candidate, offsetof(struct gpud_drm_translation, staged_input));
+    if (candidate->staged_input_size)
+        memcpy(out->staged_input, candidate->staged_input, candidate->staged_input_size);
+    memcpy(out->command, candidate->command, candidate->command_size);
     return 0;
 }
 
@@ -1929,6 +1956,7 @@ static int mode_request(uint32_t request) {
     case GPUD_DRM_IOCTL_MODE_MAP_DUMB:
     case GPUD_DRM_IOCTL_MODE_ADDFB:
     case GPUD_DRM_IOCTL_MODE_ADDFB2:
+    case GPUD_DRM_IOCTL_MODE_CLOSEFB:
     case GPUD_DRM_IOCTL_MODE_RMFB:
     case GPUD_DRM_IOCTL_MODE_ATOMIC:
         return 1;
@@ -2143,8 +2171,8 @@ int gpud_drm_ioctl_encode(struct gpud_drm_translation *out,
     if (profile == KB2_GPU_PROFILE_I915 &&
         (request->request & 0xffu) >= 0x40u &&
         (request->request & 0xffu) < 0xa0u) {
-        struct gpud_drm_translation candidate = {.generation = binding->generation,
-            .frontend_handle = binding->frontend_handle, .session_id = binding->session_id};
+        struct gpud_drm_translation candidate;
+        init_translation(&candidate, binding);
         struct command_plan plan = {0};
         int error = i915_plan(&plan, &candidate, request, region_id);
         return error ? error : encode_plan(out, binding, &candidate, &plan);
@@ -2212,9 +2240,9 @@ int gpud_drm_ioctl_encode(struct gpud_drm_translation *out,
         request->request != GPUD_DRM_IOCTL_AMDGPU_GEM_OP_EXT &&
         request->request != GPUD_DRM_IOCTL_AMDGPU_CS)
         return -EOPNOTSUPP;
-    struct gpud_drm_translation candidate = {.generation = binding->generation,
-        .frontend_handle = binding->frontend_handle, .session_id = binding->session_id,
-        .profile_kind = profile};
+    struct gpud_drm_translation candidate;
+    init_translation(&candidate, binding);
+    candidate.profile_kind = profile;
     struct command_plan plan = {0};
     int result;
     if (profile == KB2_GPU_PROFILE_AMDGPU &&
@@ -2259,8 +2287,8 @@ int gpud_drm_prime_export_encode(struct gpud_drm_translation *out,
         !binding->session_id || !handle ||
         (flags & ~(GPUD_DRM_CLOEXEC | GPUD_DRM_RDWR)))
         return -EINVAL;
-    struct gpud_drm_translation candidate = {.generation = binding->generation,
-        .frontend_handle = binding->frontend_handle, .session_id = binding->session_id};
+    struct gpud_drm_translation candidate;
+    init_translation(&candidate, binding);
     struct command_plan plan = {.set = KB2_GPU_DRM_CORE_SET_ID,
         .id = KB2_GPU_DRM_CORE_COMMAND_PRIME_HANDLE_TO_ATTACHMENT,
         .record = KB2_GPU_DRM_CORE_RECORD_PRIME_EXPORT_REQUEST,
@@ -2275,8 +2303,8 @@ int gpud_drm_prime_import_encode(struct gpud_drm_translation *out,
     if (!out || !binding || !binding->generation || !binding->frontend_handle ||
         !binding->session_id || !token)
         return -EINVAL;
-    struct gpud_drm_translation candidate = {.generation = binding->generation,
-        .frontend_handle = binding->frontend_handle, .session_id = binding->session_id};
+    struct gpud_drm_translation candidate;
+    init_translation(&candidate, binding);
     struct command_plan plan = {.set = KB2_GPU_DRM_CORE_SET_ID,
         .id = KB2_GPU_DRM_CORE_COMMAND_PRIME_ATTACHMENT_TO_HANDLE,
         .record = KB2_GPU_DRM_CORE_RECORD_PRIME_IMPORT_REQUEST,
@@ -2299,8 +2327,8 @@ int gpud_drm_poll_encode(struct gpud_drm_translation *out,
     if (!out || !binding || !binding->generation || !binding->frontend_handle ||
         !binding->session_id || (events & ~KB2_GPU_DRM_CORE_POLL_READABLE))
         return -EINVAL;
-    struct gpud_drm_translation candidate = {.generation = binding->generation,
-        .frontend_handle = binding->frontend_handle, .session_id = binding->session_id};
+    struct gpud_drm_translation candidate;
+    init_translation(&candidate, binding);
     struct command_plan plan = {.set = KB2_GPU_DRM_CORE_SET_ID,
         .id = KB2_GPU_DRM_CORE_COMMAND_POLL_EVENTS,
         .record = KB2_GPU_DRM_CORE_RECORD_SCALAR_U32,
@@ -2316,10 +2344,10 @@ int gpud_drm_read_encode(struct gpud_drm_translation *out,
         !binding->session_id || !capacity ||
         capacity > KB2_GPU_DRM_CORE_MAX_EVENT_BYTES || !region_id)
         return -EINVAL;
-    struct gpud_drm_translation candidate = {.generation = binding->generation,
-        .frontend_handle = binding->frontend_handle, .session_id = binding->session_id,
-        .region = {.region_id = region_id, .rights = KB2_GPU_SPAN_RIGHT_WRITE,
-            .length = capacity}};
+    struct gpud_drm_translation candidate;
+    init_translation(&candidate, binding);
+    candidate.region = (kb2_gpu_region_t){.region_id = region_id, .rights = KB2_GPU_SPAN_RIGHT_WRITE,
+            .length = capacity};
     struct command_plan plan = {.set = KB2_GPU_DRM_CORE_SET_ID,
         .id = KB2_GPU_DRM_CORE_COMMAND_READ_EVENTS,
         .record = KB2_GPU_DRM_CORE_RECORD_LENGTH_REQUEST,

@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #define LPR_LINUX_NETLINK_KOBJECT_UEVENT 15
 #define LPR_LINUX_MSG_PEEK 2
 #define LPR_LINUX_MSG_TRUNC 32
+#define LPR_LINUX_MSG_CTRUNC 8
 #define LPR_LINUX_POLLOUT 4
 #define LPR_LINUX_POLLIN 1
 #define lpr_memset memset
@@ -58,12 +60,25 @@ int main(void)
  assert(lpr_netlink_send(4,out,2,0,(uintptr_t)&kernel,11,0)==-EINVAL);
  unsigned char x[4]={0,0,0,0xcc},y[4]={0,0,0,0xdd};
  lpr_linux_iovec_t in[]={{(uintptr_t)x,3},{(uintptr_t)y,2}};uint32_t flags=0;
- queued=1;assert(lpr_netlink_receive(4,in,2,2|32,0,0,&flags,0)==8);
+    uint64_t origin = UINT64_MAX;
+    queued=1;assert(lpr_netlink_receive(4,in,2,2|32,0,0,&flags,&origin,0)==8);
+    assert(origin == 0);
  assert(queued&&readable&&flags==32&&!memcmp(x,"abc",3)&&!memcmp(y,"de",2)&&x[3]==0xcc&&y[3]==0xdd);
- assert(lpr_netlink_receive(4,in,2,0,0,0,&flags,0)==5&&!queued&&flags==32);
- queued=1;assert(lpr_netlink_receive(4,0,0,32,0,0,&flags,0)==8&&!queued&&flags==32);
- queued=1;assert(lpr_netlink_receive(4,0,0,0,0,0,&flags,0)==0&&!queued&&flags==32);
+    assert(lpr_netlink_receive(4,in,2,0,0,0,&flags,0,0)==5&&!queued&&flags==32);
+    queued=1;assert(lpr_netlink_receive(4,0,0,32,0,0,&flags,0,0)==8&&!queued&&flags==32);
+    queued=1;assert(lpr_netlink_receive(4,0,0,0,0,0,&flags,0,0)==0&&!queued&&flags==32);
  unsigned char name[16];memset(name,0xa5,sizeof(name));uint32_t length=3;
  lpr_netlink_name((uintptr_t)name,(uintptr_t)&length,9,0);assert(length==12&&name[0]==16&&name[3]==0xa5);
+    struct {uint64_t len;int32_t level,type,pid;uint32_t uid,gid,pad;} credentials;
+    memset(&credentials, 0xa5, sizeof(credentials));
+    flags = 0;
+    assert(lpr_netlink_kernel_credentials((uintptr_t)&credentials, sizeof(credentials), &flags) == sizeof(credentials));
+    assert(!flags && credentials.len == 28 && credentials.level == 1 && credentials.type == 2);
+    assert(!credentials.pid && !credentials.uid && !credentials.gid && !credentials.pad);
+    flags = 0;
+    assert(lpr_netlink_kernel_credentials(0, 0, &flags) == 0 && flags == LPR_LINUX_MSG_CTRUNC);
+    flags = 0;
+    assert(lpr_netlink_kernel_credentials((uintptr_t)&credentials, 16, &flags) == 16);
+    assert(credentials.len == 16 && flags == LPR_LINUX_MSG_CTRUNC);
  puts("LPR netlink: datagram gather/scatter, kernel address, PEEK/TRUNC bounds, zero receive and short names PASS");
 }

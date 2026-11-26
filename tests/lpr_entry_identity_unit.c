@@ -7,6 +7,7 @@ struct context {struct context *next;uint64_t tid;uintptr_t top;};
 static unsigned char stacks[2][131072] __attribute__((aligned(16)));
 unsigned char lpr_entry_bootstrap_stack[LPR_ENTRY_BOOTSTRAP_BYTES] __attribute__((aligned(16)));
 struct context *lpr_entry_context_head;
+struct context *lpr_entry_context_index[LPR_ENTRY_INDEX_COUNT];
 volatile uint32_t lpr_entry_context_lock,lpr_entry_bootstrap_lock;
 const volatile unsigned char *lpr_thread_fast_page;
 uintptr_t lpr_entry_single_stack_top;
@@ -33,6 +34,7 @@ int main(void){
  assert(entry_test_call()==0x1234&&entry_test_tid_calls==1);
  assert(lpr_entry_single_stack_top==first.top);
  assert(entry_test_call()==0x1234&&entry_test_tid_calls==1); // No native identity lookup.
+ lpr_entry_context_index[22]=&second;
  thread_count=2;entry_test_tid=22;expected_stack=1;
  assert(entry_test_call()==0x1234&&entry_test_tid_calls==2);
  assert(lpr_entry_single_stack_top==first.top); // Multithread lookup cannot publish.

@@ -14,7 +14,16 @@ import subprocess
 
 ROOTS = ('userReturnCr3ForCurrentCpuFromAsm', 'scheduler_connection.currentThread',
          'scheduler_connection.currentContextForXState',
-         'scheduler_connection.currentCr3', 'traps.boundedCurrentCpuSlot')
+         'scheduler_connection.currentCr3',
+         # The internal CPU-slot helper can disappear through inlining.
+         # Require its actual assembly-facing callers and audit their closure.
+         'timerInterruptWorkFrameForCurrentCpuFromAsm',
+         'pageFaultWorkFrameForCurrentCpuFromAsm',
+         'trapFaultWorkFrameForCurrentCpuFromAsm',
+         'fatalExceptionResumeWorkFrameForCurrentCpuFromAsm',
+         'userReturnSavedGprsForCurrentCpuFromAsm',
+         'userReturnIretFrameForCurrentCpuFromAsm',
+         'stageUserReturnFromFramePointerForCurrentCpu')
 
 
 def parse_disassembly(text):

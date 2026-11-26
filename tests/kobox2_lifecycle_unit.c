@@ -35,6 +35,52 @@ static long ready_wait_status;
 static uint64_t ready_wait_events;
 static pthread_t ready_owner;
 
+/* Mode 2 exercises a pressure channel alongside the GPU ring. */
+static unsigned pressure_polls, pressure_receives, pressure_stops;
+struct ph_image ph_core;
+
+void *ph_image_lookup(void *image, const char *name) {
+    (void)image;
+    (void)name;
+    return NULL;
+}
+
+int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation) {
+    (void)ipc;
+    (void)fd;
+    (void)generation;
+    abort();
+}
+
+int ph_ipc_destroy(struct ph_ipc *ipc, uint64_t generation) {
+    assert(ipc == &lifecycle.pressure && ipc->generation == generation);
+    *ipc = (struct ph_ipc){0};
+    return 0;
+}
+
+long pacha_syscall2(uint64_t op, uint64_t arg, uint64_t count) {
+    const struct pacha_pollfd *event = (const void *)(uintptr_t)arg;
+    assert(op == PACHA_FD_SYSCALL_POLL && count == 1 && ring_mode == 2);
+    assert(pthread_equal(pthread_self(), receiver));
+    assert(event->fd == (uint64_t)lifecycle.pressure.fd);
+    return ++pressure_polls == 1;
+}
+
+long pacha_ipc_registers(uint64_t op, uint64_t fd, uint64_t flags,
+    uint64_t timeout, uint64_t words[4], struct pacha_ipc_extension *extension,
+    int *committed) {
+    (void)words;
+    assert(op == PACHA_IPC_SYSCALL_RECV && fd == (uint64_t)lifecycle.pressure.fd);
+    assert(!pthread_equal(pthread_self(), receiver));
+    assert(!flags && !timeout && !extension && !committed);
+    ++pressure_receives;
+    return PACHA_SYSCALL_ERR_EMPTY;
+}
+
+static void pressure_stop(void) {
+    ++pressure_stops;
+}
+
 static void async_changed(void) {
     pthread_mutex_lock(&lock);
     pthread_cond_broadcast(&changed);
@@ -321,6 +367,12 @@ static void run_ring_case(int mode) {
         .next = ring_next, .stop = ring_stop};
     if (mode == 1 || mode == 9) service.wait = ring_wait;
     assert(!ph_lifecycle_start_service(&lifecycle, &ipc, &service));
+    if (mode == 2) {
+        pressure_polls = pressure_receives = pressure_stops = 0;
+        lifecycle.pressure = (struct ph_ipc){.fd = 60, .generation = 9, .admitted = 1};
+        lifecycle.pressure_started = 1;
+        lifecycle.pressure_stop = pressure_stop;
+    }
     if (mode == 5) {
         ph_lifecycle_finish(&lifecycle);
         assert(ring_stops == 1 && !next_packet && !dispatched);
@@ -354,6 +406,7 @@ static void run_ring_case(int mode) {
         assert(prepared == 1 && dispatched == 1 && completed == 1 && released == 2);
     } else if (mode == 2) {
         assert(result == 1 && ring_pending == 2 && !dispatched && next_packet == 2);
+        assert(pressure_polls == 2 && pressure_receives == 1 && pressure_stops == 1);
     } else if (mode == 3) {
         assert(result == -EIO && !dispatched && released == 1 && next_packet == 2);
     } else {

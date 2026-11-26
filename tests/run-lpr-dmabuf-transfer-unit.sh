@@ -12,12 +12,17 @@ def function(signature):
  while n:
   n+=(s[e]=='{')-(s[e]=='}');e+=1
  return s[a:e]
-a=s.index('    if (pin->ops_id == LPR_FD_OPS_DMABUF) {');b=s.index('    if (pin->ops_id == LPR_FD_OPS_SYNC_FILE)',a)
-branch=s[a:b]
-start=s.index('        } else if (item->provider == LPR_FD_OPS_DMABUF) {');end=s.index('        } else if (item->provider == LPR_FD_OPS_SYNC_FILE)',start)
-validation=s[start:end].split('{',1)[1]
-start=s.index('        } else if (item->provider == LPR_FD_OPS_DMABUF) {',end);end=s.index('        } else {',start)
-assignment=s[start:end].split('{',1)[1]
+def block(start):
+ b=s.index('{',start); n=1; e=b+1
+ while n:
+  n+=(s[e]=='{')-(s[e]=='}'); e+=1
+ return s[start:e],s[b+1:e-1],e
+start=s.index('    if (pin->ops_id == LPR_FD_OPS_DMABUF) {')
+branch,_,_=block(start)
+start=s.index('        } else if (item->provider == LPR_FD_OPS_DMABUF) {')
+_,validation,end=block(start)
+start=s.index('        } else if (item->provider == LPR_FD_OPS_DMABUF) {',end)
+_,assignment,_=block(start)
 output=function('static pacha_fd_t lpr_transfer_duplicate_capability(')+'\n'+function('static int64_t lpr_ops_dmabuf_close(')+'\n'
 output+='''static int prepare(const lpr_fd_pin_t *pin, struct unix_transfer_item *item,
  pacha_fd_t *capability_fds,uint32_t capability_capacity,uint32_t *out_capability_count) {

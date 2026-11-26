@@ -457,6 +457,7 @@ int gpud_drm_ioctl_reply(gpud_drm_ioctl_request_t *request,
         case KB2_GPU_DRM_MODE_COMMAND_CURSOR2:
         case KB2_GPU_DRM_MODE_COMMAND_PAGE_FLIP:
         case KB2_GPU_DRM_MODE_COMMAND_DIRTY_FB:
+        case KB2_GPU_DRM_MODE_COMMAND_CLOSE_FB:
         case KB2_GPU_DRM_MODE_COMMAND_REMOVE_FB:
         case KB2_GPU_DRM_MODE_COMMAND_DESTROY_DUMB:
         case KB2_GPU_DRM_MODE_COMMAND_SET_PROPERTY:

@@ -18,6 +18,8 @@ pub const Node = struct {
     cpu_slot: usize = 0,
     ownership: Ownership = .free,
     entity: verified.Entity = emptyEntity(),
+    runtime_total_ns: u64 = 0,
+    process_accounting: ?*@import("resource_accounting.zig").Process = null,
 
     left: ?*Node = null,
     right: ?*Node = null,
@@ -27,6 +29,11 @@ pub const Node = struct {
     subtree_min_eligible: i64 = std.math.maxInt(i64),
     subtree_min_vruntime: i64 = std.math.maxInt(i64),
     subtree_count: usize = 1,
+
+    pub fn releaseAccounting(self: *Node) void {
+        if (self.process_accounting) |account| account.release();
+        self.process_accounting = null;
+    }
 
     pub fn reset(self: *Node, thread_index: usize, generation: u32) void {
         self.* = .{

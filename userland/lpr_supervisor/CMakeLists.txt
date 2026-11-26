@@ -34,6 +34,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/credentials.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/cgroup.h"
     "${REPO_ROOT}/userland/libaccount/src/account.c"
     "${REPO_ROOT}/userland/libaccount/include/pacha/account.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/include/lpr_supervisor/boot_config.h"

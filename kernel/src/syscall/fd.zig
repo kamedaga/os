@@ -631,15 +631,14 @@ fn fdFcntl(state: *kernel.KernelState, proc: kernel.PrincipalId, fd: kernel.Fd, 
 
 // Only timer readability consumes time. Keep one fresh sample per pass,
 // including the separate pass after waiter registration, without MMIO for IPC.
-fn pollNowNs(state: *kernel.KernelState, proc: kernel.PrincipalId, fd: kernel.Fd, events: u64, now: *?u64) u64 {
-    if (now.*) |sample| return sample;
-    if ((events & fd_abi.event_readable) == 0) return 0;
-    const view = state.fdPayloadWithRightsConst(proc, fd, .{ .poll = true }) orelse return 0;
-    if (view.payload.* != .timer) return 0;
-    const sample = timerNowNs();
-    now.* = sample;
-    return sample;
-}
+const PollClock = struct {
+    sample: ?u64 = null,
+
+    pub fn read(self: *@This()) u64 {
+        if (self.sample == null) self.sample = timerNowNs();
+        return self.sample.?;
+    }
+};
 
 fn readPollItems(h: anytype, proc: kernel.PrincipalId, pollfds_va: u64, count: u64, out: []PollItem) ?[]PollItem {
     if (pollfds_va == 0 or count > fd_abi.max_pollfds or count > out.len) return null;
@@ -739,10 +738,9 @@ fn pollCached(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, 
     var ready_count: u64 = 0;
     var first_index: usize = 0;
     var first_events: u64 = 0;
-    var now: ?u64 = null;
+    var clock: PollClock = .{};
     for (items, 0..) |item, index| {
-        const now_ns = pollNowNs(state, proc, item.fd, item.events, &now);
-        const revents = state.fdPollEventsWithWriteMin(proc, item.fd, item.events, now_ns, item.min_write_bytes) orelse return null;
+        const revents = state.fdPollEventsWithWriteMin(proc, item.fd, item.events, &clock, item.min_write_bytes) orelse return null;
         if (revents == 0) continue;
         ready_count += 1;
         if (ready_count == 1) {
@@ -870,8 +868,8 @@ fn replacePersistentSet(h: anytype, state: *kernel.KernelState, proc: kernel.Pri
     const wait_register_sample = if (comptime lock_profile.enabled) lock_profile.stageBegin() else {};
     defer if (comptime lock_profile.enabled) lock_profile.stageEnd(.wait_register, wait_register_sample);
     var storage: [max_pollfds]PollItem = undefined;
-    const items = readPollItems(h, proc, address, count, &storage) orelse return kernel.KernelError.InvalidState;
-    const set = try kernel.persistent_wait.draft(state, proc, thread, generation, items.len);
+    if (address == 0 or !persistentOutputValid(address, count)) return kernel.KernelError.InvalidState;
+    const set = try kernel.persistent_wait.draft(state, proc, thread, generation, @intCast(count));
     errdefer kernel.persistent_wait.destroy(state, set);
     // The transient group is only a failure-atomic construction transaction.
     // K excludes producers until every binding is converted; none of its token
@@ -879,27 +877,35 @@ fn replacePersistentSet(h: anytype, state: *kernel.KernelState, proc: kernel.Pri
     const group = try state.beginFdWaitGroup(proc, thread, generation, 1);
     defer state.cancelFdWaitGroup(group, 1);
     const now = timerNowNs();
-    for (items, 0..) |source, i| {
-        const fd = state.fdEntryConst(proc, source.fd) orelse return kernel.KernelError.InvalidState;
-        const ready = state.fdPollEventsWithWriteMin(proc, source.fd, source.events, now,
-            source.min_write_bytes) orelse return kernel.KernelError.InvalidState;
-        const item = set.items.get(@intCast(i)).?;
-        item.* = .{ .set = set, .index = @intCast(i), .fd = source.fd,
-            .descriptor_seq = fd.seq, .object = fd.object, .events = source.events,
-            .min_write_bytes = source.min_write_bytes };
-        const object = state.kernelObjectSlot(item.object).?;
-        object.persistent_observers = std_rc.math.add(u32, object.persistent_observers, 1) catch
-            return kernel.KernelError.TableFull;
-        item.observing = true;
-        const begin = state.fd_wait_groups.get(group.index).?.link_count;
-        try registerCachedWaitersForPoll(state, proc, &.{source}, thread, generation, 1, group);
-        const draft = state.fd_wait_groups.get(group.index).?;
-        if (draft.link_count - begin > item.registrations.len) return kernel.KernelError.InvalidState;
-        for (begin..draft.link_count) |index| {
-            item.registrations[item.registration_count] = draft.links.?.get(@intCast(index)).?.registration;
-            item.registration_count += 1;
+    // Only publish after every chunk has been validated and registered. A
+    // later copy fault rolls back this draft while the old set is still live.
+    var base: usize = 0;
+    while (base < count) {
+        const items = readPollItems(h, proc, address + base * fd_abi.pollfd_size,
+            @min(count - base, max_pollfds), &storage) orelse return kernel.KernelError.InvalidState;
+        for (items, 0..) |source, i| {
+            const fd = state.fdEntryConst(proc, source.fd) orelse return kernel.KernelError.InvalidState;
+            const ready = state.fdPollEventsWithWriteMin(proc, source.fd, source.events, now,
+                source.min_write_bytes) orelse return kernel.KernelError.InvalidState;
+            const item = set.items.get(@intCast(base + i)).?;
+            item.* = .{ .set = set, .index = @intCast(base + i), .fd = source.fd,
+                .descriptor_seq = fd.seq, .object = fd.object, .events = source.events,
+                .min_write_bytes = source.min_write_bytes };
+            const object = state.kernelObjectSlot(item.object).?;
+            object.persistent_observers = std_rc.math.add(u32, object.persistent_observers, 1) catch
+                return kernel.KernelError.TableFull;
+            item.observing = true;
+            const begin = state.fd_wait_groups.get(group.index).?.link_count;
+            try registerCachedWaitersForPoll(state, proc, &.{source}, thread, generation, 1, group);
+            const draft = state.fd_wait_groups.get(group.index).?;
+            if (draft.link_count - begin > item.registrations.len) return kernel.KernelError.InvalidState;
+            for (begin..draft.link_count) |index| {
+                item.registrations[item.registration_count] = draft.links.?.get(@intCast(index)).?.registration;
+                item.registration_count += 1;
+            }
+            if (ready != 0) item.publish();
         }
-        if (ready != 0) item.publish();
+        base += items.len;
     }
     // Prepare the directory publication before changing any source binding.
     _ = state.persistent_wait_threads.claimIndex(@intCast(thread)) catch return kernel.KernelError.OutOfFreePages;
@@ -1003,18 +1009,18 @@ fn fdWaitPersistent(h: anytype, state: *kernel.KernelState, proc: kernel.Princip
     set.invocation = .{ .token = token };
     // Registration, readiness observation and parking are under K. A producer
     // either populated the FIFO above or will mark this exact invocation.
-    const ticks = if (frame.rdx == fd_abi.wait_forever) 0 else frame.rdx;
+    const deadline: scheduler.WaitDeadline = if (frame.rdx == fd_abi.wait_forever) .forever else scheduler.waitDeadlineAfterTicks(frame.rdx);
     lock_profile.parkBegin();
     defer lock_profile.parkEnd();
     if (h.block_current_thread_for_event(frame, true, flags & fd_abi.wait_uninterruptible != 0,
-        token, ticks, sc.syscall_err_not_ready, h.before_current_thread_leave)) return frame.rax;
+        token, deadline, sc.syscall_err_not_ready, h.before_current_thread_leave)) return frame.rax;
     scheduler.cancelCurrentWaitToken(generation, token);
     set.invocation = null;
     return sc.syscall_err_not_ready;
 }
 
 fn persistentOutputValid(address: u64, count: u64) bool {
-    if (count > fd_abi.max_pollfds) return false;
+    if (count > fd_abi.max_persistent_pollfds) return false;
     if (count == 0) return true;
     const bytes = count * fd_abi.pollfd_size;
     return address >= 4096 and address < 0x0000_8000_0000_0000 and
@@ -1113,7 +1119,7 @@ fn fdWaitMany(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, 
         return ready_after_register;
     }
 
-    const block_ticks: u64 = if (timeout_ticks == fd_abi.wait_forever) 0 else timeout_ticks;
+    const block_deadline: scheduler.WaitDeadline = if (timeout_ticks == fd_abi.wait_forever) .forever else scheduler.waitDeadlineAfterTicks(timeout_ticks);
     trace.record(.fd_wait_block, count, wait_token, current_thread);
     lock_profile.parkBegin();
     defer lock_profile.parkEnd();
@@ -1122,7 +1128,7 @@ fn fdWaitMany(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, 
         true,
         (flags & fd_abi.wait_uninterruptible) != 0,
         wait_token,
-        block_ticks,
+        block_deadline,
         sc.syscall_err_not_ready,
         h.before_current_thread_leave,
     )) return frame.rax;
@@ -1269,8 +1275,7 @@ fn residentAnonymousUserOutput(state: *kernel.KernelState, proc: kernel.Principa
         // WAIT writes before dequeuing. Keep its destination independent of
         // this pager's progress, including aliases and sparse anonymous VMOs.
         if (vmo.kind != .anonymous or !entry.prot.write or
-            (state.entryDirtyPagePaddr(entry, page) == null and
-            state.nativeVmoResolvedPagePaddr(entry.vmo, @intCast((entry.vmo_offset + page - entry.start_va) / 4096)) == null)) return false;
+            state.resolveNativeVmaContent(entry, page, .resolved).residentPaddr() == null) return false;
         if (page > std_rc.math.maxInt(u64) - 4096) return false;
     }
     return true;
@@ -1302,7 +1307,7 @@ fn pagerWait(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, f
         }
         // The wait token latches a wake that arrives between registration and
         // park. No port, AS, shared-VM or copy-window lock crosses this call.
-        if (h.block_current_thread_for_event(frame, true, false, token, 0, sc.syscall_err_not_ready, h.before_current_thread_leave))
+        if (h.block_current_thread_for_event(frame, true, false, token, .forever, sc.syscall_err_not_ready, h.before_current_thread_leave))
             return frame.rax;
         scheduler.cancelCurrentWaitToken(generation, token);
         state.cancelPagerPortWait(port_ref, token);
@@ -1341,6 +1346,29 @@ fn pagerSupply(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId,
     };
     const source_end = std_rc.math.add(u64, desc.source_offset, desc.length) catch 0;
     const target_end = std_rc.math.add(u64, desc.target_offset, desc.length) catch 0;
+    if (target.kind == .page_view) {
+        defer user_vm.unlockSharedVmObjects();
+        // A fault may publish just its requested hole. Pin the original RAM
+        // parent's page through the normal view path, preserving its reference
+        // until refresh or retirement. No PTE exists for an unresolved hole.
+        if (!target.page_view_sparse or desc.request_id == 0 or count != 1 or
+            source_end == 0 or source_end > source.size_bytes or
+            target_end == 0 or target_end > target.size_bytes or
+            !kernel.KernelState.nativeVmoRefsEqual(source_ref, target.backing.parent.ref) or
+            state.fdPayloadWithRightsConst(proc, @intCast(desc.source_fd), .{
+                .share = true,
+                .map_read = target.page_view_max_prot.read,
+                .map_write = target.page_view_max_prot.write,
+                .map_exec = target.page_view_max_prot.exec,
+            }) == null) return sc.syscall_err_invalid;
+        const index: u32 = @intCast(desc.target_offset / 4096);
+        if (!state.pagerRequestCovers(port_ref, target_ref, desc.request_id, index, 1))
+            return sc.syscall_err_invalid;
+        state.installNativeVmoPageViewPages(target_ref, index, &.{desc.source_offset / 4096}, h.free_list) catch |err|
+            return statusFromKernelError(err);
+        state.completePagerPublishedRange(port_ref, target_ref, desc.key, desc.vmo_generation, index, 1);
+        return sc.syscall_ok;
+    }
     if (source.kind != .anonymous or source_end == 0 or source_end > source.size_bytes or
         target.kind != .pager or target_end == 0 or target_end > target.size_bytes or
         !state.pagerRequestCovers(port_ref, target_ref, desc.request_id, @intCast(desc.target_offset / 4096), @intCast(count))) {
@@ -1462,8 +1490,14 @@ fn createPageViewVmoFd(
         reportPageViewRefusal("parent-fd", page_count_u64, null, null, "not-found");
         return sc.syscall_err_invalid;
     };
-    if (!parent_entry.rights.share or
-        !kernel.isFdRightsSubset(rights, parent_entry.rights))
+    // Pager attachment controls fault delivery for this new view. The
+    // anonymous RAM parent has no pager. Borrowing its pages still requires
+    // the corresponding parent rights, including revoke for the view owner.
+    var borrowed_rights = rights;
+    borrowed_rights.pager_attach = false;
+    if ((rights.pager_attach and (!rights.revoke or flags_bits & fd_abi.vmo_page_view_sparse == 0)) or
+        !parent_entry.rights.share or
+        !kernel.isFdRightsSubset(borrowed_rights, parent_entry.rights))
     {
         reportPageViewRefusal("parent-rights", page_count_u64, null, null, "not-subset");
         return sc.syscall_err_invalid;
@@ -1518,8 +1552,12 @@ fn populatePageView(h: anytype, state: *kernel.KernelState, proc: kernel.Princip
     while (page_offset < page_count) {
         var indices: [64]u64 = undefined;
         const chunk_count = @min(indices.len, page_count - page_offset);
+        var bytes: [64 * fd_abi.vmo_page_view_index_size]u8 = undefined;
+        // Copy the unpublished chunk once, retaining usercopy's page and
+        // permission checks even for unaligned or page-crossing inputs.
+        if (!h.copy_user_bytes_from_va(proc, indices_va + @as(u64, @intCast(page_offset)) * fd_abi.vmo_page_view_index_size, bytes[0 .. chunk_count * fd_abi.vmo_page_view_index_size])) return sc.syscall_err_invalid;
         for (indices[0..chunk_count], 0..) |*index, i| {
-            index.* = h.read_user_u64(proc, indices_va + @as(u64, @intCast(page_offset + i)) * fd_abi.vmo_page_view_index_size) orelse return sc.syscall_err_invalid;
+            index.* = std_rc.mem.readInt(u64, bytes[i * 8 ..][0..8], .little);
         }
         state.installNativeVmoPageViewPages(view, page_offset, indices[0..chunk_count], h.free_list) catch |err| {
             reportPageViewRefusal("install", page_count, page_offset, null, @errorName(err));
@@ -1763,10 +1801,11 @@ fn mapVmoFd(
         return base_va;
     }
     const mapped_vmo = state.nativeVmoRefForFd(proc, fd) orelse return sc.syscall_err_invalid;
+    const mapped_kind = state.nativeVmoSlotConst(mapped_vmo).?.kind;
     // This VMA is deliberately absent from fork/exec snapshots. Keep its
     // PTEs fault-driven (resident backing, no allocation of data pages), so
     // the ordinary eager path cannot leave inherited linear reservations.
-    if (state.nativeVmoSlotConst(mapped_vmo).?.kind == .thread_page) return base_va;
+    if (mapped_kind == .thread_page) return base_va;
     // These VMOs explicitly accept fault-time allocation failure. Leave even
     // populated pages to the normal fault path rather than requiring all holes.
     if (state.nativeVmoIsZeroOnDemand(mapped_vmo)) return base_va;
@@ -1783,7 +1822,19 @@ fn mapVmoFd(
         state.munmapRangeWithFreeList(proc, base_va, aligned_size, free_list) catch {};
         return sc.syscall_err_map;
     };
-    const pages = user_vm.InitialVmaPages{ .state = state, .principal = proc, .base = base_va, .prot = first.prot };
+    const pages = user_vm.InitialVmaPages{
+        .state = state,
+        .principal = proc,
+        .base = base_va,
+        .prot = first.prot,
+        // A fresh shared page-view VMA has no COW overlay and one protection
+        // for the range. The VM transaction keeps its indexed PFNs stable
+        // through validation and PTE publication, even when PFNs repeat.
+        .dense_view = if (mapped_kind == .page_view)
+            .{ .ref = mapped_vmo, .first_page = @intCast(vmo_offset / 4096) }
+        else
+            null,
+    };
     // Preserve the old PROT_NONE path's whole-source validation without PTEs.
     if (!prot.read and !prot.write and !prot.exec) {
         for (0..page_count) |index| {
@@ -2076,12 +2127,53 @@ fn writeFdInfo(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId,
             snapshot.extra = state.fdVmoLifetimeInfo(proc, fd) orelse 0;
         break :blk snapshot;
     };
-    if (!h.write_user_u64(proc, out_va + fd_abi.fd_info_kind_offset, @intFromEnum(info.kind))) return sc.syscall_err_invalid;
-    if (!h.write_user_u64(proc, out_va + fd_abi.fd_info_rights_offset, info.rights_bits)) return sc.syscall_err_invalid;
-    if (!h.write_user_u64(proc, out_va + fd_abi.fd_info_flags_offset, info.flags_bits)) return sc.syscall_err_invalid;
-    if (!h.write_user_u64(proc, out_va + fd_abi.fd_info_size_offset, info.size_bytes)) return sc.syscall_err_invalid;
-    if (!h.write_user_u64(proc, out_va + fd_abi.fd_info_extra_offset, info.extra)) return sc.syscall_err_invalid;
-    return sc.syscall_ok;
+    // Copy the snapshot in one range so each output page is resolved once.
+    var bytes: [fd_abi.fd_info_size]u8 = @splat(0);
+    std_rc.mem.writeInt(u64, bytes[fd_abi.fd_info_kind_offset..][0..8], @intFromEnum(info.kind), .little);
+    std_rc.mem.writeInt(u64, bytes[fd_abi.fd_info_rights_offset..][0..8], info.rights_bits, .little);
+    std_rc.mem.writeInt(u64, bytes[fd_abi.fd_info_flags_offset..][0..8], info.flags_bits, .little);
+    std_rc.mem.writeInt(u64, bytes[fd_abi.fd_info_size_offset..][0..8], info.size_bytes, .little);
+    std_rc.mem.writeInt(u64, bytes[fd_abi.fd_info_extra_offset..][0..8], info.extra, .little);
+    return if (h.copy_bytes_to_user_va(proc, out_va, &bytes)) sc.syscall_ok else sc.syscall_err_invalid;
+}
+
+test "fd info copyout preserves the wire layout across a page boundary" {
+    const std = @import("std");
+    const arena = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), kernel.runtimeStorageBytes());
+    defer std.testing.allocator.free(arena);
+    try std.testing.expect(kernel.initRuntimeStorage(arena));
+    const state = try std.testing.allocator.create(kernel.KernelState);
+    defer std.testing.allocator.destroy(state);
+    try state.initFromDetectedRegionsInPlace(1);
+    defer state.deinitPools();
+    const owner = kernel.processPrincipalFromIndex(0).?;
+    const rights = kernel.FdRights{ .inspect = true, .map_read = true };
+    const fd = try state.createZeroOnDemandVmoFd(owner, 8192, rights, .{ .cloexec = true }, 16);
+    const Mock = struct {
+        var calls: usize = 0;
+        var fail: bool = false;
+        var bytes: [40]u8 = undefined;
+        fn copy(_: kernel.PrincipalId, va: u64, data: []const u8) bool {
+            calls += 1;
+            if (fail or va != 0x1ffd or data.len != bytes.len) return false;
+            @memcpy(&bytes, data);
+            return true;
+        }
+    };
+    const h = .{ .copy_bytes_to_user_va = Mock.copy };
+    Mock.calls = 0;
+    Mock.fail = false;
+    try std.testing.expectEqual(sc.syscall_err_invalid, writeFdInfo(h, state, owner, fd, 0));
+    try std.testing.expectEqual(sc.syscall_err_invalid, writeFdInfo(h, state, owner, fd + 1, 0x1ffd));
+    try std.testing.expectEqual(@as(usize, 0), Mock.calls);
+    try std.testing.expectEqual(sc.syscall_ok, writeFdInfo(h, state, owner, fd, 0x1ffd));
+    const info = state.fdInfo(owner, fd).?;
+    const expected = [_]u64{ @intFromEnum(info.kind), kernel.fdRightsToBits(rights), 1, 8192, state.fdVmoLifetimeInfo(owner, fd).? };
+    for (expected, 0..) |value, i|
+        try std.testing.expectEqual(value, std.mem.readInt(u64, Mock.bytes[i * 8 ..][0..8], .little));
+    try std.testing.expectEqual(@as(usize, 1), Mock.calls);
+    Mock.fail = true;
+    try std.testing.expectEqual(sc.syscall_err_invalid, writeFdInfo(h, state, owner, fd, 0x1ffd));
 }
 
 fn statModeForFd(info: kernel.FdInfo) u64 {
@@ -2132,7 +2224,127 @@ fn writeFdStat(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId,
     return sc.syscall_ok;
 }
 
+fn taskUsage(h: anytype, state: *kernel.KernelState, caller: kernel.PrincipalId, fd: kernel.Fd, out_va: u64) u64 {
+    if (out_va == 0 or out_va > std_rc.math.maxInt(u64) - fd_abi.task_usage_size) return sc.syscall_err_invalid;
+    var result: fd_abi.TaskUsage = std_rc.mem.zeroes(fd_abi.TaskUsage);
+    var target = caller;
+    if (fd != abi_root.process_abi.process_self_fd) {
+        const view = state.fdPayloadWithRightsConst(caller, fd, .{ .inspect = true }) orelse return sc.syscall_err_invalid;
+        const object = kernel.KernelState.processFromPayload(view.payload) orelse return sc.syscall_err_invalid;
+        if (object.state.isTerminal()) {
+            result.execution_ns = object.cpu_time_ns;
+            result.valid = fd_abi.task_usage_cpu_valid;
+            return if (h.copy_bytes_to_user_va(caller, out_va, std_rc.mem.asBytes(&result))) sc.syscall_ok else sc.syscall_err_invalid;
+        }
+        target = @enumFromInt(object.principal_raw);
+        const descriptor = state.processDescriptor(target) orelse return sc.syscall_err_invalid;
+        if (!descriptor.active or descriptor.generation != object.generation) return sc.syscall_err_invalid;
+    }
+    const account = state.processCpuAccounting(target) orelse return sc.syscall_err_invalid;
+    result.execution_ns = scheduler.processExecutionNs(account) orelse return sc.syscall_err_not_ready;
+    result.valid = fd_abi.task_usage_cpu_valid | fd_abi.task_usage_threads_valid;
+    result.thread_count = account.borrowers.load(.acquire);
+    if (account.started_ns) |start| {
+        result.started_monotonic_ns = start;
+        result.valid |= fd_abi.task_usage_started_valid;
+    }
+    const memory = @import("../memory/resource_usage.zig").snapshot(state, target) orelse return sc.syscall_err_invalid;
+    result.virtual_bytes = memory.virtual_bytes;
+    result.resident_ram_bytes = memory.resident_ram_bytes;
+    result.resident_device_bytes = memory.resident_device_bytes;
+    result.valid |= fd_abi.task_usage_memory_valid;
+    // S/Rq and target A have ended. Faulting/validating caller copyout must
+    // never retain another process's scheduler or mapping exclusion.
+    return if (h.copy_bytes_to_user_va(caller, out_va, std_rc.mem.asBytes(&result))) sc.syscall_ok else sc.syscall_err_invalid;
+}
+
 fn fdIoctl(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, fd: kernel.Fd, request: u64, arg_va: u64, _: *TrapFrame) u64 {
+    if (request == fd_abi.ioctl_gpio_windows) {
+        const view = state.fdPayloadWithRightsConst(proc, fd, .{ .query = true }) orelse return sc.syscall_err_invalid;
+        if (view.payload.* != .platform_device) return sc.syscall_err_invalid;
+        const grant = view.payload.platform_device.grant;
+        if (grant.resource != .gpio or !@import("../platform_device.zig").valid(grant)) return sc.syscall_err_invalid;
+        var result = std_rc.mem.zeroes(fd_abi.GpioWindows);
+        for (&result.windows, 0..) |*w, i| {
+            w.* = @import("../pci.zig").gpioWindow(i) orelse break;
+            result.count += 1;
+        }
+        return if (h.copy_bytes_to_user_va(proc, arg_va, std_rc.mem.asBytes(&result))) sc.syscall_ok else sc.syscall_err_invalid;
+    }
+    if (request == fd_abi.ioctl_acpi_reserve_gpio or request == fd_abi.ioctl_gpio_bind_irq) {
+        if (!state.isBootstrapOwner(proc)) return sc.syscall_err_invalid;
+        const view = state.fdPayloadWithRightsConst(proc, fd, .{ .config_write = true }) orelse return sc.syscall_err_invalid;
+        if (view.payload.* != .platform_device) return sc.syscall_err_invalid;
+        const grant = view.payload.platform_device.grant;
+        if (grant.resource != .acpi_ec or !@import("../platform_device.zig").valid(grant)) return sc.syscall_err_invalid;
+        if (request == fd_abi.ioctl_gpio_bind_irq) {
+            const gsi = std_rc.math.cast(u32, arg_va) orelse return sc.syscall_err_invalid;
+            return if (@import("../platform_device.zig").bindGpio(gsi)) sc.syscall_ok else sc.syscall_err_not_ready;
+        }
+        var request_data: fd_abi.GpioWindows = undefined;
+        if (!h.copy_user_bytes_from_va(proc, arg_va, std_rc.mem.asBytes(&request_data)) or
+            request_data.count > request_data.windows.len) return sc.syscall_err_invalid;
+        if (!@import("../pci.zig").reserveGpioWindows(request_data.windows[0..@intCast(request_data.count)]))
+            return sc.syscall_err_not_ready;
+        @import("../platform_device.zig").publishGpio();
+        return sc.syscall_ok;
+    }
+    if (request == fd_abi.ioctl_intel_opregion_snapshot or request == fd_abi.ioctl_intel_opregion_outputs) {
+        const publish = request == fd_abi.ioctl_intel_opregion_outputs;
+        const view = state.fdPayloadWithRightsConst(proc, fd, .{ .config_read = true, .inspect = true, .config_write = publish }) orelse return sc.syscall_err_invalid;
+        if (view.payload.* != .device) return sc.syscall_err_invalid;
+        const pci = @import("../pci.zig");
+        const resource = view.payload.device.device;
+        if (publish) {
+            var outputs: fd_abi.IntelOpregionOutputs = undefined;
+            if (!h.copy_user_bytes_from_va(proc, arg_va, std_rc.mem.asBytes(&outputs)) or
+                outputs.ready > 1) return sc.syscall_err_invalid;
+            const publisher = state.processDescriptorSlotConst(@intFromEnum(proc)) orelse return sc.syscall_err_invalid;
+            return if (pci.publishIntelOutputs(resource, @intFromEnum(proc), publisher.generation, outputs)) sc.syscall_ok else sc.syscall_err_invalid;
+        }
+        var chunk: [256]u8 = undefined;
+        var offset: usize = 0;
+        while (offset < fd_abi.intel_opregion_bytes) {
+            const count = @min(chunk.len, fd_abi.intel_opregion_bytes - offset);
+            if (!pci.readIntelOpregion(resource, offset, chunk[0..count]) or
+                !h.copy_bytes_to_user_va(proc, arg_va + offset, chunk[0..count])) return sc.syscall_err_invalid;
+            offset += count;
+        }
+        return sc.syscall_ok;
+    }
+    if (request == fd_abi.ioctl_pci_bind_intx) {
+        if (!state.isBootstrapOwner(proc)) return sc.syscall_err_invalid;
+        const view = state.fdPayloadWithRightsConst(proc, fd, .{ .derive_irq = true, .config_read = true }) orelse return sc.syscall_err_invalid;
+        if (view.payload.* != .device) return sc.syscall_err_invalid;
+        return if (@import("../platform_device.zig").bindWired(view.payload.device.device, @intCast(arg_va >> 32), @truncate(arg_va)))
+            sc.syscall_ok else sc.syscall_err_not_ready;
+    }
+    const store = request == fd_abi.ioctl_acpi_mmio_write;
+    if (request == fd_abi.ioctl_acpi_nvs_read or request == fd_abi.ioctl_acpi_mmio_read or store) {
+        const platform = @import("../platform_device.zig");
+        const view = state.fdPayloadWithRightsConst(proc, fd, .{ .config_read = true, .read = true, .config_write = store, .write = store }) orelse return sc.syscall_err_invalid;
+        const grant = switch (view.payload.*) {
+            .platform_device => |dev| dev.grant,
+            else => return sc.syscall_err_invalid,
+        };
+        if (grant.resource != .acpi_ec or !platform.valid(grant)) return sc.syscall_err_invalid;
+        if (request == fd_abi.ioctl_acpi_mmio_read or store) {
+            var mm: fd_abi.AcpiMmioAccess = undefined;
+            if (!h.copy_user_bytes_from_va(proc, arg_va, std_rc.mem.asBytes(&mm)) or !mm.valid()) return sc.syscall_err_invalid;
+            if (store and (mm.width != 1 or mm.mask == 0 or mm.mask > 255 or mm.value & ~mm.mask != 0)) return sc.syscall_err_invalid;
+            mm.value = @import("../pci.zig").accessFirmwareMmio(mm.address, mm.width,
+                if (store) .{ .mask = @intCast(mm.mask), .value = @intCast(mm.value) } else null) orelse return sc.syscall_err_invalid;
+            // A committed write must never be retried due to a failed copyout.
+            if (store) return sc.syscall_ok;
+            return if (h.copy_bytes_to_user_va(proc, arg_va, std_rc.mem.asBytes(&mm))) sc.syscall_ok else sc.syscall_err_invalid;
+        }
+        var request_data: fd_abi.AcpiNvsRead = undefined;
+        if (!h.copy_user_bytes_from_va(proc, arg_va, std_rc.mem.asBytes(&request_data))) return sc.syscall_err_invalid;
+        request_data.value = @import("../user_copy.zig").readAcpiNvs(request_data.region, request_data.length,
+            request_data.address, request_data.width) orelse return sc.syscall_err_invalid;
+        return if (h.copy_bytes_to_user_va(proc, arg_va, std_rc.mem.asBytes(&request_data))) sc.syscall_ok else sc.syscall_err_invalid;
+    }
+    if (request == fd_abi.ioctl_task_usage) return taskUsage(h, state, proc, fd, arg_va);
     const view = state.fdPayloadWithRightsConst(proc, fd, .{ .inspect = true }) orelse return sc.syscall_err_invalid;
     switch (view.payload.*) {
         .serial => {},
@@ -2234,9 +2446,11 @@ pub fn dispatch(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId
     // Validate the wire width before narrowing, so high bits cannot alias a
     // low descriptor or turn malformed input into a kernel overflow trap.
     switch (frame.rax) {
-        sc.syscall_fd_close, sc.syscall_fd_get_info, sc.syscall_fd_set_flags, sc.syscall_fd_read, sc.syscall_fd_write, sc.syscall_fd_readv, sc.syscall_fd_writev, sc.syscall_fd_fcntl, sc.syscall_fd_ioctl, sc.syscall_fd_stat, sc.syscall_timerfd_settime, sc.syscall_timerfd_gettime, sc.syscall_vmo_revoke => if (frame.rdi >= kernel.fd_number_capacity) return sc.syscall_err_invalid,
+        sc.syscall_fd_close, sc.syscall_fd_get_info, sc.syscall_fd_set_flags, sc.syscall_fd_read, sc.syscall_fd_write, sc.syscall_fd_readv, sc.syscall_fd_writev, sc.syscall_fd_fcntl, sc.syscall_fd_stat, sc.syscall_timerfd_settime, sc.syscall_timerfd_gettime, sc.syscall_vmo_revoke => if (frame.rdi >= kernel.fd_number_capacity) return sc.syscall_err_invalid,
         else => {},
     }
+    if (frame.rax == sc.syscall_fd_ioctl and frame.rdi >= kernel.fd_number_capacity and
+        !(frame.rdi == abi_root.process_abi.process_self_fd and frame.rsi == fd_abi.ioctl_task_usage)) return sc.syscall_err_invalid;
     return switch (frame.rax) {
         sc.syscall_fd_table => blk: {
             if (frame.rdi > kernel.fd_number_capacity or frame.rsi == 0 or
@@ -2618,16 +2832,18 @@ test "poll item snapshot persistent subscriptions reuse rollback close and bound
     try std.testing.expect(!persistentOutputValid(std.math.maxInt(u64) - 8, 2));
     try std.testing.expect(!persistentOutputValid(0x0000_7fff_ffff_fff0, 2));
     try std.testing.expect(!persistentOutputValid(0, 1));
-    try std.testing.expect(persistentOutputValid(0x1000, max_pollfds));
+    try std.testing.expect(persistentOutputValid(0x1000, fd_abi.max_persistent_pollfds));
+    try std.testing.expect(!persistentOutputValid(0x1000, fd_abi.max_persistent_pollfds + 1));
     const pair = try state.createPipePairFds(owner, .{}, 16);
     const Mock = struct {
-        var bytes: [max_pollfds * fd_abi.pollfd_size]u8 = @splat(0);
+        var bytes: [fd_abi.max_persistent_pollfds * fd_abi.pollfd_size]u8 = @splat(0);
         var reads: usize = 0;
         var writes: usize = 0;
         fn copy(_: kernel.PrincipalId, address: u64, out: []u8) bool {
-            std.debug.assert(address == 0x1000 and out.len <= bytes.len);
+            const offset = address - 0x1000;
+            std.debug.assert(offset + out.len <= bytes.len);
             reads += 1;
-            @memcpy(out, bytes[0..out.len]);
+            @memcpy(out, bytes[offset..][0..out.len]);
             return true;
         }
         fn write(_: kernel.PrincipalId, address: u64, value: u64) bool {
@@ -2658,9 +2874,10 @@ test "poll item snapshot persistent subscriptions reuse rollback close and bound
     }
     try std.testing.expectEqual(@as(usize, 1), Mock.reads);
     // A late invalid FD must leave the prior native set and its subscriptions.
-    Mock.item(1, @intCast(kernel.fd_table_entries - 1));
+    for (0..max_pollfds) |i| Mock.item(i, pair.write);
+    Mock.item(max_pollfds, @intCast(kernel.fd_table_entries - 1));
     try std.testing.expectError(kernel.KernelError.InvalidState,
-        replacePersistentSet(h, state, owner, 0x1000, 2, 4, 9));
+        replacePersistentSet(h, state, owner, 0x1000, max_pollfds + 1, 4, 9));
     try std.testing.expect(kernel.persistent_wait.current(state, owner, 4, 9).? == set);
     try std.testing.expectEqual(@as(usize, 1), state.persistent_wait_sets.live);
     try std.testing.expectEqual(@as(usize, 0), state.fd_wait_groups.live);
@@ -2672,12 +2889,26 @@ test "poll item snapshot persistent subscriptions reuse rollback close and bound
     try std.testing.expectEqual(pair.write, replacement);
     var frame = std.mem.zeroes(TrapFrame);
     try std.testing.expectEqual(fd_abi.wait_set_invalidated, persistentReady(h, state, set, 0x1000, &frame));
-    for (0..max_pollfds) |i| Mock.item(i, replacement);
-    const many = try replacePersistentSet(h, state, owner, 0x1000, max_pollfds, 4, 9);
-    try std.testing.expectEqual(max_pollfds, many.queued);
-    try std.testing.expectEqual(@as(u64, max_pollfds), persistentReady(h, state, many, 0x1000, &frame));
-    try std.testing.expectEqual(max_pollfds, Mock.writes);
-    try std.testing.expectEqual(max_pollfds, many.queued);
+    for (0..fd_abi.max_persistent_pollfds) |i| Mock.item(i, replacement);
+    const many = try replacePersistentSet(h, state, owner, 0x1000, fd_abi.max_persistent_pollfds, 4, 9);
+    try std.testing.expectEqual(fd_abi.max_persistent_pollfds, many.queued);
+    try std.testing.expectEqual(@as(u64, fd_abi.max_persistent_pollfds), persistentReady(h, state, many, 0x1000, &frame));
+    try std.testing.expectEqual(fd_abi.max_persistent_pollfds, Mock.writes);
+    try std.testing.expectEqual(fd_abi.max_persistent_pollfds, many.queued);
+    for (0..fd_abi.max_persistent_pollfds) |i| {
+        const offset = i * fd_abi.pollfd_size + fd_abi.pollfd_revents_offset;
+        try std.testing.expectEqual(fd_abi.event_writable, std.mem.readInt(u64, Mock.bytes[offset..][0..8], .little));
+    }
+    try std.testing.expectError(kernel.KernelError.InvalidState, replacePersistentSet(h, state, owner, 0, 0, 4, 9));
+    try std.testing.expect(kernel.persistent_wait.current(state, owner, 4, 9).? == many);
+    for (0..fd_abi.max_persistent_pollfds - 1) |i| {
+        const offset = i * fd_abi.pollfd_size + fd_abi.pollfd_events_offset;
+        std.mem.writeInt(u64, Mock.bytes[offset..][0..8], 0, .little);
+    }
+    const last = try replacePersistentSet(h, state, owner, 0x1000, fd_abi.max_persistent_pollfds, 4, 9);
+    try std.testing.expectEqual(@as(u64, 1), persistentReady(h, state, last, 0x1000, &frame));
+    try std.testing.expectEqual(fd_abi.max_persistent_pollfds - 1, frame.r10);
+    try std.testing.expectEqual(fd_abi.event_writable, frame.r8);
     kernel.persistent_wait.clearThread(state, owner, 4, 9);
     try std.testing.expectEqual(@as(usize, 0), state.persistent_wait_sets.live);
     try std.testing.expectEqual(@as(usize, 0), state.persistent_wait_threads.live);
@@ -2861,3 +3092,10 @@ test "poll item snapshot persistent parked wake timeout signal and thread reuse"
         try std.testing.expectEqual(@as(u32, 0), state.kernelObjectSlot(state.fdEntryConst(owner, pair.read).?.object).?.persistent_observers);
     }
 }
+
+// Host-only access to the same predicate and dequeue path used by PAGER_WAIT.
+// No alternate eligibility or copyout implementation is introduced.
+pub const PagerOutputTestSupport = if (@import("builtin").is_test) struct {
+    pub const resident = residentAnonymousUserOutput;
+    pub const wait = pagerWait;
+} else struct {};

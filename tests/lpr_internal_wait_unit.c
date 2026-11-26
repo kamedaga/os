@@ -29,6 +29,11 @@ int64_t lpr_wait_native_retained_fds(struct pacha_pollfd *leaves,
 #endif
 lpr_state_t lpr_state;
 static unsigned waits, sends;
+#if INTERNAL_WAIT_MODE == 4
+static unsigned pool_wakes;
+void lpr_state_lock(volatile uint32_t *p) { assert(!*p); *p=1; }
+void lpr_state_unlock(volatile uint32_t *p) { assert(*p); *p=0; }
+#endif
 static int force_committed;
 #if INTERNAL_WAIT_MODE == 7
 static unsigned live_launches, released_reservations;
@@ -53,6 +58,12 @@ int64_t lpr_pacha_syscall2(uint64_t n,uint64_t a,uint64_t b)
  if(n==PACHAOS_SYSCALL_MUNMAP) {
   assert(b==LPR_THREAD_LAUNCH_BYTES && live_launches);
   --live_launches;free((void *)(uintptr_t)a);return 0;
+ }
+#endif
+#if INTERNAL_WAIT_MODE == 4
+ if (n == PACHA_RUNTIME_SYSCALL_FUTEX_WAKE) {
+  assert(a==(uintptr_t)&lpr_state.netd_rpc.page_pool_epoch && b==1);
+  ++pool_wakes;
  }
 #endif
  (void)a;(void)b; assert(n!=PACHAOS_SYSCALL_IPC_CALL); if(n==PACHAOS_SYSCALL_IPC_SEND) return sends++==0?PACHA_SYSCALL_ERR_NOT_READY:0;return 0;
@@ -105,6 +116,14 @@ int main(void)
  lpr_backend_slab_lock=1;lpr_backend_slab_acquire();lpr_backend_slab_release();assert(waits==1);
 #elif INTERNAL_WAIT_MODE == 4
  lpr_netd_page_pool_wait(1);assert(waits==1);
+ lpr_netd_page_slot_t *slot=&lpr_state.netd_rpc.page_slots[0];
+ slot->busy=1;
+ lpr_netd_page_slot_release(slot);
+ assert(!slot->busy && !pool_wakes);
+ slot->busy=1;
+ lpr_state.netd_rpc.page_pool_waiters=1;
+ lpr_netd_page_slot_release(slot);
+ assert(!slot->busy && pool_wakes==1 && lpr_state.netd_rpc.page_pool_epoch==1);
 #elif INTERNAL_WAIT_MODE == 5
  struct pacha_ipc_msg msg={0};assert(!lpr_native_ipc_recv_wait(42,&msg));assert(waits==1);
  assert(!lpr_native_ipc_send_wait(42,&msg));assert(waits==2 && sends==2);

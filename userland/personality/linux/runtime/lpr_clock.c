@@ -5,6 +5,7 @@
 _Static_assert(offsetof(lpr_signal_thread_state_t, native_pending_hint) == LPR_CLOCK_HINT_OFFSET, "clock entry signal hint");
 _Static_assert(offsetof(lpr_signal_thread_state_t, native_pending_hint_active) == LPR_CLOCK_HINT_ACTIVE_OFFSET, "clock entry signal registration");
 _Static_assert(offsetof(lpr_signal_thread_state_t, pending_mask) == LPR_CLOCK_PENDING_OFFSET, "clock entry pending mask");
+_Static_assert(offsetof(lpr_signal_thread_state_t, seccomp_mode) == LPR_CLOCK_SECCOMP_OFFSET, "clock entry seccomp mode");
 /* Private assembly inputs, not exported process ABI. The count pointer avoids
  * duplicating lpr_state's layout or maintaining a second thread counter. */
 const volatile uint32_t *const lpr_clock_thread_count = &lpr_state.thread_count;

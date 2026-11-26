@@ -34,7 +34,7 @@ int ph_device_init(struct ph_device *device, const struct ph_device_config *conf
     if (result) goto release_pci;
     struct ph_irq_config irq = {
         .device_fd = config->device_fd, .native_device = device->pci.native_device,
-        .generation = config->generation, .cpu_count = PH_CPU_COUNT,
+        .generation = config->generation, .cpu_count = PH_CPU_COUNT, .allow_intx = config->allow_intx,
         .cookie_sequence = config->irq_cookie_sequence,
     };
     result = ph_irq_init(&device->irq, &irq);

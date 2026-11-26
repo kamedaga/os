@@ -947,7 +947,13 @@ ADDRESS_DOMAIN_CALLS.pop('memory/mmio.zig:kernelAfterValidation', None)
 
 ADDRESS_DOMAIN_CALLS['amd_iommu.zig:prepareUnit'] = ['@as', '@errorName', '@import', '@intCast', '@max', '@memset', '@tagName', 'allocZeroPageForPreparation', 'definition.rawRules', 'definition.specials', 'deviceTableAt', 'initialDteWords', 'kernelMmioBorrow', 'list.popContiguousBelow', 'log.writeFmt', 'mmioRead64', 'pageAt', 'preparationFailure', 'rules.next', 'smp.explicitUcMmioStatus', 'smp.mmioCacheEvidenceMasks', 'specials.next', 'user_copy.zeroPhysicalPage']
 ADDRESS_DOMAIN_IMPORTS['amd_iommu.zig:prepareUnit'] = ['arch/x86_64/platform.zig']
-ADDRESS_DOMAIN_CALLS['hpet.zig:initialize'] = ['@as', '@import', '@intCast', '@truncate', 'candidate.read', 'candidate.write', 'discover', 'kernelMmioBorrow', 'mmio_allowed', 'period', 'registerRange', 'volatile']
+# K1a: raw/ticks only borrow the already-proven HPET mapping. Width selection
+# must not introduce another address conversion or mapping authority.
+ADDRESS_DOMAIN_CALLS['hpet.zig:initialize'] = ['@as', '@import', '@intCast', '@truncate', 'and', 'candidate.raw', 'candidate.read', 'candidate.write', 'discover', 'kernelMmioBorrow', 'mmio_allowed', 'period', 'registerRange', 'volatile', 'wrapLongEnough']
+ADDRESS_DOMAIN_CALLS['hpet.zig:raw'] = ['self.read', 'self.registers.read']
+ADDRESS_DOMAIN_IMPORTS['hpet.zig:raw'] = []
+ADDRESS_DOMAIN_CALLS['hpet.zig:ticks'] = ['@atomicLoad', 'self.extended.publish', 'self.read', 'self.registers.read']
+ADDRESS_DOMAIN_IMPORTS['hpet.zig:ticks'] = []
 ADDRESS_DOMAIN_IMPORTS['hpet.zig:initialize'] = ['arch/x86_64/platform.zig', 'scheduler_connection.zig']
 ADDRESS_DOMAIN_CALLS['lapic.zig:enableLocalApic'] = ['@import', 'kernelMmioBorrow', 'kvmX2ApicSupported', 'mapBootMmioRange', 'or', 'rdmsr', 'registerMsr', 'writeRegister', 'wrmsr']
 ADDRESS_DOMAIN_IMPORTS['lapic.zig:enableLocalApic'] = ['arch/x86_64/platform.zig', 'arch/x86_64/platform.zig']
@@ -1134,7 +1140,13 @@ def check(sources):
     runtime_vm = without_tests(vm)
     configure = function_body(runtime_vm, 'configureHooks')
     initialize = function_body(runtime_vm, 'init')
-    lookup = function_body(runtime_vm, 'lookupUserPhysicalPageWithAddressSpaceLocked')
+    lookup = function_body(runtime_vm, 'lookupUserPhysicalPageChecked')
+    # K3 adds a stricter futex PTE-cache adapter; both adapters must enter the
+    # same immutable typed walker rather than borrowing configuration anew.
+    for adapter,tail in [('lookupUserPhysicalPageWithAddressSpaceLocked','instruction_fetch, false)'),('lookupUserFutexPageWithAddressSpaceLocked','false, true)')]:
+        body = function_body(runtime_vm, adapter)
+        if 'return lookupUserPhysicalPageChecked(' not in body or tail not in body:
+            errors.append('user_vm: typed checked walker adapter bypass: ' + adapter)
     if ('updateUserSpaces' in runtime_vm or
         not re.search(r'if\s*\(!allow_fixture_replacement and hooks != null\)', configure) or
         'error.AlreadyInitialized' not in configure or

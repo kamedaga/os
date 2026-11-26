@@ -89,9 +89,16 @@ int netd_kobox2_wifi_configuration(const void *bytes, size_t length)
 }
 int netd_kobox2_wifi_take_events(uint32_t *mask)
 { *mask = events; events = 0; return 0; }
+static unsigned char driver_managed;
 int netd_kobox2_wifi_command(const void *bytes, size_t length, void *reply,
     size_t capacity, size_t *received)
 {
+    if (length == sizeof(KOBOX_WIFI_BUS_MANAGED)-1 && !memcmp(bytes, KOBOX_WIFI_BUS_MANAGED, length)) {
+        CHECK(capacity >= 1);
+        *(unsigned char *)reply = driver_managed;
+        *received = 1;
+        return 0;
+    }
     char request[64]; CHECK(length < sizeof(request));
     memcpy(request, bytes, length); request[length] = 0;
     const char *text = "OK\n";
@@ -108,6 +115,8 @@ int netd_kobox2_wifi_command(const void *bytes, size_t length, void *reply,
     memcpy(reply, text, *received); return 0;
 }
 const struct netd_link_info *netd_link_current(void) { return &test_link; }
+static struct netd_dhcp_client test_dhcp;
+const struct netd_dhcp_client *netd_packet_io_dhcp_status(void) { return &test_dhcp; }
 const struct netd_network_config *netd_network_config_get(void) { return &test_policy; }
 void netd_libuinet_ipv4_suspend(void) { }
 void netd_packet_io_discard_rx(void) { }
@@ -246,6 +255,41 @@ static void disconnect_retry(void)
     expect_reply(0, "Disconnected.\n"); CHECK(disconnect_calls == 1);
 }
 
+static void networkmanager_ownership(void)
+{
+    reset();
+    driver_managed = 1;
+    config_present = 1;
+    CHECK(!netd_wifi_control_start(&runtime));
+    CHECK(!netd_wifi_control_poll(&runtime, 0));
+    CHECK(!configuration_calls);
+    request("disconnect");
+    CHECK(!netd_wifi_control_poll(&runtime, 10));
+    expect_reply(-EBUSY, "NetworkManager manages this interface.\n");
+    CHECK(!disconnect_calls);
+}
+
+static void managed_lease(void)
+{
+    driver_managed = 1;
+    start();
+    nic_status = "wpa_state=COMPLETED\n";
+    test_dhcp.state = NETD_DHCP_BOUND;
+    test_dhcp.expire_ms = 456789;
+    memcpy(test_policy.address, (uint8_t[]){192,0,2,10}, 4);
+    memcpy(test_dhcp.lease.address, test_policy.address, 4);
+    netd_wifi_control_ipv4_ready(1, 0);
+    CHECK(!netd_wifi_control_poll(&runtime, 100));
+    CHECK(strstr(file_named("status")->text, "dhcp_expires_ms=456789\n"));
+    ++test_dhcp.lease.address[3];
+    CHECK(!netd_wifi_control_poll(&runtime, 200));
+    CHECK(!strstr(file_named("status")->text, "dhcp_expires_ms="));
+    --test_dhcp.lease.address[3];
+    nic_status = "wpa_state=DISCONNECTED\n";
+    CHECK(!netd_wifi_control_poll(&runtime, 300));
+    CHECK(!strstr(file_named("status")->text, "dhcp_expires_ms="));
+}
+
 static void perf_controls(void)
 {
  start();request("power-save-off");CHECK(netd_wifi_control_poll(&runtime,10)==0);expect_reply(0,"OK\n");CHECK(ps_off==1);
@@ -257,6 +301,8 @@ static void perf_controls(void)
 int main(void)
 {
     const struct { const char *name; void (*run)(void); } cases[] = {
+        {"DHCP export follows the applied lease and association", managed_lease},
+        {"NetworkManager owns link configuration and disconnect", networkmanager_ownership},
         {"PS and buffer experiments preserve link state",perf_controls},
         {"startup status before session", startup_order},
         {"failed startup status preserves old session", startup_status_failure},

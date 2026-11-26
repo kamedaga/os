@@ -5,3 +5,7 @@ test {
     _ = @import("scheduler_test_trap_guards.zig");
     _ = @import("pci.zig");
 }
+
+test {
+    _ = @import("pci_bar_assignment.zig");
+}

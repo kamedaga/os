@@ -228,6 +228,7 @@ int64_t lpr_backend_read(const lpr_fd_pin_t *pin, uint64_t buf, uint64_t count, 
         return lpr_tty_io(TERMD_OP_HANDLE_READ, fd, buf, count, wait_not_ready);
     case LPR_FD_OPS_EVENT: {
         lpr_event_backend_t *event = pin->state;
+        if (event->subtype == LPR_EVENT_BACKEND_PIDFD) return -LPR_LINUX_EINVAL;
         if (event->subtype == LPR_EVENT_BACKEND_INOTIFY) {
             return lpr_linux_inotify_read(fd, buf, count, wait_not_ready);
         }

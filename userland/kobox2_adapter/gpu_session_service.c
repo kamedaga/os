@@ -123,7 +123,6 @@ int ph_gpu_session_prepare(struct ph_gpu_session_service *service,
     service->node_type = 0;
     service->query.terminal_after_completion = 0;
     service->query.reply_size = 0;
-    memset(service->query.output, 0, sizeof(service->query.output));
     const unsigned char *bytes = service->query.request + KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE;
     if (service->opcode == KB2_GPU_OPCODE_COMMAND) {
         if (queue_class != KB2_GPU_QUEUE_EXECUTION &&

@@ -8,7 +8,7 @@ if fuser .artifacts/disk.img; then
   echo 'disk.img is in use' >&2
   exit 1
 fi
-bash userland/personality/linux/build-lpr.sh .artifacts/lpr-linux-x86_64.so >"$out/lpr-build.log" 2>&1
+bash userland/personality/linux/build-lpr.sh default .artifacts/lpr/default.so >"$out/lpr-build.log" 2>&1
 bash pack/scripts/build_lpr_pthread_smoke.sh .artifacts/userland-fixtures/lpr_thread_signal \
   userland/fixtures/src/wsl_musl/lpr_thread_signal.c >"$out/fixture-build.log" 2>&1
 bash pack/scripts/build_lpr_pthread_smoke.sh .artifacts/userland-fixtures/lpr_service_account \
@@ -28,7 +28,7 @@ debugfs -R "dump /sbin/seed0root.elf $out/seed-original.elf" "$disk"
 test -s "$out/seed-original.elf"
 trap 'replace_guest "$out/seed-original.elf" /sbin/seed0root.elf >"$out/restore.log" 2>&1' EXIT
 replace_guest .artifacts/cmake/seed0root-thread-signal/seed0root.elf /sbin/seed0root.elf
-replace_guest .artifacts/lpr-linux-x86_64.so /lib/pacha/lpr-linux-x86_64.so
+replace_guest .artifacts/lpr/default.so /lib/pacha/lpr/default.so
 for path in /lib/linux/libc.so /lib/linux/ld-musl-x86_64.so.1 /lib/libc.musl-x86_64.so.1; do
   replace_guest .artifacts/userland-fixtures/lpr-linux-musl-libc.so "$path"
 done

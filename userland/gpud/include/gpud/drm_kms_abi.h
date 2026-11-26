@@ -175,8 +175,9 @@ enum {
 
     /* One atomic ioctl is indivisible. Keep the typed LPR-to-gpud snapshot
      * large enough for multiple outputs and planes while fitting in the
-     * existing 3072-byte IPC data field. Both endpoints ship together. */
-    GPUD_DRM_ATOMIC_OBJECT_CAPACITY = 32u,
+     * existing 3072-byte IPC data field. KWin can include unused planes
+     * and CRTCs in the initial modeset. Both endpoints ship together. */
+    GPUD_DRM_ATOMIC_OBJECT_CAPACITY = 64u,
     GPUD_DRM_ATOMIC_PROPERTY_CAPACITY = 192u,
 };
 
@@ -587,7 +588,7 @@ _Static_assert(sizeof(gpud_drm_mode_get_blob_t) == 16, "drm property blob ABI");
 _Static_assert(sizeof(gpud_drm_mode_cursor_t) == 28, "drm cursor ABI");
 _Static_assert(sizeof(gpud_drm_mode_cursor2_t) == 36, "drm cursor2 ABI");
 _Static_assert(sizeof(gpud_drm_mode_create_blob_wire_t) == 136, "drm create blob wire ABI");
-_Static_assert(sizeof(gpud_drm_mode_atomic_wire_t) == 2584, "drm atomic wire ABI");
+_Static_assert(sizeof(gpud_drm_mode_atomic_wire_t) == 2840, "drm atomic wire ABI");
 _Static_assert(sizeof(gpud_drm_syncobj_create_t) == 8, "drm syncobj create ABI");
 _Static_assert(sizeof(gpud_drm_syncobj_destroy_t) == 8, "drm syncobj destroy ABI");
 _Static_assert(sizeof(gpud_drm_syncobj_handle_t) == 16, "drm syncobj handle ABI");

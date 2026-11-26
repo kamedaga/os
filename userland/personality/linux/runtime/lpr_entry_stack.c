@@ -12,6 +12,7 @@ struct lpr_entry_context {
     struct lpr_entry_context *next;
     uint64_t tid;
     uintptr_t stack_top;
+    uint64_t async_frame, fault_frame;
     uint64_t mapping, mapping_bytes;
     uint64_t async_base, async_size;
     pacha_fd_t thread_fd;
@@ -19,7 +20,12 @@ struct lpr_entry_context {
 _Static_assert(offsetof(struct lpr_entry_context, next) == 0, "entry assembly next");
 _Static_assert(offsetof(struct lpr_entry_context, tid) == 8, "entry assembly tid");
 _Static_assert(offsetof(struct lpr_entry_context, stack_top) == 16, "entry assembly stack");
+_Static_assert(offsetof(struct lpr_entry_context, async_frame) == LPR_ENTRY_ASYNC_FRAME_OFFSET, "entry assembly async frame");
+_Static_assert(offsetof(struct lpr_entry_context, fault_frame) == LPR_ENTRY_FAULT_FRAME_OFFSET, "entry assembly fault frame");
 struct lpr_entry_context *lpr_entry_context_head;
+/* Protected by the owning list lock. Assembly checks the full TID and
+ * falls back to the list on a collision. */
+struct lpr_entry_context *lpr_entry_context_index[LPR_ENTRY_INDEX_COUNT];
 volatile uint32_t lpr_entry_context_lock;
 volatile uint32_t lpr_entry_bootstrap_lock;
 unsigned char lpr_entry_bootstrap_stack[LPR_ENTRY_BOOTSTRAP_BYTES] __attribute__((aligned(16)));
@@ -58,6 +64,9 @@ static void collect_exited(void)
         const int64_t ready = lpr_pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY,
             (uint64_t)(uintptr_t)&poll, 1, 0, 0);
         if (ready > 0 && (poll.revents & PACHA_FD_EVENT_READABLE)) {
+            const unsigned index = context->tid % LPR_ENTRY_INDEX_COUNT;
+            if (lpr_entry_context_index[index] == context)
+                lpr_entry_context_index[index] = 0;
             *link = context->next;
             context->next = retired;
             retired = context;
@@ -123,6 +132,9 @@ static struct lpr_entry_context *current_context(void)
     context->mapping_bytes = ENTRY_MAPPING_BYTES;
     context->async_base = async_guard + ENTRY_PAGE;
     context->async_size = ASYNC_STACK_BYTES;
+    /* The kernel's delivery layout (signal_stack.zig layout()). */
+    context->async_frame = (context->async_base + context->async_size -
+        PACHAOS_PROCESS_SIGNAL_FRAME_SIZE) & ~UINT64_C(63);
     /* Interrupt return cannot resolve a user demand fault. Materialize scratch
      * before enabling delivery so a CPU-bound task can receive its first
      * signal without first entering another syscall. */
@@ -132,6 +144,7 @@ static struct lpr_entry_context *current_context(void)
     spin_lock(&lpr_entry_context_lock);
     context->next = lpr_entry_context_head;
     lpr_entry_context_head = context;
+    lpr_entry_context_index[context->tid % LPR_ENTRY_INDEX_COUNT] = context;
     spin_unlock(&lpr_entry_context_lock);
     return context;
 }
@@ -142,6 +155,14 @@ void lpr_entry_stack_async_range(uint64_t *base, uint64_t *size)
     struct lpr_entry_context *context = current_context();
     *base = context->async_base;
     *size = context->async_size;
+}
+void lpr_entry_stack_set_fault_stack(uint64_t base, uint64_t size)
+{
+    struct lpr_entry_context *context = current_context();
+    /* claimCurrentFault's frame address for this registration. */
+    __atomic_store_n(&context->fault_frame, size ?
+        (base + size - PACHAOS_PROCESS_FAULT_FRAME_SIZE) & ~UINT64_C(63) : 0,
+        __ATOMIC_RELEASE);
 }
 struct lpr_entry_stack_result lpr_entry_stack_prepare(uintptr_t captured)
 {
@@ -168,6 +189,7 @@ void lpr_entry_stack_after_fork_child(void)
      * their copied numbers, which can already identify unrelated child FDs. */
     struct lpr_entry_context *context = lpr_entry_context_head;
     lpr_entry_context_head = 0;
+    lpr_memset(lpr_entry_context_index, 0, sizeof(lpr_entry_context_index));
     lpr_entry_context_lock = lpr_entry_bootstrap_lock = 0;
     while (context) {
         struct lpr_entry_context *next = context->next;

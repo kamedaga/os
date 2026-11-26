@@ -7,6 +7,7 @@ const address_space = @import("address_space.zig");
 const kernel = @import("../kernel.zig");
 const scheduler = @import("../scheduler.zig").connection;
 const perf = @import("../smp_perf.zig");
+const cache_diag = @import("ram_cache_diag.zig");
 
 pub const UserAddressSpace = address_space.UserAddressSpace;
 pub const UserAddressSpaceTable = address_space.UserAddressSpaceTable;
@@ -90,9 +91,12 @@ fn waitWithInterruptWindow() void {
 }
 
 fn lockState(state: *AddressSpaceLockState, key: lock_diagnostics.order.Key) void {
+    var freeze_wait = cache_diag.Wait{};
     var diagnostic_if = lock_diagnostics.maskInterrupts();
     const recursive = lock_diagnostics.recursive(&state.diagnostic_record);
-    const cpu = if (builtin.is_test and lock_diagnostics.enabled) lock_diagnostics.testCpuIndex() else scheduler.currentCpu();
+    // Host workers are distinct execution contexts even without diagnostics;
+    // treating every host thread as BSP would permit false recursive entry.
+    const cpu = if (builtin.is_test) (if (lock_diagnostics.enabled) lock_diagnostics.testCpuIndex() else @as(usize, @intCast(std.Thread.getCurrentId()))) else scheduler.currentCpu();
     if (@atomicLoad(u8, &state.value, .acquire) != 0 and state.owner_cpu == cpu) {
         if (comptime lock_diagnostics.enabled) {
             if (!recursive or state.depth == 0) lock_diagnostics.failure(error.InvalidRecursion);
@@ -119,6 +123,7 @@ fn lockState(state: *AddressSpaceLockState, key: lock_diagnostics.order.Key) voi
             const restore_interrupts = interruptsEnabled();
             waitWithInterruptWindow();
             if (!builtin.is_test and restore_interrupts) asm volatile ("sti" ::: .{ .memory = true });
+            freeze_wait.poll("vm-lock-wait", @intFromEnum(key.class), key.order, @atomicLoad(u8, &state.value, .monotonic));
         }
         diagnostic_if = lock_diagnostics.maskInterrupts();
     }
@@ -208,8 +213,9 @@ pub fn unlockAddressSpacePair(first: kernel.PrincipalId, second: kernel.Principa
     unlockAddressSpace(low);
 }
 
-pub fn lockAllAddressSpaces() void {
+noinline fn lockAllAddressSpaces(caller: usize) void {
     const h = hooks orelse return;
+    cache_diag.beginAllAs(@returnAddress(), caller);
     const capacity = h.user_spaces.capacity();
     var index: usize = 0;
     while (index < capacity) : (index += 1) {
@@ -264,8 +270,10 @@ pub fn unlockVmTransactionPair(first: kernel.PrincipalId, second: kernel.Princip
     unlockAddressSpacePair(first, second);
 }
 
-pub fn lockAllVmTransactions() void {
-    lockAllAddressSpaces();
+pub noinline fn lockAllVmTransactions() void {
+    // Preserve both return PCs under ReleaseSmall without walking an optional
+    // frame-pointer chain: the upper PC identifies the transaction caller.
+    lockAllAddressSpaces(@returnAddress());
     lockSharedVmObjects();
 }
 
@@ -282,6 +290,8 @@ pub fn kernelStaticStorageEndAddr() usize {
     var end = staticStorageEnd(@TypeOf(hooks), &hooks);
     const lock_end = staticStorageEnd(@TypeOf(shared_vm_object_lock), &shared_vm_object_lock);
     if (lock_end > end) end = lock_end;
+    const diag_end = cache_diag.kernelStaticStorageEndAddr();
+    if (diag_end > end) end = diag_end;
     const split_end = staticStorageEnd(@TypeOf(kernel_ram_split_store), &kernel_ram_split_store);
     if (split_end > end) end = split_end;
     return end;
@@ -448,8 +458,8 @@ pub fn lookupUserMappedPaddrForVa(principal: kernel.PrincipalId, va: u64) ?u64 {
     const h = hooks orelse return null;
     const space = getUserSpace(principal) orelse return null;
     const index = userPageIndexForVa(h, va) orelse return null;
-    const slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return null;
-    const entry = space.ptPage(slot).*[index.pt];
+    const pt = findPresentUserPt(space, index.pml4, index.pdp, index.pd) orelse return null;
+    const entry = pt[index.pt];
     const is_user_mapping = (entry & h.page_present) != 0 and (entry & h.page_user) != 0;
     const paddr = entry & h.page_addr_mask;
     if (!is_user_mapping or paddr == 0) return null;
@@ -497,6 +507,14 @@ pub fn lookupUserPhysicalPageWithAddressSpaceLocked(
     write_access: bool,
     instruction_fetch: bool,
 ) ?addresses.PhysicalAddress {
+    return lookupUserPhysicalPageChecked(principal, address, write_access, instruction_fetch, false);
+}
+
+pub fn lookupUserFutexPageWithAddressSpaceLocked(principal: kernel.PrincipalId, address: addresses.UserVirtualAddress, write_access: bool) ?addresses.PhysicalAddress {
+    return lookupUserPhysicalPageChecked(principal, address, write_access, false, true);
+}
+
+fn lookupUserPhysicalPageChecked(principal: kernel.PrincipalId, address: addresses.UserVirtualAddress, write_access: bool, instruction_fetch: bool, ordinary_wb: bool) ?addresses.PhysicalAddress {
     const profile = @import("../lock_profile.zig");
     const profile_start = profile.copyTimestamp();
     defer profile.copyEnd(.page_walk, profile_start);
@@ -505,8 +523,12 @@ pub fn lookupUserPhysicalPageWithAddressSpaceLocked(
     const h: *const Hooks = if (hooks) |*configured| configured else return null;
     const space = getUserSpace(principal) orelse return null;
     const index = userPageIndexForVa(h, address.toInt()) orelse return null;
-    const slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return null;
-    const entry = space.ptPage(slot).*[index.pt];
+    const pt = findPresentUserPt(space, index.pml4, index.pdp, index.pd) orelse return null;
+    const entry = pt[index.pt];
+    // Futex atomics use the ordinary slot-0 WB mapping as well as ordinary
+    // physical RAM policy. A WC/UC PTE alias cannot borrow atomic authority
+    // merely because the same PFN has no special RAM-cache lease.
+    if (ordinary_wb and (entry & ((1 << 3) | (1 << 4) | (1 << 7))) != 0) return null;
     if ((entry & h.page_present) == 0 or (entry & h.page_user) == 0) return null;
     const paddr = entry & h.page_addr_mask;
     if (paddr == 0) return null;
@@ -560,18 +582,55 @@ fn resetUserPageTablesPreserveReservations(space: *UserAddressSpace, principal: 
     installed = true;
 }
 
-pub fn cloneAddressSpaceMetadataForFork(from: kernel.PrincipalId, to: kernel.PrincipalId) error{ OutOfFreePages, InvalidState }!void {
-    const stage_sample = if (comptime @import("../lock_profile.zig").enabled) @import("../lock_profile.zig").stageBegin() else {};
-    defer if (comptime @import("../lock_profile.zig").enabled) @import("../lock_profile.zig").stageEnd(.pt_prepare, stage_sample);
-    if (!lockAddressSpacePair(from, to)) return error.InvalidState;
-    defer unlockAddressSpacePair(from, to);
+// K retains both AS bodies while preparation drops A for the T -> F drain.
+// The draft PDP and reservation table remain unpublished until commit; a
+// failed prepare never invalidates an old futex token or destination mapping.
+pub const PreparedExecMetadata = struct {
+    from: kernel.PrincipalId,
+    to: kernel.PrincipalId,
+    slot: usize,
+    physical: u64,
+    user_pml4_pa: u64,
+    pub fn commit(self: @This()) void {
+        assertAddressSpaceHeld(self.from);
+        assertAddressSpaceHeld(self.to);
+        const h = hooks.?;
+        const source = getUserSpace(self.from).?;
+        const space = getUserSpace(self.to).?;
+        const slot = self.slot;
+        const physical = self.physical;
+        const user_pml4_pa = self.user_pml4_pa;
+    @import("../thread_identity.zig").close(space);
+    detachAndReleaseUserPtStorage(h, space, self.to, slot);
+    @memset(&space.pml4, 0);
+    h.seed_user_pml4_with_kernel(&space.pml4);
+    space.pdp_store.resetDetachedContents();
+    space.pd_store.resetDetachedContents();
+    space.pt_store.resetDetachedContents();
+    space.pdpPml4Index(slot).* = 0;
+    space.pdp_page_used_len = slot + 1;
+    space.pd_page_used_len = 0;
+    space.pt_page_used_len = 0;
+    space.pml4[0] = physical | h.page_present | h.page_rw | h.page_user;
+    space.cr3 = user_pml4_pa;
+        space.reservations.deinit();
+        space.reservations.takeFrom(&space.reservation_draft);
+        space.reservation_generation = source.reservation_generation;
+        space.reservation_index = .{};
+        var ordered = space.reservations.iterator();
+        while (ordered.next()) |record| space.reservation_index.insert(record.value, record.value.base_va);
+    }
+};
+
+pub fn prepareExecMetadata(from: kernel.PrincipalId, to: kernel.PrincipalId) error{ OutOfFreePages, InvalidState }!PreparedExecMetadata {
+    assertAddressSpaceHeld(from);
+    assertAddressSpaceHeld(to);
+    const h = hooks orelse return error.InvalidState;
     const source = getUserSpace(from) orelse return error.InvalidState;
     const dest = getUserSpace(to) orelse return error.InvalidState;
-    // Build the complete unpublished copy before touching destination PTEs.
-    // A persistent draft owns even rejected rollback returns across retries.
     dest.reservation_draft.deinit();
-    defer dest.reservation_draft.deinit();
-    const allocator = (hooks orelse return error.InvalidState).pt_allocator orelse return error.InvalidState;
+    errdefer dest.reservation_draft.deinit();
+    const allocator = h.pt_allocator orelse return error.InvalidState;
     var records = source.reservations.iterator();
     while (records.next()) |record| {
         const copy = dest.reservation_draft.allocate(allocator, null, std.math.maxInt(u32)) catch |err| return switch (err) {
@@ -581,13 +640,24 @@ pub fn cloneAddressSpaceMetadataForFork(from: kernel.PrincipalId, to: kernel.Pri
         copy.value.* = record.value.*;
         copy.value.placement = .{};
     }
-    try resetUserPageTablesPreserveReservations(dest, to);
-    dest.reservations.deinit();
-    dest.reservations.takeFrom(&dest.reservation_draft);
-    dest.reservation_generation = source.reservation_generation;
-    dest.reservation_index = .{};
-    var ordered = dest.reservations.iterator();
-    while (ordered.next()) |record| dest.reservation_index.insert(record.value, record.value.base_va);
+    const root = tablePaddr(h, &dest.pml4) orelse return error.InvalidState;
+    if (root >= h.physical_map_limit) return error.InvalidState;
+    const slot = dest.pdp_store.firstFreeSlot() orelse return error.OutOfFreePages;
+    const page = try dest.pdp_store.ensurePageChecked(slot, allocator);
+    errdefer {
+        dest.pdp_store.releasePageDetached(slot);
+        dest.pdp_store.reclaimEmptyBanks();
+    }
+    const physical = tablePaddr(h, page) orelse return error.InvalidState;
+    if (physical >= h.physical_map_limit) return error.InvalidState;
+    return .{ .from = from, .to = to, .slot = slot, .physical = physical, .user_pml4_pa = root };
+}
+
+pub fn cloneAddressSpaceMetadataForFork(from: kernel.PrincipalId, to: kernel.PrincipalId) error{ OutOfFreePages, InvalidState }!void {
+    if (!lockAddressSpacePair(from, to)) return error.InvalidState;
+    defer unlockAddressSpacePair(from, to);
+    const prepared = try prepareExecMetadata(from, to);
+    prepared.commit();
 }
 
 pub fn presentUserPagePaddr(principal: kernel.PrincipalId, va: u64) ?u64 {
@@ -598,11 +668,28 @@ pub fn presentUserPagePaddr(principal: kernel.PrincipalId, va: u64) ?u64 {
     if ((va & 0xFFF) != 0) return null;
     const index = userPageIndexForVa(h, va) orelse return null;
     const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return null;
-    const pt_page: *const [512]u64 = space.ptPage(pt_slot);
+    const pt_page: *const [512]u64 = space.readPtPage(pt_slot);
     const entry = pt_page[index.pt];
     if ((entry & h.page_present) == 0 or (entry & h.page_user) == 0) return null;
     return ptePaddr(entry);
 }
+
+/// Host tests only: the present user leaf for va, to check bits (such as the
+/// pkey in 59..62) that the paddr accessors do not report.
+pub const PresentLeafTestSupport = if (@import("builtin").is_test) struct {
+    pub fn entry(principal: kernel.PrincipalId, va: u64) ?u64 {
+        if (!lockAddressSpace(principal)) return null;
+        defer unlockAddressSpace(principal);
+        const h = hooks orelse return null;
+        const space = getUserSpace(principal) orelse return null;
+        const index = userPageIndexForVa(h, va) orelse return null;
+        const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return null;
+        const leaf = space.readPtPage(pt_slot)[index.pt];
+        if ((leaf & h.page_present) == 0) return null;
+        return leaf;
+    }
+    pub const pkey_shift = pte_pkey_shift;
+} else struct {};
 
 pub fn writeProtectPresentUserPagesForForkCow(principal: kernel.PrincipalId, va_start: u64, size_bytes: u64) bool {
     if (!lockAddressSpace(principal)) return false;
@@ -920,7 +1007,7 @@ fn rangeHasPresentUserMapping(principal: kernel.PrincipalId, base_va: u64, page_
     var pt_it = space.pt_store.iterator();
     while (pt_it.next()) |slot| {
         const span = ptSlotIntersection(space, slot, base_va, end) orelse continue;
-        for (space.ptPage(slot).*[span.first..span.last]) |entry| {
+        for (space.readPtPage(slot).*[span.first..span.last]) |entry| {
             if ((entry & (h.page_present | h.page_user)) == (h.page_present | h.page_user)) return true;
         }
     }
@@ -957,9 +1044,63 @@ fn findUserPtSlotForPd(space: *const UserAddressSpace, pml4_index: usize, pdp_in
     return null;
 }
 
+// A holds the nonempty-PT index and descriptor lifetime stable. Read-side
+// translations need only nonempty tables, so use their existing ordered
+// index instead of scanning every allocated descriptor for each 4 KiB page.
+// Topology preparation still uses findUserPtSlotForPd to include empty PTs.
+fn findPresentUserPt(space: *UserAddressSpace, pml4: usize, pdp: usize, pd: usize) ?*const [512]u64 {
+    if (pml4 >= 256 or pdp >= 512 or pd >= 512) return null;
+    const key = (@as(u64, pml4) << 18) | (@as(u64, pdp) << 9) | pd;
+    const descriptor = space.pt_store.assignments.lastAtOrBefore(key) orelse return null;
+    if (descriptor.assignment.key != key or descriptor.pml4 != pml4 or
+        descriptor.pdp != pdp or descriptor.pd != pd) return null;
+    return descriptor.page;
+}
+
+test "shared discard present PT lookup requires exact live assignment" {
+    const PageAllocator = struct {
+        fn acquire(_: *anyopaque, pages: usize) ?pt_storage.MappedExtent {
+            const bytes = std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), pages * 4096) catch return null;
+            return .{ .allocation = .{ .physical = .fromInt(@intFromPtr(bytes.ptr)), .pages = pages, .region_id = 84 }, .bytes = bytes };
+        }
+        fn release(_: *anyopaque, grant: pt_storage.PhysicalExtent) bool {
+            const bytes: [*]align(4096) u8 = @ptrFromInt(grant.physical.toInt());
+            std.testing.allocator.free(bytes[0 .. grant.pages * 4096]);
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const allocator = pt_storage.Allocator{ .context = &dummy, .acquire = PageAllocator.acquire, .release = PageAllocator.release };
+    var space: UserAddressSpace = .{};
+    defer space.pt_store.freeDetached();
+    // Slot order deliberately differs from VA order. Empty prepared tables
+    // remain discoverable by topology lookup, but grant no read-side leaf.
+    for (0..64) |slot| {
+        _ = try space.pt_store.ensurePageChecked(slot, allocator);
+        const entry = space.pt_store.descriptor(slot).?;
+        entry.pml4 = 0;
+        entry.pdp = 2;
+        entry.pd = @intCast((63 - slot) * 2);
+        entry.page.?[9] = @as(u64, @intCast(64 - slot)) * 4096 | 5;
+        space.pt_store.assignDescriptor(entry, (2 << 9) | entry.pd);
+    }
+    for (0..64) |i| {
+        const page = findPresentUserPt(&space, 0, 2, i * 2).?;
+        try std.testing.expectEqual(@as(u64, @intCast(i + 1)) * 4096 | 5, page[9]);
+        try std.testing.expect(findPresentUserPt(&space, 0, 2, i * 2 + 1) == null);
+    }
+    try std.testing.expect(findPresentUserPt(&space, 256, 2, 0) == null);
+    try std.testing.expect(findPresentUserPt(&space, 0, 512, 0) == null);
+    try std.testing.expect(findPresentUserPt(&space, 0, 2, 512) == null);
+    const removed = space.pt_store.descriptor(31).?;
+    space.pt_store.assignments.remove(removed);
+    try std.testing.expect(findPresentUserPt(&space, 0, 2, removed.pd) == null);
+    try std.testing.expectEqual(@as(?usize, 31), findUserPtSlotForPd(&space, 0, 2, removed.pd));
+}
+
 fn userPtSlotHasEntries(space: *const UserAddressSpace, slot: usize) bool {
     if (slot >= space.ptCapacity()) return true;
-    return !std.mem.allEqual(u64, space.ptPage(slot), 0);
+    return !std.mem.allEqual(u64, space.readPtPage(slot), 0);
 }
 
 fn detachUserPtSlotIfEmpty(h: Hooks, space: *UserAddressSpace, slot: usize) bool {
@@ -978,7 +1119,7 @@ fn detachUserPtSlotIfEmpty(h: Hooks, space: *UserAddressSpace, slot: usize) bool
     if (findUserPdSlotForPdp(space, pml4_index, pdp_index)) |pd_slot| {
         const pd_page: *[512]u64 = space.pdPage(pd_slot);
         const entry = pd_page[pd_index];
-        const pt_pa: u64 = tablePaddr(h, space.ptPage(slot)) orelse return false;
+        const pt_pa: u64 = tablePaddr(h, space.readPtPage(slot)) orelse return false;
         if ((entry & h.page_addr_mask) == pt_pa) {
             pd_page[pd_index] = 0;
             return true;
@@ -1082,7 +1223,7 @@ pub fn reclaimEmptyUserPtSlotsForFaultWithAddressSpaceLocked(principal: kernel.P
     var pt_it = space.pt_store.iterator();
     while (pt_it.next()) |slot| {
         if (space.ptPdIndex(slot).* == UserAddressSpace.no_pd_index) continue;
-        const page = space.ptPage(slot);
+        const page = space.readPtPage(slot);
         const pml4 = space.ptPml4Index(slot).*;
         const pdp = space.ptPdpIndex(slot).*;
         const pd = space.ptPdIndex(slot).*;
@@ -1298,6 +1439,7 @@ fn writeUserPteAt(h: Hooks, space: *UserAddressSpace, descriptor: *@import("pt_s
             if (descriptor.user_present_count == 0) space.pt_store.assignments.remove(descriptor);
         }
     }
+    if (new_present) descriptor.physical_bounds.include(value & h.page_addr_mask);
     page[index] = value;
 }
 
@@ -1378,6 +1520,7 @@ pub fn flushAllUserContexts() void {
         const space = h.user_spaces.get(space_index) orelse continue;
         if (space.cr3 == 0) continue;
         const principal = kernel.processPrincipalFromIndex(space_index) orelse continue;
+        cache_diag.note("user-shootdown-before", space_index, space.cr3, 0);
         // Cache-attribute transitions invalidate aliases at unrelated VAs;
         // the old dummy page range only worked while all requests were full.
         // Cache transitions require the explicit all-online barrier, not a
@@ -1385,6 +1528,7 @@ pub fn flushAllUserContexts() void {
         // Parent-table detach in a live AS uses its own private retirement
         // entry; see retireUserPageTablesForPrincipal for that argument.
         if (h.retire_user_tlb_for_principal) |retire| retire(principal) else h.flush_user_tlb_for_principal_range(principal, h.user_low_va, @intCast(h.user_top_va - h.user_low_va));
+        cache_diag.note("user-shootdown-after", space_index, space.cr3, 0);
     }
 }
 
@@ -1570,7 +1714,7 @@ pub fn mapUserMmioOverlayWithCache(principal: kernel.PrincipalId, va_start: u64,
     while (offset < size_bytes) : (offset += 4096) {
         const index = userPageIndexForVa(h, va_start + offset) orelse return false;
         const slot = preparation.prepare(space, index) orelse return false;
-        const old = space.ptPage(slot).*[index.pt];
+        const old = space.readPtPage(slot).*[index.pt];
         if (old & h.page_present != 0) return false;
     }
     offset = 0;
@@ -1624,7 +1768,7 @@ pub fn unmapUserMmioOverlay(principal: kernel.PrincipalId, va_start: u64, paddr_
     while (offset < size_bytes) : (offset += 4096) {
         const index = userPageIndexForVa(h, va_start + offset).?;
         const slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse continue;
-        const pte = space.ptPage(slot).*[index.pt];
+        const pte = space.readPtPage(slot).*[index.pt];
         if (pte & (h.page_present | h.page_user) != (h.page_present | h.page_user)) continue;
         if (ptePaddr(pte) != paddr_start + offset) return false;
     }
@@ -1633,7 +1777,7 @@ pub fn unmapUserMmioOverlay(principal: kernel.PrincipalId, va_start: u64, paddr_
     while (offset < size_bytes) : (offset += 4096) {
         const index = userPageIndexForVa(h, va_start + offset).?;
         const slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse continue;
-        const pte = &space.ptPage(slot)[index.pt];
+        const pte = &space.readPtPage(slot)[index.pt];
         if (pte.* & (h.page_present | h.page_user) == (h.page_present | h.page_user)) writeUserPte(h, space, slot, index.pt, 0);
     }
     retireEmptyUserPtRange(h, space, principal, va_start, size_bytes, true);
@@ -1671,7 +1815,7 @@ fn mapUserLinearRegionWithPteFlags(
         const va = va_start + offset;
         const index = userPageIndexForVa(h, va) orelse return false;
         const pt_slot = ensureUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return false;
-        const pt_page: *[512]u64 = space.ptPage(pt_slot);
+        const pt_page: *const [512]u64 = space.readPtPage(pt_slot);
         const old_entry = pt_page[index.pt];
         if ((old_entry & h.page_present) != 0) return false;
     }
@@ -1729,38 +1873,54 @@ fn mapUserPageSequenceResult(principal: kernel.PrincipalId, va_start: u64, count
     const size_u64 = std.math.mul(u64, page_count_u64, 4096) catch return error.InvalidState;
     _ = userRangeEndVaWithLowPageZero(h, va_start, size_u64, allow_low_page_zero) orelse return error.InvalidState;
 
-    // Validate the complete source and every existing private PTE before
-    // allocating tables. No prefix is published if a late PFN/attribute fails.
-    for (0..count) |page_index| {
-        const paddr = pageAt(context, page_index) orelse return error.InvalidState;
-        if ((paddr & 0xFFF) != 0 or paddr >= h.physical_map_limit) return error.InvalidState;
-        _ = pteFlagsForPhysicalPolicy(h, paddr, prot, device_cache) orelse return error.InvalidState;
+    // AS exclusion keeps the same page table for this span. Recheck the
+    // complete address tuple at each boundary and validate every leaf before
+    // allocating tables so a bad late PFN or attribute publishes no prefix.
+    var page_index: usize = 0;
+    while (page_index < count) {
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVaWithLowPageZero(h, va, allow_low_page_zero) orelse return error.InvalidState;
-        if (findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd)) |pt_slot| {
-            const old_entry = space.ptPage(pt_slot)[index.pt];
-            if ((old_entry & h.page_present) != 0) return error.InvalidState;
+        const span = @min(count - page_index, 512 - index.pt);
+        const pt = if (findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd)) |slot| space.readPtPage(slot) else null;
+        for (0..span) |leaf| {
+            const paddr = pageAt(context, page_index + leaf) orelse return error.InvalidState;
+            if ((paddr & 0xFFF) != 0 or paddr >= h.physical_map_limit) return error.InvalidState;
+            _ = pteFlagsForPhysicalPolicy(h, paddr, prot, device_cache) orelse return error.InvalidState;
+            if (pt) |table| {
+                if (table[index.pt + leaf] & h.page_present != 0) return error.InvalidState;
+            }
         }
+        page_index += span;
     }
     // Prepare the entire range before its single reservation/publication.
     // As before, failed preparation may retain empty table capacity, but never
     // publishes user leaves or a partial reservation.
-    for (0..count) |page_index| {
+    page_index = 0;
+    while (page_index < count) {
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVaWithLowPageZero(h, va, allow_low_page_zero).?;
+        const span = @min(count - page_index, 512 - index.pt);
         const pt_slot = try ensureUserPtSlotForPdResult(space, index.pml4, index.pdp, index.pd);
-        const old_entry = space.ptPage(pt_slot)[index.pt];
-        if ((old_entry & h.page_present) != 0) return error.InvalidState;
+        for (space.readPtPage(pt_slot)[index.pt .. index.pt + span]) |old_entry| {
+            if (old_entry & h.page_present != 0) return error.InvalidState;
+        }
+        page_index += span;
     }
     if (reserve_pages and !reserveUserMapping(principal, va_start, page_count_u64, .linear_region, prot.write)) return error.InvalidState;
 
     // No fallible operation remains: do not reallocate PTs or publish batches.
-    for (0..count) |page_index| {
+    page_index = 0;
+    while (page_index < count) {
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVaWithLowPageZero(h, va, allow_low_page_zero).?;
+        const span = @min(count - page_index, 512 - index.pt);
         const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd).?;
-        const paddr = pageAt(context, page_index).?;
-        writeUserPte(h, space, pt_slot, index.pt, paddr | pteFlagsForPhysicalPolicy(h, paddr, prot, device_cache).?);
+        const descriptor = space.pt_store.descriptor(pt_slot).?;
+        for (0..span) |leaf| {
+            const paddr = pageAt(context, page_index + leaf).?;
+            writeUserPteAt(h, space, descriptor, index.pt + leaf, paddr | pteFlagsForPhysicalPolicy(h, paddr, prot, device_cache).?);
+        }
+        page_index += span;
     }
     return;
 }
@@ -1772,8 +1932,11 @@ pub const InitialVmaPages = struct {
     principal: kernel.PrincipalId,
     base: u64,
     prot: kernel.MapProt,
+    dense_view: ?struct { ref: kernel.NativeVmoRef, first_page: usize } = null,
 
     pub fn at(self: @This(), index: usize) ?u64 {
+        if (self.dense_view) |view|
+            return self.state.nativeVmoResolvedPagePaddr(view.ref, view.first_page + index);
         const mapping = self.state.nativeVmaInitialMapping(self.principal, self.base + @as(u64, @intCast(index)) * 4096) orelse return null;
         // The mapper accepts one protection for the whole sequence. Refuse a
         // heterogeneous source rather than silently applying the first page's.
@@ -1840,7 +2003,7 @@ pub fn userPtUsage(space: *const UserAddressSpace) UserPtUsage {
         var user: usize = 0;
         var supervisor: usize = 0;
         var nonpresent: usize = 0;
-        for (space.ptPage(slot)) |entry| {
+        for (space.readPtPage(slot)) |entry| {
             if (entry & h.page_present == 0) {
                 if (entry != 0) nonpresent += 1;
                 continue;
@@ -1957,8 +2120,8 @@ pub fn remapTrustedUserPaddrsWithProt(
     while (page_index < paddrs.len) : (page_index += 1) {
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVa(h, va) orelse return false;
-        const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse break;
-        const old = space.ptPage(pt_slot).*[index.pt];
+        const pt = findPresentUserPt(space, index.pml4, index.pdp, index.pd) orelse break;
+        const old = pt[index.pt];
         const desired = paddrs[page_index] | pteFlagsForPhysicalPolicy(h, paddrs[page_index], prot, null).?;
         if ((old & ~accessed_dirty) != (desired & ~accessed_dirty)) break;
     }
@@ -2007,7 +2170,7 @@ pub fn mapOrRemapTrustedUserPaddrsWithProt(
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVa(h, va) orelse return false;
         if (findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd)) |pt_slot| {
-            const old_entry = space.ptPage(pt_slot).*[index.pt];
+            const old_entry = space.readPtPage(pt_slot).*[index.pt];
             if ((old_entry & h.page_present) != 0 and (old_entry & h.page_user) == 0) return false;
         }
     }
@@ -2024,7 +2187,7 @@ pub fn mapOrRemapTrustedUserPaddrsWithProt(
         const index = userPageIndexForVa(h, va) orelse return false;
         var present = false;
         if (findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd)) |pt_slot| {
-            const old_entry = space.ptPage(pt_slot).*[index.pt];
+            const old_entry = space.readPtPage(pt_slot).*[index.pt];
             present = (old_entry & h.page_present) != 0 and (old_entry & h.page_user) != 0;
         }
         if (!present and !reserveUserMapping(principal, va, 1, .linear_region, prot.write)) {
@@ -2034,7 +2197,7 @@ pub fn mapOrRemapTrustedUserPaddrsWithProt(
                 const rollback_page = userPageIndexForVa(h, rollback_va) orelse continue;
                 var rollback_present = false;
                 if (findUserPtSlotForPd(space, rollback_page.pml4, rollback_page.pdp, rollback_page.pd)) |pt_slot| {
-                    const old_entry = space.ptPage(pt_slot).*[rollback_page.pt];
+                    const old_entry = space.readPtPage(pt_slot).*[rollback_page.pt];
                     rollback_present = (old_entry & h.page_present) != 0 and (old_entry & h.page_user) != 0;
                 }
                 if (!rollback_present) _ = releaseUserMapping(principal, rollback_va, 1);
@@ -2064,7 +2227,7 @@ fn preflightProtection(h: Hooks, space: *UserAddressSpace, va_start: u64, bytes:
             if (sparse) continue;
             return false;
         };
-        const old = space.ptPage(slot)[index.pt];
+        const old = space.readPtPage(slot)[index.pt];
         if (old & h.page_present == 0) {
             if (sparse) continue;
             return false;
@@ -2180,7 +2343,7 @@ pub fn unmapUserLinearRegion(
         const va = va_start + offset;
         const index = userPageIndexForVa(h, va) orelse return false;
         const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return false;
-        const pt_page: *const [512]u64 = space.ptPage(pt_slot);
+        const pt_page: *const [512]u64 = space.readPtPage(pt_slot);
         const old_entry = pt_page[index.pt];
         if ((old_entry & h.page_present) == 0) return false;
         if ((old_entry & h.page_user) == 0) return false;
@@ -2245,7 +2408,7 @@ fn userLeavesOnly(h: Hooks, space: *const UserAddressSpace, start: u64, end: u64
     var it = space.pt_store.iterator();
     while (it.next()) |slot| {
         const span = ptSlotIntersection(space, slot, start, end) orelse continue;
-        for (space.ptPage(slot).*[span.first..span.last]) |entry| {
+        for (space.readPtPage(slot).*[span.first..span.last]) |entry| {
             if (entry & h.page_present != 0 and entry & h.page_user == 0) return false;
         }
     }
@@ -2323,7 +2486,7 @@ pub fn unmapPresentRemoteUserRegion(
         const first: usize = @intCast((overlap_start - base) >> 12);
         const last: usize = @intCast((overlap_end - base) >> 12);
         for (first..last) |pt_index| {
-            const value = space.ptPage(slot)[pt_index];
+            const value = space.readPtPage(slot)[pt_index];
             if ((value & (h.page_present | h.page_user)) == (h.page_present | h.page_user))
                 writeUserPte(h, space, slot, pt_index, 0);
         }
@@ -2385,7 +2548,7 @@ fn unmapPresentCommon(
     while (pt_it.next()) |slot| {
         const span = ptSlotIntersection(space, slot, va_start, va_start + size_u64) orelse continue;
         for (span.first..span.last) |pt_index| {
-            const value = space.ptPage(slot)[pt_index];
+            const value = space.readPtPage(slot)[pt_index];
             if ((value & (h.page_present | h.page_user)) == (h.page_present | h.page_user)) {
                 writeUserPte(h, space, slot, pt_index, 0);
                 leaf_changed = true;
@@ -2430,7 +2593,7 @@ pub fn invalidatePresentUserLinearRegionPtes(
     var check = space.pt_store.iterator();
     while (check.next()) |slot| {
         const span = ptSlotIntersection(space, slot, va_start, va_start + size_u64) orelse continue;
-        for (space.ptPage(slot).*[span.first..span.last]) |entry| {
+        for (space.readPtPage(slot).*[span.first..span.last]) |entry| {
             if (entry & h.page_present == 0) continue;
             if (entry & h.page_user == 0) return false;
             present = true;
@@ -2442,7 +2605,7 @@ pub fn invalidatePresentUserLinearRegionPtes(
     while (pt_it.next()) |slot| {
         const span = ptSlotIntersection(space, slot, va_start, va_start + size_u64) orelse continue;
         for (span.first..span.last) |pt_index| {
-            const value = space.ptPage(slot)[pt_index];
+            const value = space.readPtPage(slot)[pt_index];
             if ((value & (h.page_present | h.page_user)) == (h.page_present | h.page_user)) writeUserPte(h, space, slot, pt_index, 0);
         }
     }
@@ -2478,7 +2641,7 @@ pub fn invalidatePresentUserPaddrsIfCurrent(
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVa(h, va) orelse return false;
         const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return false;
-        const old_entry = space.ptPage(pt_slot).*[index.pt];
+        const old_entry = space.readPtPage(pt_slot).*[index.pt];
         if ((old_entry & h.page_present) == 0 or (old_entry & h.page_user) == 0 or
             (old_entry & h.page_addr_mask) != expected)
         {
@@ -2523,7 +2686,7 @@ pub fn installInvalidatedUserPaddrsWithProt(
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
         const index = userPageIndexForVa(h, va) orelse return false;
         const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return false;
-        if ((space.ptPage(pt_slot).*[index.pt] & h.page_present) != 0) return false;
+        if ((space.readPtPage(pt_slot).*[index.pt] & h.page_present) != 0) return false;
     }
     for (paddrs, 0..) |paddr, page_index| {
         const va = va_start + @as(u64, @intCast(page_index)) * 4096;
@@ -2557,7 +2720,7 @@ pub fn collectUserLinearRegionPaddrs(
         const va = va_start + @as(u64, @intCast(page_index * 4096));
         const index = userPageIndexForVa(h, va) orelse return null;
         const pt_slot = findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd) orelse return null;
-        const pt_page: *const [512]u64 = space.ptPage(pt_slot);
+        const pt_page: *const [512]u64 = space.readPtPage(pt_slot);
         const old_entry = pt_page[index.pt];
         if ((old_entry & h.page_present) == 0) return null;
         if ((old_entry & h.page_user) == 0) return null;
@@ -2591,7 +2754,7 @@ pub fn unmapUserMappedPaddr(principal: kernel.PrincipalId, paddr: u64) usize {
         const pd_index: usize = @intCast(pd_index_meta);
         var pt_index: usize = 0;
         while (pt_index < h.page_entries) : (pt_index += 1) {
-            const pt_page: *[512]u64 = space.ptPage(slot);
+            const pt_page: *const [512]u64 = space.readPtPage(slot);
             const old_entry = pt_page[pt_index];
             if ((old_entry & h.page_present) == 0) continue;
             if ((old_entry & h.page_user) == 0) continue;
@@ -2621,7 +2784,7 @@ pub fn collectUserMappedPaddrs(principal: kernel.PrincipalId, out_paddrs: []u64)
         if (space.ptPml4Index(slot).* == UserAddressSpace.no_pd_index) continue;
         if (space.ptPdpIndex(slot).* == UserAddressSpace.no_pd_index) continue;
         if (space.ptPdIndex(slot).* == UserAddressSpace.no_pd_index) continue;
-        const pt_page: *const [512]u64 = space.ptPage(slot);
+        const pt_page: *const [512]u64 = space.readPtPage(slot);
         var pt_index: usize = 0;
         while (pt_index < h.page_entries) : (pt_index += 1) {
             const entry = pt_page[pt_index];
@@ -2799,7 +2962,7 @@ fn validateRamCacheTopology(h: anytype, space: *const UserAddressSpace, comptime
         const key = try ramCachePtKey(parent, pd);
         if (ramCachePtIsTracked(tracked_pts, key)) return error.UnknownTopology;
         try tracked_pts.set(key);
-        const pa = tablePaddr(h, space.ptPage(slot)) orelse return error.UnknownTopology;
+        const pa = tablePaddr(h, space.readPtPage(slot)) orelse return error.UnknownTopology;
         // Every low branch belongs to this AS; supervisor tables are shared
         // exclusively through PML4[511], never grafted into user parents.
         const entry = space.pdPage(parent).*[pd];
@@ -3006,15 +3169,20 @@ pub fn visitRamCacheProcessAliases(pages: []const u64, context: anytype, comptim
     const paging = @import("ram_cache_paging.zig");
     const platform = @import("../arch/x86_64/platform.zig");
     try paging.validatePages(pages, h.physical_map_limit);
+    // Every space is locked. Borrow the first live space's scratch store for
+    // this walk. reset() clears membership before each topology validation,
+    // and the owner still retains any grants rejected during final cleanup.
+    var scratch_owner: ?*pt_storage.Store = null;
+    defer if (scratch_owner) |store| store.freeDetached();
     for (0..h.user_spaces.capacity()) |space_index| {
         const space = h.user_spaces.get(space_index) orelse continue;
         if (space.cr3 == 0) continue;
-        var tracked_pts = RamCacheTrackedPts{ .store = &space.scratch_store, .allocator = h.pt_allocator orelse return error.OutOfMemory };
-        defer space.scratch_store.freeDetached();
+        if (scratch_owner == null) scratch_owner = &space.scratch_store;
+        var tracked_pts = RamCacheTrackedPts{ .store = scratch_owner.?, .allocator = h.pt_allocator orelse return error.OutOfMemory };
         try validateRamCacheTopology(h, space, platform, &tracked_pts);
         var pd_it = space.pd_store.iterator();
         while (pd_it.next()) |pd_slot| {
-            const descriptor = space.pd_store.descriptorConst(pd_slot).?;
+            const descriptor = pd_it.current.?;
             if (descriptor.page == null) continue;
             const pd = descriptor.page.?;
             const pml4 = descriptor.pml4;
@@ -3032,20 +3200,23 @@ pub fn visitRamCacheProcessAliases(pages: []const u64, context: anytype, comptim
         }
         var pt_it = space.pt_store.iterator();
         while (pt_it.next()) |slot| {
-            const pml4 = space.ptPml4Index(slot).*;
-            const pdp = space.ptPdpIndex(slot).*;
-            const pd = space.ptPdIndex(slot).*;
-            if (pml4 >= 256 or pdp >= 512 or pd >= 512) continue;
-            for (space.ptPage(slot)) |*leaf| {
+            const descriptor = space.pt_store.descriptor(slot).?;
+            if (descriptor.pml4 >= 256 or descriptor.pdp >= 512 or descriptor.pd >= 512) continue;
+            if (!descriptor.physical_bounds.overlaps(pages)) continue;
+            var bounds = pt_storage.PhysicalBounds{ .low = std.math.maxInt(u64), .high = 0 };
+            for (descriptor.page.?) |*leaf| {
                 const entry = @atomicLoad(u64, leaf, .acquire);
                 if ((entry & h.page_present) == 0) continue;
                 const pa = entry & h.page_addr_mask;
-                if (!paging.pagesIntersect(pages, pa, 4096)) continue;
+                bounds.include(pa);
+                if (pa < pages[0] or pa > pages[pages.len - 1]) continue;
+                if (pages.len > 1 and !paging.pagesIntersect(pages, pa, 4096)) continue;
                 if ((entry & (1 << 8)) != 0) return error.GlobalAlias;
                 if (entry & h.page_user == 0) return error.UnknownTopology;
                 if (entry & h.page_nx == 0) return error.ExecutableAlias;
                 try visit(context, paging.AliasSource{ .leaf = leaf });
             }
+            descriptor.physical_bounds = bounds;
         }
     }
 }
@@ -3283,7 +3454,7 @@ pub fn forEachUserMappedPage(principal: kernel.PrincipalId, context: *anyopaque,
         const pml4_index: usize = @intCast(pml4_index_meta);
         const pdp_index: usize = @intCast(pdp_index_meta);
         const pd_index: usize = @intCast(pd_index_meta);
-        const pt_page: *const [512]u64 = space.ptPage(slot);
+        const pt_page: *const [512]u64 = space.readPtPage(slot);
         var pt_index: usize = 0;
         while (pt_index < h.page_entries) : (pt_index += 1) {
             const entry = pt_page[pt_index];
@@ -3320,7 +3491,7 @@ pub fn collectUserMappedPages(principal: kernel.PrincipalId, out_pages: []Mapped
         const pml4_index: usize = @intCast(pml4_index_meta);
         const pdp_index: usize = @intCast(pdp_index_meta);
         const pd_index: usize = @intCast(pd_index_meta);
-        const pt_page: *const [512]u64 = space.ptPage(slot);
+        const pt_page: *const [512]u64 = space.readPtPage(slot);
         var pt_index: usize = 0;
         while (pt_index < h.page_entries) : (pt_index += 1) {
             const entry = pt_page[pt_index];
@@ -3361,6 +3532,8 @@ pub fn buildUserAddressSpace(principal: kernel.PrincipalId, user_page_paddr: u64
     const space = getUserSpace(principal) orelse return false;
     resetUserPageTablesPreserveReservations(space, principal) catch return false;
     resetUserReservations(space);
+    // Boot processes are never gated; a reused slot must not inherit a gate.
+    space.syscall_pkru_gate = .none;
 
     const user_pml4_pa: u64 = tablePaddr(h, &space.pml4) orelse return false;
     if (user_pml4_pa >= h.physical_map_limit) return false;
@@ -3386,12 +3559,28 @@ pub fn buildUserAddressSpace(principal: kernel.PrincipalId, user_page_paddr: u64
 }
 
 /// Staging builder with the same unpublished/quiescent ownership as above.
-pub fn buildEmptyUserAddressSpace(principal: kernel.PrincipalId) error{ OutOfFreePages, InvalidState }!void {
+/// `gate` is assigned unconditionally so a reused slot cannot inherit the
+/// previous owner's admission. The caller has not yet published the process
+/// or created any thread for it.
+pub fn buildEmptyUserAddressSpace(principal: kernel.PrincipalId, gate: @import("../syscall_pkru_gate.zig").Gate) error{ OutOfFreePages, InvalidState }!void {
     const stage_sample = if (comptime @import("../lock_profile.zig").enabled) @import("../lock_profile.zig").stageBegin() else {};
     defer if (comptime @import("../lock_profile.zig").enabled) @import("../lock_profile.zig").stageEnd(.pt_prepare, stage_sample);
     const space = getUserSpace(principal) orelse return error.InvalidState;
     try resetUserPageTablesPreserveReservations(space, principal);
     resetUserReservations(space);
+    space.syscall_pkru_gate = gate;
+}
+
+pub fn syscallPkruGate(principal: kernel.PrincipalId) ?@import("../syscall_pkru_gate.zig").Gate {
+    const space = getUserSpace(principal) orelse return null;
+    return space.syscall_pkru_gate;
+}
+
+/// Exec commit only: every sibling is stopped and the caller is in the kernel.
+pub fn setSyscallPkruGateForExec(principal: kernel.PrincipalId, gate: @import("../syscall_pkru_gate.zig").Gate) bool {
+    const space = getUserSpace(principal) orelse return false;
+    space.syscall_pkru_gate = gate;
+    return true;
 }
 
 fn processIndex(principal: kernel.PrincipalId) ?usize {
@@ -3431,7 +3620,9 @@ pub fn collectUserPteDirty(principal: kernel.PrincipalId, start: u64, bytes: u64
     if (bytes == 0 or (start | bytes) & 4095 != 0 or bytes > std.math.maxInt(usize)) return false;
     _ = userRangeEndVa(h, start, bytes) orelse return false;
     if (!userLeavesOnly(h, space, start, start + bytes)) return false;
-    var present = false;
+    const dirty_bit: u64 = 1 << 6;
+    const required = h.page_present | h.page_user | dirty_bit;
+    var cleared_dirty = false;
     for (0..2) |pass| {
         var it = space.pt_store.iterator();
         while (it.next()) |slot| {
@@ -3441,13 +3632,19 @@ pub fn collectUserPteDirty(principal: kernel.PrincipalId, start: u64, bytes: u64
                 (@as(u64, space.ptPdIndex(slot).*) << 21);
             for (span.first..span.last) |i| {
                 const entry = &space.ptPage(slot)[i];
-                const old = if (pass == 0) @atomicRmw(u64, entry, .And, ~@as(u64, 1 << 6), .acq_rel) else @atomicLoad(u64, entry, .acquire);
-                if (old & (h.page_present | h.page_user) != (h.page_present | h.page_user)) continue;
-                present = true;
-                if (old & (1 << 6) != 0) visitor.record(first_page + (base + i * 4096 - start) / 4096, old & h.page_addr_mask);
+                const observed = @atomicLoad(u64, entry, .acquire);
+                if (observed & required != required) continue;
+                if (pass == 0) {
+                    _ = @atomicRmw(u64, entry, .And, ~dirty_bit, .acq_rel);
+                    cleared_dirty = true;
+                }
+                visitor.record(first_page + (base + i * 4096 - start) / 4096, observed & h.page_addr_mask);
             }
         }
-        if (pass == 0 and present) h.flush_user_tlb_for_principal_range(principal, start, @intCast(bytes));
+        // The AS lock keeps each leaf and PFN stable; hardware can only set
+        // A/D. A clean pass leaves cached translations valid. Later writes
+        // are still observed in pass two and remain dirty for the next harvest.
+        if (pass == 0 and cleared_dirty) h.flush_user_tlb_for_principal_range(principal, start, @intCast(bytes));
     }
     return true;
 }
@@ -3536,6 +3733,43 @@ test "MMIO overlay placement reservation ordering and PT seeks ignore allocation
         descriptor.pd = @intCast((va >> 21) & 511);
         writeUserPte(configuration, space, slot, 0, 5);
         writeUserPte(configuration, space, slot, 1, 5);
+    }
+    try std.testing.expectEqual(@as(?u64, 6), presentUserPageCount(space));
+    try std.testing.expectEqual(@as(?u64, 2), presentUserPagesInRange(space, 0x200000, 0x400000));
+    try std.testing.expectEqual(@as(?u64, 1), presentUserPagesInRange(space, 0x201000, 0x202000));
+    try std.testing.expectEqual(@as(?u64, 0), presentUserPagesInRange(space, 0x202000, 0x400000));
+    try std.testing.expectEqual(@as(?u64, null), presentUserPagesInRange(space, 1, 4096));
+    {
+        const Types = @import("../state/types.zig");
+        const Objects = struct {
+            capacity: usize = 2,
+            slots: [2]Types.KernelObjectSlot = .{ .{}, .{} },
+            pub fn get(self: *@This(), i: u32) ?*Types.KernelObjectSlot { return if(i<2) &self.slots[i] else null; }
+        };
+        const SnapshotState = struct {
+            table: Types.VmaTable = .{},
+            fd_objects: Objects = .{},
+            pub fn getVmaTableConst(self: *@This(), _: kernel.PrincipalId) ?*const Types.VmaTable { return &self.table; }
+        };
+        var snapshot_state: SnapshotState = .{};
+        var references: [3]Types.VmaReferences = .{ .{}, .{}, .{} };
+        var entries = [_]Types.VmaEntry{
+            .{ .active=true,.start_va=0x2000,.size_bytes=0x2000 },
+            .{ .active=true,.start_va=0x200000,.size_bytes=0x3000 },
+            .{ .active=true,.device_backing=true,.start_va=0x600000,.size_bytes=0x2000 },
+        };
+        for (&entries,&references,0..) |*entry,*reference,i| {
+            entry.references=reference;
+            snapshot_state.table.address_index.insert(entry,.{.start=entry.start_va,.slot=@intCast(i)});
+        }
+        for (&snapshot_state.fd_objects.slots,0..) |*slot,i| {
+            slot.kind=.mmio_region;
+            slot.payload=.{.mmio_region=.{.owner_principal_raw=0,.user_va=0x10000000000+@as(u64,@intCast(i))*4096,.size=if(i==0)8192 else 4096}};
+        }
+        const usage=@import("resource_usage.zig").snapshot(&snapshot_state,owner).?;
+        try std.testing.expectEqual(@as(u64,0xc000),usage.virtual_bytes);
+        try std.testing.expectEqual(@as(u64,0x2000),usage.resident_ram_bytes);
+        try std.testing.expectEqual(@as(u64,0x4000),usage.resident_device_bytes);
     }
     var present = PresentUserMappingBlockerIterator.init(owner, 0, 0x10000010000);
     try std.testing.expect(present.nextBefore(0x1000) == null);
@@ -3650,4 +3884,79 @@ fn validateDiscardPteIndex(space: *UserAddressSpace) void {
     }
     if (linked != space.pt_store.assignments.count) @panic("PTE index extra entry");
     space.pt_store.assignments.validate() catch @panic("PTE index tree corruption");
+}
+
+// Caller owns the target address-space transaction. Descriptor counters avoid
+// scanning all resident PTEs for the common whole-process memory sample.
+pub fn presentUserPageCount(space: *const UserAddressSpace) ?u64 {
+    _ = hooks orelse return null;
+    var count: u64 = 0;
+    var entry = space.pt_store.assignments.first;
+    while (entry) |descriptor| {
+        count +|= descriptor.user_present_count;
+        entry = @constCast(&space.pt_store.assignments).successor(descriptor);
+    }
+    return count;
+}
+
+pub fn presentUserPagesInRange(space: *const UserAddressSpace, start: u64, end: u64) ?u64 {
+    const h = hooks orelse return null;
+    if (start > end or start & 4095 != 0 or end & 4095 != 0) return null;
+    if (start == end) return 0;
+    var count: u64 = 0;
+    const index = @constCast(&space.pt_store.assignments);
+    var entry = index.lastAtOrBefore(start >> 21) orelse index.first;
+    while (entry) |descriptor| {
+        const base = descriptor.assignment.key << 21;
+        if (base >= end) break;
+        const limit = base + 0x20_0000;
+        if (limit > start) {
+            if (start <= base and end >= limit) {
+                count +|= descriptor.user_present_count;
+            } else {
+                const first: usize = @intCast((@max(start, base) - base) >> 12);
+                const last: usize = @intCast((@min(end, limit) - base) >> 12);
+                const mask = h.page_present | h.page_user;
+                for (descriptor.page.?[first..last]) |pte| {
+                    if (pte & mask == mask) count += 1;
+                }
+            }
+        }
+        entry = index.successor(descriptor);
+    }
+    return count;
+}
+
+/// Resolver diagnostics cover the actual caller AS, never another AS.
+pub fn assertAddressSpaceHeld(principal: kernel.PrincipalId) void {
+    if (comptime lock_diagnostics.enabled) {
+        const space = getUserSpace(principal) orelse lock_diagnostics.failure(error.NotHeld);
+        lock_diagnostics.assertOwned(&space.lock_state.diagnostic_record);
+    }
+}
+pub fn assertSharedVmHeld() void {
+    lock_diagnostics.assertOwned(&shared_vm_object_lock.diagnostic_record);
+}
+
+pub fn validUserRange(start: u64, bytes: u64) bool {
+    const h = hooks orelse return false;
+    if (bytes == 0) return false;
+    const end = std.math.add(u64, start, bytes - 1) catch return false;
+    return userPageIndexForVaWithLowPageZero(h, start, false) != null and userPageIndexForVaWithLowPageZero(h, end, false) != null;
+}
+
+
+// Old logical host fixtures call resolvers without architectural AS locks.
+// Strict fixtures opt in; production diagnostics always require the hold.
+pub var test_require_fault_exclusion: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+pub fn captureFaultAddressSpaceHold(principal: kernel.PrincipalId) lock_diagnostics.Hold {
+    if (comptime lock_diagnostics.enabled) {
+        const space = getUserSpace(principal) orelse {
+            if (builtin.is_test and !test_require_fault_exclusion) return .{};
+            lock_diagnostics.failure(error.NotHeld);
+        };
+        if (builtin.is_test and !test_require_fault_exclusion and !lock_diagnostics.isOwned(&space.lock_state.diagnostic_record)) return .{};
+        return lock_diagnostics.captureHold(&space.lock_state.diagnostic_record);
+    }
+    return .{};
 }

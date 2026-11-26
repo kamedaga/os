@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+# A supervised service must not share stderr or stdin with console login.
+log=/run/pacha/supplicant-relay.log
+touch "$log"
+chmod 600 "$log"
+exec </dev/null >>"$log" 2>&1
+
+while [ ! -S /run/dbus/system_bus_socket ] || [ ! -d /run/pachaos/wifi ]; do
+    sleep 1
+done
+exec /usr/bin/python3 /usr/local/libexec/pacha-supplicant-bus-relay.py

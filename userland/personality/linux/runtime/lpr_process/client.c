@@ -370,7 +370,8 @@ int64_t lpr_process_client_service_session(uint32_t op, uint64_t *request_counte
         op, page_fd, page, sizeof(*payload), -1, &session, &fd);
     if (status != 0) return status;
     struct pacha_fd_info info;
-    const uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_CALL |
+    const uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE |
+        (op==LPRS_OP_PROCESS_LIFETIME?PACHA_FD_RIGHT_TRANSFER:PACHA_FD_RIGHT_CALL) |
         PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL;
     if (!session || fd < 16 || fd >= PACHAOS_THREAD_SELF_FD || lpr_pacha_syscall2(PACHAOS_SYSCALL_FD_GET_INFO,
             (uint64_t)(uint32_t)fd, (uint64_t)(uintptr_t)&info) != 0 ||

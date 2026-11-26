@@ -227,6 +227,12 @@ pub fn check(self: anytype) Error!void {
     vmos = self.native_vmos.iterator();
     while (vmos.next()) |item| {
         const slot = item.value;
+        if (!slot.logical_anchor.isNull()) {
+            if (slot.kind != .page_view) return error.Target;
+            const anchor = self.nativeVmoSlot(slot.logical_anchor) orelse return error.Target;
+            if (anchor.kind != .identity) return error.Target;
+            try expect(&anchor.references, &slot.anchor_edge, .{ .kind = .anchor_view, .index = item.ref.index, .generation = item.ref.generation }, .{ .size = slot.size_bytes, .offset = slot.logical_origin });
+        } else if (slot.anchor_edge.target != null or slot.logical_origin != 0) return error.Target;
         if (slot.kind != .anonymous and slot.kind != .page_view) continue;
         if (slot.backing.parent.ref.isNull()) continue;
         const parent = self.nativeVmoSlot(slot.backing.parent.ref) orelse return error.Target;

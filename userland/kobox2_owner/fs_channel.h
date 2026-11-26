@@ -103,6 +103,7 @@ enum {
     PH_FS_EXCHANGE_NOTIFY = 0x30e,
     PH_FS_EXCHANGE_RELEASE = 0x30f,
     PH_FS_EXCHANGE_RELEASED = 0x310,
+    PH_FS_BACKLIGHT_BIND = 0x311,
 };
 
 /* Management endpoint only: PREPARE binds a fresh monotonic correlation to a
@@ -114,6 +115,8 @@ enum {
  * a payload could only restate it and never PREPARE/BIND or an owner operation. */
 #define PH_FS_CLIENT_DOORBELL_RIGHTS (PACHA_FD_RIGHT_INSPECT | \
     PACHA_FD_RIGHT_SEND | PACHA_FD_RIGHT_RECV | PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL)
+
+#define PH_FS_BACKLIGHT_RIGHTS (PH_FS_CLIENT_DOORBELL_RIGHTS | PACHA_FD_RIGHT_CALL)
 
 int ph_fs_channel_layout(const struct ph_fs_channel_config *config,
                          size_t *mapping_bytes, size_t *arena_offset);

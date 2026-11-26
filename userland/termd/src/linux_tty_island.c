@@ -590,15 +590,16 @@ static void termd_linux_tty_sync_current_state(
      * the terminal emulator's desktop session.  The slave side establishes
      * its own session/foreground group when it is opened and controlled. */
     if (!handle->master && real_tty != NULL && session != NULL &&
+        install_initial_foreground &&
+        !(handle->flags & 0400) &&
+        (read_ptr_field(real_tty, TERMD_LINUX_TTY_CTRL_SESSION_OFFSET) == NULL ||
+         (ids.process_id == ids.session_id &&
+          read_ptr_field(real_tty, TERMD_LINUX_TTY_CTRL_SESSION_OFFSET) != session)) &&
         kb_linux_kernel_decode_major(handle->dev) == TERMD_LINUX_HVC_MAJOR) {
-        const int hvc_foreground_open =
-            install_initial_foreground &&
-            kb_linux_kernel_decode_major(handle->dev) == TERMD_LINUX_HVC_MAJOR;
+        /* Preserve the manager's HVC handoff to a new foreground session.
+         * Same-session/background probes and later I/O must not reset it. */
         write_ptr_field(real_tty, TERMD_LINUX_TTY_CTRL_SESSION_OFFSET, session);
-        if (install_initial_foreground &&
-            pgrp != NULL &&
-            (hvc_foreground_open ||
-             read_ptr_field(real_tty, TERMD_LINUX_TTY_CTRL_PGRP_OFFSET) == NULL))
+        if (pgrp != NULL)
         {
             write_ptr_field(real_tty, TERMD_LINUX_TTY_CTRL_PGRP_OFFSET, pgrp);
         }
@@ -1101,6 +1102,25 @@ int termd_linux_tty_island_open_hvc(
     return 0;
 }
 
+void termd_linux_tty_island_session_info(uint64_t sid,uint64_t *device,uint64_t *pgrp)
+{
+    *device=*pgrp=0;
+    if(!sid || sid>UINT32_MAX) return;
+    void *session=kb_find_vpid((int)sid);
+    if(!session) return;
+    for(size_t i=0;i<TERMD_LINUX_TTY_HANDLE_MAX;i++) {
+        const termd_linux_tty_handle_t *h=&tty_handles[i];
+        if(!h->active || h->master) continue;
+        void *tty=termd_linux_tty_real_tty(h);
+        if(!tty || read_ptr_field(tty,TERMD_LINUX_TTY_CTRL_SESSION_OFFSET)!=session) continue;
+        uint64_t major=kb_linux_kernel_decode_major(h->dev);
+        uint64_t minor=kb_linux_kernel_decode_minor(h->dev);
+        *device=(major<<8)|(minor&255)|((minor&~255ull)<<12);
+        *pgrp=kb_pid_vnr(read_ptr_field(tty,TERMD_LINUX_TTY_CTRL_PGRP_OFFSET));
+        return;
+    }
+}
+
 int termd_linux_tty_island_open_ctty(
     struct termd_linux_tty_island *island,
     const termd_open_request_t *request,
@@ -1430,7 +1450,8 @@ int termd_linux_tty_island_ioctl(
     const long result = call_handle_ioctl(
         handle,
         (unsigned int)request->request,
-        request->data);
+        request->request == TERMD_LINUX_TIOCSCTTY ?
+            (void *)(uintptr_t)request->arg0 : request->data);
 
     if (result != 0) {
         pacha_trace4(PACHA_TRACE_COMPONENT_TERMD, PACHA_TRACE_EVENT_TERMD_TTY_STATE, PACHA_TRACE_CLASS_ERROR, pacha_trace_name_id("ioctl"), request->handle, request->request, (uint64_t)result);

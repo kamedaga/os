@@ -130,9 +130,10 @@ int lpr_exec_meta_get_interp_path(
     return 0;
 }
 
-int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *out_offset, uint64_t *out_size)
+int lpr_exec_image_find_section(const lpr_exec_image_t *image, const char *name,
+    uint64_t *out_offset, uint64_t *out_size)
 {
-    if (out_offset == NULL || out_size == NULL) {
+    if (name == NULL || out_offset == NULL || out_size == NULL) {
         return -22;
     }
     *out_offset = 0;
@@ -147,7 +148,7 @@ int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *ou
     const uint16_t e_shnum = lpr_exec_rd16(bytes + 60);
     const uint16_t e_shstrndx = lpr_exec_rd16(bytes + 62);
     if (e_shoff == 0 || e_shnum == 0) {
-        return 0;
+        return -2;
     }
     if (e_shentsize < LPR_EXEC_SHDR_BYTES || e_shstrndx >= e_shnum ||
         e_shoff > image->size || (uint64_t)e_shentsize * e_shnum > image->size - e_shoff)
@@ -162,15 +163,15 @@ int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *ou
         return -8;
     }
     const char *names = (const char *)(const void *)(bytes + shstr_offset);
+    const size_t name_bytes = strlen(name) + 1;
     for (uint16_t i = 0; i < e_shnum; ++i) {
         const unsigned char *sh = bytes + e_shoff + (uint64_t)i * e_shentsize;
         const uint32_t sh_name = lpr_exec_rd32(sh);
         const uint64_t sh_offset = lpr_exec_rd64(sh + 24);
         const uint64_t sh_size = lpr_exec_rd64(sh + 32);
-        if (sh_name >= shstr_size) {
-            continue;
-        }
-        if (strcmp(names + sh_name, ".text") != 0) {
+        /* The whole name, NUL included, must lie inside the string table. */
+        if (sh_name >= shstr_size || name_bytes > shstr_size - sh_name ||
+            memcmp(names + sh_name, name, name_bytes) != 0) {
             continue;
         }
         if (sh_offset > image->size || sh_size > image->size - sh_offset) {
@@ -180,7 +181,14 @@ int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *ou
         *out_size = sh_size;
         return 0;
     }
-    return 0;
+    return -2;
+}
+
+int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *out_offset, uint64_t *out_size)
+{
+    /* A stripped image without .text is scanned without a code hint. */
+    const int status = lpr_exec_image_find_section(image, ".text", out_offset, out_size);
+    return status == -2 ? 0 : status;
 }
 
 int lpr_exec_image_find_symbol(const lpr_exec_image_t *image, const char *symbol, uint64_t *out_value)
@@ -230,8 +238,13 @@ int lpr_exec_image_find_symbol(const lpr_exec_image_t *image, const char *symbol
             if (st_name >= str_size) {
                 continue;
             }
-            const char *name = strings + st_name;
-            if (strcmp(name, symbol) == 0) {
+            /* The whole name, NUL included, must lie inside the table. */
+            const size_t symbol_bytes = strlen(symbol) + 1;
+            if (symbol_bytes > str_size - st_name ||
+                memcmp(strings + st_name, symbol, symbol_bytes) != 0) {
+                continue;
+            }
+            {
                 *out_value = lpr_exec_rd64(sym + 8);
                 return 0;
             }

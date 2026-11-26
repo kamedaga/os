@@ -47,6 +47,8 @@ int gpud_gpu_rpc_prime_export_sync_file(struct gpud_gpu_rpc *,uint64_t,
 int gpud_gpu_rpc_prime_import_sync_file(struct gpud_gpu_rpc *,uint64_t,
     uint64_t,uint64_t,uint64_t);
 int gpud_gpu_rpc_release_sync_file(struct gpud_gpu_rpc *,uint64_t,uint64_t);
+int gpud_gpu_rpc_backlight(struct gpud_gpu_rpc *rpc, uint64_t correlation,
+    unsigned attribute, int write, unsigned level);
 int gpud_gpu_rpc_release_mapping(struct gpud_gpu_rpc *rpc,
     uint64_t correlation, uint64_t mapping_id);
 

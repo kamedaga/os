@@ -11,6 +11,7 @@ const scheduler = @import("scheduler_connection.zig");
 const smp = @import("smp.zig");
 const user_vm = @import("memory/user_vm.zig");
 const ram_cache = @import("memory/ram_cache_policy.zig");
+const cache_diag = @import("memory/ram_cache_diag.zig");
 const runtime_abi = @import("kernel_abi_root").runtime_abi;
 const window_ways = @import("arch/x86_64/platform.zig").phys_copy_window_ways;
 
@@ -111,6 +112,7 @@ const TlbShootdownLock = struct {
     }
 
     fn lock(self: *TlbShootdownLock) void {
+        var freeze_wait = cache_diag.Wait{};
         while (true) {
             const diagnostic_if = lock_diagnostics.maskInterrupts();
             lock_diagnostics.beforeAcquire(&self.diagnostic_record, .{ .class = .tlb_shootdown });
@@ -123,6 +125,7 @@ const TlbShootdownLock = struct {
             while (@atomicLoad(u8, &self.value, .monotonic) != 0) {
                 // A competing initiator may be waiting for this CPU's ack.
                 asm volatile ("sti; pause; cli" ::: .{ .memory = true });
+                freeze_wait.poll("shootdown-lock-wait", @atomicLoad(u8, &self.value, .monotonic), 0, 0);
             }
         }
     }
@@ -657,7 +660,34 @@ fn isCowFaultCandidate(
 ) bool {
     const entry = state.vmaEntryForVaConst(principal, page_va) orelse return false;
     return entry.flags.private and !entry.flags.shared and entry.prot.write and
-        (entry.flags.fork_cow or !entry.flags.anonymous);
+        (entry.private_zero_base or entry.flags.fork_cow or !entry.flags.anonymous);
+}
+
+// A/V are held continuously here. A table snapshot can release old content
+// ownership; revoke every local alias and complete the ACK before that move.
+// Ordinary views enter their original prepare path with no additional lookup.
+fn resolvePrivateZeroWithLocksHeld(
+    state: *kernel.KernelState,
+    free_list: *kernel.FreePageList,
+    principal: kernel.PrincipalId,
+    page_va: u64,
+    write_access: bool,
+    instruction_fetch: bool,
+    entry: *const kernel.VmaEntry,
+) ?kernel.NativeVmaFaultMapping {
+    user_vm.assertSharedVmHeld();
+    if (!kernel.KernelState.vmaProtAllowsFault(entry.prot, write_access, instruction_fetch)) return null;
+    const shared = !entry.cow_table.isNull() and !state.nativeCowTableIsUnique(entry.cow_table);
+    const changes_table = shared and (write_access or state.entryDirtyPagePaddr(entry, page_va) == null);
+    if (changes_table and (entry.size_bytes > std.math.maxInt(usize) or
+        !user_vm.invalidatePresentUserLinearRegionPtes(principal, entry.start_va, @intCast(entry.size_bytes)))) return null;
+    var mapping = @import("state/vmo.zig").resolvePrivateZeroFaultLocked(state, principal, page_va, write_access, instruction_fetch, free_list) catch return null;
+    if (changes_table) {
+        // The preceding rendezvous already discharged this obligation.
+        mapping.invalidate_start_va = 0;
+        mapping.invalidate_size_bytes = 0;
+    }
+    return mapping;
 }
 
 // The caller must hold the owner's address-space lock.  The shared-object
@@ -672,13 +702,21 @@ pub fn resolveNativeVmaCowMappingWithAddressSpaceLocked(
     write_access: bool,
     instruction_fetch: bool,
 ) ?kernel.NativeVmaFaultMapping {
+    const address_space_hold = user_vm.captureFaultAddressSpaceHold(principal);
+    defer address_space_hold.assertCurrent();
     var attempt: usize = 0;
     var last_plan: kernel.NativeVmaFaultPlan = .{};
     while (attempt < 2) : (attempt += 1) {
         const plan = blk: {
             user_vm.lockSharedVmObjects();
             defer user_vm.unlockSharedVmObjects();
-            break :blk state.prepareNativeVmaCowMapping(principal, page_va, write_access, instruction_fetch);
+            address_space_hold.assertCurrent();
+            const prepared = state.prepareNativeVmaCowMapping(principal, page_va, write_access, instruction_fetch);
+            if (prepared.private_zero_base) {
+                const entry = state.vmaEntryForVaConst(principal, page_va) orelse return null;
+                return resolvePrivateZeroWithLocksHeld(state, free_list, principal, page_va, write_access, instruction_fetch, entry);
+            }
+            break :blk prepared;
         };
         last_plan = plan;
         switch (plan.kind) {
@@ -740,10 +778,16 @@ pub fn resolveNativeVmaCowMappingWithAddressSpaceLocked(
         const mapping = blk: {
             user_vm.lockSharedVmObjects();
             defer user_vm.unlockSharedVmObjects();
+            address_space_hold.assertCurrent();
+            user_vm.assertSharedVmHeld();
             if (plan.kind == .allocate_copy) {
                 if (!state.nativeVmaCowPlanSourceIsCurrent(principal, plan)) break :blk null;
+                address_space_hold.assertCurrent();
+                user_vm.assertSharedVmHeld();
                 if (!kernel.KernelState.copyPhysicalPage(candidate, plan.source_paddr)) break :blk null;
             }
+            address_space_hold.assertCurrent();
+            user_vm.assertSharedVmHeld();
             break :blk state.commitNativeVmaCowMapping(principal, plan, candidate, free_list);
         };
         if (mapping) |resolved| {
@@ -770,6 +814,8 @@ pub fn resolveNativeVmaFaultMappingWithAddressSpaceLocked(
     write_access: bool,
     instruction_fetch: bool,
 ) ?kernel.NativeVmaFaultMapping {
+    const address_space_hold = user_vm.captureFaultAddressSpaceHold(principal);
+    defer address_space_hold.assertCurrent();
     const profile_start = copy_profile.copyTimestamp();
     defer copy_profile.copyEnd(.page_fault, profile_start);
     var attempt: usize = 0;
@@ -777,7 +823,13 @@ pub fn resolveNativeVmaFaultMappingWithAddressSpaceLocked(
         const plan = blk: {
             user_vm.lockSharedVmObjects();
             defer user_vm.unlockSharedVmObjects();
-            break :blk state.prepareNativeVmaFaultMapping(principal, page_va, write_access, instruction_fetch);
+            address_space_hold.assertCurrent();
+            const prepared = state.prepareNativeVmaFaultMapping(principal, page_va, write_access, instruction_fetch);
+            if (prepared.private_zero_base) {
+                const entry = state.vmaEntryForVaConst(principal, page_va) orelse return null;
+                return resolvePrivateZeroWithLocksHeld(state, free_list, principal, page_va, write_access, instruction_fetch, entry);
+            }
+            break :blk prepared;
         };
         switch (plan.kind) {
             .denied => {
@@ -793,6 +845,8 @@ pub fn resolveNativeVmaFaultMappingWithAddressSpaceLocked(
         const mapping = blk: {
             user_vm.lockSharedVmObjects();
             defer user_vm.unlockSharedVmObjects();
+            address_space_hold.assertCurrent();
+            user_vm.assertSharedVmHeld();
             break :blk state.commitFreshNativeVmaFaultMapping(principal, plan, free_list);
         };
         if (mapping) |resolved| return resolved else |err| {
@@ -1059,6 +1113,120 @@ fn resolveCopyPhysicalPageWithAddressSpaceLocked(principal: kernel.PrincipalId, 
     return .fromInt(mapping.paddr);
 }
 
+pub const FirmwareStore = struct {
+    mask: u8,
+    value: u8,
+
+    fn apply(self: FirmwareStore, reg: anytype) void {
+        // AML Preserve on a partial byte needs precisely one current read;
+        // a full-byte EC acknowledgement must never read a status register.
+        const other = if (self.mask == 255) 0 else reg.read(u8, 0) & ~self.mask;
+        reg.write(u8, 0, other | self.value);
+    }
+};
+
+test "firmware masked writes preserve neighbours and never read full-byte commands" {
+    const Register = struct {
+        reads: usize = 0, writes: usize = 0, byte: u8 = 0xad,
+        fn read(self: *@This(), comptime T: type, _: usize) T { self.reads += 1; return self.byte; }
+        fn write(self: *@This(), comptime T: type, _: usize, value: T) void { self.writes += 1; self.byte = value; }
+    };
+    var reg: Register = .{};
+    (FirmwareStore{ .mask = 0xf0, .value = 0x50 }).apply(&reg);
+    try std.testing.expect(reg.byte == 0x5d and reg.reads == 1 and reg.writes == 1);
+    (FirmwareStore{ .mask = 0xff, .value = 0x87 }).apply(&reg);
+    try std.testing.expect(reg.byte == 0x87 and reg.reads == 1 and reg.writes == 2);
+}
+
+pub fn firmwareRegisterPageAllowed(page: u64) bool {
+    const arch = @import("arch/x86_64/platform.zig");
+    if (page % 4096 != 0 or page > std.math.maxInt(u64) - 4096) return false;
+    if (page < 0x100000 or !arch.kernelDeviceCacheAllowed(page, 4096, false) or
+        arch.kernelMmioOverlaps(page, 4096) or !smp.uncachedKernelMmioPageAllowed(page)) return false;
+    const layout = @import("arch/x86_64/boot_direct_map.zig").layout orelse return false;
+    // Only a wholly reserved page or an unmapped firmware MMIO hole.
+    for (layout.regions) |r| {
+        if (r.base >= page + 4096) break;
+        if (page < r.base + r.bytes and (!r.firmware_reserved or r.acpi_nvs or r.usable or
+            r.prepare_only or page < r.base or page + 4096 > r.base + r.bytes)) return false;
+    }
+    for (layout.excluded) |extent| if (page < extent.end and extent.start < page + 4096) return false;
+    if (page < layout.returned.end and layout.returned.start < page + 4096) return false;
+    return true;
+}
+
+pub fn accessFirmwareRegister(addr: u64, width: u64, store: ?FirmwareStore) ?u64 {
+    if (width != 1 and width != 2 and width != 4 and width != 8) return null;
+    if (addr % width != 0) return null;
+    if (!firmwareRegisterPageAllowed(addr & ~@as(u64, 4095))) return null;
+    const window = PhysCopyWindowGuard.lock();
+    defer window.unlock();
+    const mapped = mapPhysWindow(addr, window.cpu_slot, .uncached_mmio) orelse return null;
+    defer retireTemporaryWindow(mapped.slot);
+    const reg = mmio.mappedAfterValidation(mapped.ptr + (addr & 4095), @intCast(width), .uc);
+    if (store) |op| {
+        if (width != 1 or op.mask == 0 or op.value & ~op.mask != 0) return null;
+        op.apply(&reg);
+        return 0;
+    }
+    return switch (width) {
+        inline 1, 2, 4, 8 => |n| reg.read(@Int(.unsigned, n * 8), 0),
+        else => unreachable,
+    };
+}
+
+pub fn validIntelOpregion(base: u64) bool {
+    const length = @import("kernel_abi_root").fd_abi.intel_opregion_bytes;
+    // The 8 KiB structure can straddle three pages. Check every alias but
+    // expose only the structure, never either adjacent fragment of NVS.
+    var cursor = base;
+    while (cursor < base + length) {
+        _ = readAcpiNvs(base, length, cursor, 1) orelse return false;
+        cursor = (cursor & ~@as(u64, 4095)) + 4096;
+    }
+    var signature: [16]u8 = undefined;
+    for (&signature, 0..) |*byte, offset|
+        byte.* = @intCast(readAcpiNvs(base, length, base + offset, 1) orelse return false);
+    if (!std.mem.eql(u8, &signature, "IntelGraphicsMem") or
+        readAcpiNvs(base, length, base + 16, 4) != length / 1024) return false;
+    const mailbox_mask = readAcpiNvs(base, length, base + 0x58, 4) orelse return false;
+    return mailbox_mask & 1 != 0;
+}
+
+// Called under K after validatedIntelOpregion. Only the OS-owned fields of
+// mailbox 1 are writable. The caller supplies no physical address or offset.
+pub fn publishIntelOutputs(base: u64, outputs: @import("kernel_abi_root").fd_abi.IntelOpregionOutputs) bool {
+    const window = PhysCopyWindowGuard.lock();
+    defer window.unlock();
+    const cpu = window.cpu_slot;
+    if (!writeOpregionWord(base + 0x100, 0, cpu)) return false;
+    if (outputs.ready == 0) return true;
+    for (outputs.didl, 0..) |id, i| if (!writeOpregionWord(base + 0x120 + 4 * i, id, cpu)) return false;
+    for (outputs.did2, 0..) |id, i| if (!writeOpregionWord(base + 0x1c4 + 4 * i, id, cpu)) return false;
+    for (outputs.cadl, 0..) |id, i| if (!writeOpregionWord(base + 0x160 + 4 * i, id, cpu)) return false;
+    return writeOpregionWord(base + 0x104, 0, cpu) and writeOpregionWord(base + 0x100, 1, cpu);
+}
+
+fn writeOpregionWord(addr: u64, word: u32, cpu: usize) bool {
+    const raw = physWindowAddr(addr, 4, cpu) orelse return false;
+    @as(*volatile u32, @ptrCast(@alignCast(raw))).* = word;
+    return true;
+}
+
+pub fn readAcpiNvs(region: u64, length: u64, addr: u64, width: u64) ?u64 {
+    const layout = @import("arch/x86_64/boot_direct_map.zig").layout orelse return null;
+    const page = layout.nvsAccessPage(region, length, addr, width) orelse return null;
+    if (@import("arch/x86_64/platform.zig").kernelMmioOverlaps(page, 4096)) return null;
+    _ = smp.ramCachePatProof(&.{page}, .wb) catch return null;
+    const window = PhysCopyWindowGuard.lock();
+    defer window.unlock();
+    const raw = physWindowAddr(addr, @intCast(width), window.cpu_slot) orelse return null;
+    return switch (width) {
+        inline 1, 2, 4, 8 => |n| @as(*align(1) volatile const @Int(.unsigned, n * 8), @ptrCast(raw)).*,
+        else => unreachable,
+    };
+}
+
 pub fn readPhysU8(addr: u64) ?u8 {
     const window = PhysCopyWindowGuard.lock();
     defer window.unlock();
@@ -1080,7 +1248,8 @@ inline fn uncachedMmioWordAddress(addr: u64, cpu_slot: usize) ?mmio.Borrow {
     // Check physical address width, all online CPUs' PAT/MTRRs, and low
     // identity aliases. High BARs need explicit UC: firmware may leave their
     // MTRR type WB. Aligned DWORDs cannot cross a page boundary.
-    if (!smp.uncachedKernelMmioPageAllowed(addr & ~@as(u64, 4095))) return null;
+    if (@import("arch/x86_64/platform.zig").overlapsNvs(addr, 4) or
+        !smp.uncachedKernelMmioPageAllowed(addr & ~@as(u64, 4095))) return null;
     const page = mapPhysPageWithCache(addr, cpu_slot, .uncached_mmio) orelse return null;
     // The UC window selection and effective-type proof above authorize only
     // this DWORD, for the lifetime of the current window guard.
@@ -1246,7 +1415,10 @@ test "device copy PAT requires current permitted backing and exact PA" {
 }
 
 fn retireDeviceCopyWindow(cache: PhysWindowCache, slot: usize) void {
-    if (cache != .device) return;
+    if (cache == .device) retireTemporaryWindow(slot);
+}
+
+fn retireTemporaryWindow(slot: usize) void {
     // The transient alias must not outlive the VMA whose lease proved its
     // cache type; draining WC stores also precedes a possible BO unpin. Only
     // the way this copy used is cleared; other retained ways stay valid.
@@ -1398,7 +1570,25 @@ pub fn readUserU32ResidentWithAddressSpaceLocked(principal: kernel.PrincipalId, 
     const paddr = user_vm.lookupUserPhysicalPageWithAddressSpaceLocked(principal, page, false, false) orelse return null;
     const address, const overflow = @addWithOverflow(paddr.toInt(), user_va & 4095);
     if (overflow != 0) return null;
-    return readPhysU32(address);
+    // F serializes comparison/registration with WAKE, while A pins the PTE.
+    // The aligned atomic acquire prevents tearing and orders this CPU's reads;
+    // arbitrary user stores do not by themselves form a release/acquire pair.
+    // Keep the old private reader's cache/mapping acceptance in physWindowAddr.
+    const window = PhysCopyWindowGuard.lock();
+    defer window.unlock();
+    const mapped = physWindowAddr(address, @sizeOf(u32), window.cpu_slot) orelse return null;
+    const word: *const u32 = @ptrCast(@alignCast(mapped));
+    return @atomicLoad(u32, word, .acquire);
+}
+
+/// Canonical VMA admission requires ordinary WB RAM. Keep this restriction
+/// separate from the public private reader, whose pre-S3 acceptance is wider.
+pub fn readFutexVmaU32ResidentWithAddressSpaceLocked(principal: kernel.PrincipalId, user_va: u64) ?u32 {
+    if ((user_va & 3) != 0) return null;
+    const page = address_types.UserVirtualAddress.fromInt(user_va & ~@as(u64, 4095));
+    const paddr = user_vm.lookupUserFutexPageWithAddressSpaceLocked(principal, page, false) orelse return null;
+    if (ramCachePolicyForLockedPage(paddr.toInt()) != .ordinary) return null;
+    return readUserU32ResidentWithAddressSpaceLocked(principal, user_va);
 }
 
 /// F orders the update with wait registration and both wake selections. AS
@@ -1785,7 +1975,9 @@ fn shootdownRequest(target_cr3: u64, requested_range: TlbRange, flush_caches: bo
     // and only then restore IF. No nested timer/IRQ copyout sees a false gap.
     defer @atomicStore(u8, &tlb_shootdown_active[guard_cpu], 0, .release);
     const lock_start = perf.timestamp();
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-lock-before", target_cr3, retire_size, @intFromBool(flush_caches));
     tlb_shootdown_lock.lock();
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-lock-after", target_cr3, retire_size, @intFromBool(flush_caches));
     perf.elapsed(.tlb_lock_wait_cycles, lock_start);
     const fork_prepare_start = if (comptime ForkProfile.enabled) ForkProfile.stamp() else 0;
     if (comptime ForkProfile.enabled) ForkProfile.interval(.lock_wait, lock_start, fork_prepare_start);
@@ -1835,9 +2027,13 @@ fn shootdownRequest(target_cr3: u64, requested_range: TlbRange, flush_caches: bo
     }
 
     const current_cpu = smp.currentCpuSlot();
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-mailboxes-published", target_cr3, targets.count(), 0);
     retirePhysCopyWindowOnCurrentCpu(retire_base, retire_size);
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-local-copy-retired", target_cr3, retire_base, retire_size);
     flushCr3RangeOnCurrentCpu(target_cr3, range);
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-local-tlb-done", target_cr3, 0, 0);
     if (flush_caches) flushCurrentCpuCaches();
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-local-cache-done", target_cr3, @intFromBool(flush_caches), 0);
 
     const send_start = perf.timestamp();
     if (comptime ForkProfile.enabled) {
@@ -1850,13 +2046,16 @@ fn shootdownRequest(target_cr3: u64, requested_range: TlbRange, flush_caches: bo
     perf.add(.tlb_targets, targets.count() - @intFromBool(targets.contains(current_cpu)));
     var cpu_slot: usize = 0;
     const broadcast_sent = smp.interruptAllOtherOnlineCpus(targets);
+    var freeze_send_wait = cache_diag.Wait{};
     while (!broadcast_sent and cpu_slot < targets.capacity) : (cpu_slot += 1) {
         const targeted = targets.contains(cpu_slot);
         if (!targeted or cpu_slot == current_cpu) continue;
         while (!smp.interruptCpu(cpu_slot)) {
             asm volatile ("sti; pause; cli" ::: .{ .memory = true });
+            freeze_send_wait.poll("shootdown-send-wait", cpu_slot, target_cr3, 0);
         }
     }
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-sent", target_cr3, targets.count(), @intFromBool(broadcast_sent));
 
     perf.elapsed(.tlb_send_cycles, send_start);
     if (comptime ForkProfile.enabled) ForkProfile.interval(.send, send_start, ForkProfile.stamp());
@@ -1866,6 +2065,7 @@ fn shootdownRequest(target_cr3: u64, requested_range: TlbRange, flush_caches: bo
     defer if (comptime ForkProfile.enabled) ForkProfile.interval(.ack, ack_start, ForkProfile.stamp());
     defer perf.elapsed(.tlb_ack_wait_cycles, ack_start);
     cpu_slot = 0;
+    var freeze_ack_wait = cache_diag.Wait{};
     while (cpu_slot < targets.capacity) : (cpu_slot += 1) {
         const targeted = targets.contains(cpu_slot);
         if (!targeted or cpu_slot == current_cpu) continue;
@@ -1881,8 +2081,10 @@ fn shootdownRequest(target_cr3: u64, requested_range: TlbRange, flush_caches: bo
                 if (comptime ForkProfile.enabled) ForkProfile.add(.retries, 1);
             }
             asm volatile ("sti; pause; cli" ::: .{ .memory = true });
+            freeze_ack_wait.poll("shootdown-ack-wait", cpu_slot, generation, @atomicLoad(u64, &mailboxes[cpu_slot].ack, .acquire));
         }
     }
+    if (flush_caches or retire_size != 0) cache_diag.note("shootdown-acked", target_cr3, targets.count(), 0);
 }
 
 /// Complete a process-private memory-barrier rendezvous on every online CPU.

@@ -420,7 +420,7 @@ int seed0_load_elf_process(
         PACHA_FD_RIGHT_SPAWN |
         PACHA_FD_RIGHT_MAP_INTO |
         PACHA_FD_RIGHT_SET_CONTEXT;
-    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count);
+    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count, NULL);
     if (process_fd < 16) {
         fprintf(stderr, "[seed0boot] next-stage: process_create failed status=%ld\n", process_fd);
         return -7;

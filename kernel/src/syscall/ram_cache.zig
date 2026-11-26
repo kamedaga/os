@@ -3,6 +3,7 @@ const kernel = @import("../kernel.zig");
 const vm = @import("../memory/user_vm.zig");
 const platform = @import("../arch/x86_64/platform.zig");
 const storage = @import("../memory/ram_cache_storage.zig");
+const diag = @import("../memory/ram_cache_diag.zig");
 
 var store: storage.Store = .{};
 
@@ -21,9 +22,16 @@ pub fn kernelStaticStorageEndAddr() usize {
 /// Internal entry, not a dispatched syscall. FD authority and state lock
 /// belong to the outer caller; no untrusted PFN/owner token is accepted.
 pub fn change(state: *kernel.KernelState, free_list: *kernel.FreePageList, ref: kernel.NativeVmoRef, first: usize, count: usize, mode: @import("../memory/ram_cache_transition.zig").Mode) !void {
+    diag.note("change-enter", first, count, @intFromEnum(mode));
     vm.lockAllVmTransactions();
-    defer vm.unlockAllVmTransactions();
+    diag.note("change-vm-locked", ref.index, ref.generation, 0);
+    defer {
+        vm.unlockAllVmTransactions();
+        diag.note("change-vm-unlocked", ref.index, ref.generation, 0);
+    }
+    errdefer |err| diag.note("change-error", @intFromError(err), first, count);
     try store.change(state, ref, first, count, mode, free_list, platform.kernel_cr3_value);
+    diag.note("change-store-returned", first, count, 0);
 }
 
 /// Called with KernelState held and no inner VM lock, after device DMA
@@ -34,6 +42,7 @@ pub fn drain(state: *kernel.KernelState, free_list: *kernel.FreePageList) void {
         previous_failure = .{};
         return;
     }
+    diag.note("retire-enter", state.pending_ram_cache_retirements, 0, 0);
     vm.lockAllVmTransactions();
     defer vm.unlockAllVmTransactions();
     var engine = Engine{ .state = state, .free_list = free_list };
@@ -42,6 +51,7 @@ pub fn drain(state: *kernel.KernelState, free_list: *kernel.FreePageList) void {
         @import("../kernel_log.zig").writeFmt("ram-cache: retirement retained={} first_vmo={}:{} reason={s}\n", .{ result.count, result.first.index, result.first.generation, @errorName(result.reason.?) });
     }
     previous_failure = result;
+    diag.note("retire-drained", result.count, state.pending_ram_cache_retirements, 0);
 }
 
 const Engine = struct {

@@ -13,6 +13,7 @@ int live_console_prepare(const pacha_live_root_bootstrap_t *boot,
     const struct pacha_root_device_record *devices, const pacha_fd_t *device_fds,
     uint64_t device_count, pacha_fd_t termd_fd, pacha_fd_t inputd_fd,
     struct live_console **out);
+void live_console_set_japanese_keymap(struct live_console *console, int enabled);
 const char *live_console_ctty(const struct live_console *console);
 void live_console_report_usb_boot(struct live_console *console,
     const pacha_fd_t *ready_fds, size_t ready_count);

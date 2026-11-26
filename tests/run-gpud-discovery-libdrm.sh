@@ -14,7 +14,7 @@ for profile in render primary; do
     --ro-bind "$repo/tests/gpud_discovery_libdrm.c" /tmp/test.c \
     --bind "$fixture" /tmp/out \
     /usr/bin/gcc -std=c11 -Wall -Wextra -Werror -I/usr/include/libdrm \
-    /tmp/test.c -Wl,--export-dynamic -ldrm -o /tmp/out/test
+    /tmp/test.c -Wl,--export-dynamic -ldrm -ludev -o /tmp/out/test
   bwrap --unshare-user --uid 0 --gid 0 --ro-bind "$toolchain" / \
     --ro-bind "$fixture/sys" /sys --dev /dev --ro-bind "$fixture/dev/dri" /dev/dri \
     --proc /proc --tmpfs /tmp --ro-bind "$fixture/test" /tmp/test /tmp/test "${args[@]}"

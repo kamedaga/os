@@ -13,7 +13,7 @@ static struct filed_client actor, other;
 static struct ph_fs_channel_config configured;
 static uint64_t next_id;
 static unsigned reservations, binds, releases, closes[100], mapped_control, release_step;
-static int bind_error, release_error, close_phase, reply_error;
+static int bind_error, release_error, close_phase, reply_error, acked;
 static kb2_fs_request_t incoming_request;
 static unsigned char control[4096];
 static size_t incoming_sources;
@@ -50,10 +50,15 @@ int filed_storage_owner_client_bind(struct filed_storage_owner *owner,
     assert(vmo==90 && doorbell==91 && !release_step);
     ++binds; return bind_error;
 }
-int filed_storage_owner_client_release(struct filed_storage_owner *owner,uint64_t id)
+int filed_storage_owner_client_release_begin(struct filed_storage_owner *owner,uint64_t id)
 {
     assert(owner==(void *)1234 && id==configured.channel_id && release_step==0);
     ++releases; ++release_step; return release_error;
+}
+int filed_storage_owner_client_release_poll(struct filed_storage_owner *owner,uint64_t id)
+{
+    assert(owner==(void *)1234 && id==configured.channel_id && release_step==1);
+    return acked;
 }
 int pacha_fd_get_info(pacha_fd_t fd,struct pacha_fd_info *info)
 {
@@ -86,7 +91,7 @@ int pacha_fd_close(pacha_fd_t fd)
     if(inline_dup && (fd==90 || fd==91)) return 0;
     if(fd==90 || fd==91) {
         /* Local backing cannot be released until the remote quiescence ACK. */
-        assert(release_step==(unsigned)(fd==90 ? 1 : 2));
+        assert(acked && release_step==(unsigned)(fd==90 ? 1 : 2));
         ++release_step;
         if(close_phase==(fd==90 ? 2 : 3)) return -EBUSY;
     }
@@ -163,6 +168,7 @@ int filed_storage_exec_close(filed_runtime_t *a,uint64_t b) { abort(); }
 int filed_client_create(filed_runtime_t *a,const kb2_fs_request_t *b,const uint8_t *c,size_t d,pacha_fd_t *e,uint64_t *f) { abort(); }
 int filed_client_credentials(filed_runtime_t *a,const kb2_fs_request_t *b,const uint8_t *c,size_t d) { abort(); }
 int filed_client_release(filed_runtime_t *a,struct filed_client *b) { abort(); }
+int filed_clients_reap(filed_runtime_t *a) { (void)a; return 0; }
 int filed_owner_control(filed_runtime_t *a,kb2_fs_request_t *b,const uint8_t *c,size_t d,kb2_fs_response_t *e)
 {
     if(inline_dup) {
@@ -181,7 +187,7 @@ pacha_fd_t pacha_vmo_create(uint64_t a,uint64_t b,uint32_t c) { abort(); }
 long pacha_fd_fcntl(pacha_fd_t a,uint64_t b,uint64_t c,uint64_t d) { abort(); }
 long pacha_syscall2(uint64_t a,uint64_t b,uint64_t c) { abort(); }
 int filed_exec_handle(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,const pacha_fd_t *d,uint64_t e,pacha_fd_t f,pacha_fd_t *g,pacha_fd_t *h) { abort(); }
-int filed_exec_linux_lpr_prepare_self(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,pacha_fd_t *d,pacha_fd_t *e) { abort(); }
+int filed_exec_linux_lpr_prepare_self(filed_runtime_t *a,filed_handle_id_t b,const filed_exec_path_t *c,pacha_fd_t *d,pacha_fd_t *e,uint64_t *f) { abort(); }
 #pragma GCC diagnostic pop
 
 static kb2_fs_response_t dispatch(kb2_fs_request_t *r,const pacha_fd_t *sources,size_t count)
@@ -201,7 +207,7 @@ static void setup(void)
     runtime=(filed_runtime_t){.actor=&actor,.clients=&actor,.storage=(void *)1234,
         .storage_generation=77};
     next_id=99;reservations=binds=releases=release_step=mapped_control=0;
-    bind_error=release_error=close_phase=reply_error=replied=0;
+    bind_error=release_error=close_phase=reply_error=replied=acked=0;
     memset(closes,0,sizeof(closes));
 }
 static kb2_fs_request_t reserve(uint64_t minimum)
@@ -260,6 +266,13 @@ static void test_device_route(void)
 int main(void)
 {
     pacha_fd_t sources[2]={90,91};
+    setup();
+    kb2_fs_request_t panel = {.opcode = KB2_FILESYSTEM_OP_SERVICE_BIND,
+        .mode = FILED_SERVICE_BACKLIGHT, .generation = 77, .sequence = 1};
+    pacha_fd_t panel_fd = 92;
+    assert(dispatch(&panel,&panel_fd,1).result == -EPERM);
+    runtime.actor = NULL;
+    assert(!dispatch(&panel,&panel_fd,1).result && closes[92] == 1);
     setup(); kb2_fs_request_t attach=reserve(65536);
     assert(attach.length==65536 && !dispatch(&attach,sources,2).result && binds==1);
     assert(!mapped_control && runtime.sessions->attached);
@@ -274,8 +287,15 @@ int main(void)
     BAD(mask);BAD(uid);BAD(gid);BAD(umask);BAD(capabilities);
 #undef BAD
     assert(dispatch(&detach,NULL,1).result==-EINVAL && !releases);
-    assert(!dispatch(&detach,NULL,0).result && !runtime.sessions && release_step==3);
-    assert(dispatch(&detach,NULL,0).result==-ENOENT);
+    /* The reply does not wait for storage to drain the queue. */
+    assert(!dispatch(&detach,NULL,0).result && release_step==1 && !closes[90] && !closes[91]);
+    assert(runtime.sessions->detaching && runtime.detaching_sessions==1);
+    assert(dispatch(&detach,NULL,0).result==-ENOENT && releases==1);
+    assert(dispatch(&attach,sources,2).result==-ENOENT && binds==1);
+    assert(!filed_sessions_reap_detached(&runtime) && runtime.sessions && !closes[90]);
+    acked=1;
+    assert(!filed_sessions_reap_detached(&runtime) && !runtime.sessions && release_step==3);
+    assert(!runtime.detaching_sessions && runtime.storage_generation==77);
     /* Ordinary client RPC cannot re-enter filed's VFS relay. */
     const uint32_t ops[]={KB2_FILESYSTEM_OP_OPENAT2,KB2_FILESYSTEM_OP_STATX,
         KB2_FILESYSTEM_OP_PREAD,KB2_FILESYSTEM_OP_PWRITE,KB2_FILESYSTEM_OP_CLOSE,
@@ -294,13 +314,19 @@ int main(void)
         setup();attach=reserve(0);assert(!dispatch(&attach,sources,2).result);
         if(phase==1) release_error=-EBUSY;else close_phase=phase;
         detach=detach_request();
-        assert(dispatch(&detach,NULL,0).result==-EBUSY);
+        if(phase==1) assert(dispatch(&detach,NULL,0).result==-EBUSY);
+        else {
+            assert(!dispatch(&detach,NULL,0).result && runtime.storage_generation);
+            acked=1;
+            assert(filed_sessions_reap_detached(&runtime)==-EBUSY);
+        }
         assert(!runtime.storage_generation && runtime.sessions && release_step==(unsigned)phase);
         assert(runtime.sessions->remote_released==(phase!=1));
         assert(runtime.sessions->vmo_fd==(phase<=2 ? 90 : -1));cleanup();
     }
     /* An unbound reservation also retires, without touching any queue VMO. */
     setup();(void)reserve(0);detach=detach_request();assert(!dispatch(&detach,NULL,0).result);
+    acked=1;assert(!filed_sessions_reap_detached(&runtime));
     assert(releases==1 && release_step==1 && !runtime.sessions && !mapped_control);
     test_device_route();
     setup();inline_mmap=1;
@@ -331,7 +357,7 @@ int main(void)
     assert(filed_receive(&runtime,60)==-EPIPE&&duplicate_calls==2&&runtime.leases&&closes[90]==4);
     assert(!retire_lease(&runtime,runtime.leases)&&duplicate_closes==2&&closes[90]==5);
     free(runtime.leases);runtime.leases=NULL;inline_dup=0;
-    puts("filed direct session control: no payload mapping/relay, registered binding, sandbox ACK before local close, source retention/lost reply PASS");
+    puts("filed direct session control: no payload mapping/relay, registered binding, detach reply before drain, sandbox ACK before local close, source retention/lost reply PASS");
     return 0;
 }
 
@@ -340,3 +366,10 @@ int filed_storage_snapshot_stat(filed_runtime_t *rt,uint64_t handle,filed_storag
 int filed_storage_snapshot_pread(filed_runtime_t *rt,uint64_t handle,uint64_t offset,
     void *data,size_t length,size_t *got,const filed_storage_stat_t *expected,int *valid)
 { (void)expected;*valid=0;return filed_storage_pread(rt,handle,offset,data,length,got); }
+
+
+int filed_storage_owner_bind_backlight(struct filed_storage_owner *owner, pacha_fd_t fd)
+{ (void)owner; assert(fd == 92); return 0; }
+
+int filed_storage_memory_backed(filed_runtime_t *rt,uint64_t handle)
+{ (void)rt; (void)handle; abort(); }

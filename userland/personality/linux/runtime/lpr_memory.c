@@ -1,4 +1,5 @@
 #include "lpr_memory.h"
+#include "lpr_isolation.h"
 #include "lpr_filed_internal.h"
 #include "lpr_mlock.h"
 #include "lpr_fault_diag.h"
@@ -148,8 +149,8 @@ static int init_brk(void)
     if (lpr_brk_base != 0) {
         return 0;
     }
-    const int64_t mapped = lpr_pacha_syscall6(
-        PACHAOS_SYSCALL_MMAP,
+    /* The brk heap is guest memory, never runtime-private. */
+    const int64_t mapped = lpr_guest_vm_mmap(
         0,
         0,
         LPR_BRK_RESERVE_SIZE,

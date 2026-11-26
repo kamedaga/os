@@ -11,10 +11,13 @@
 lpr_state_t lpr_state;
 static jmp_buf replacement;
 static char raw_path[64];
+static char raw_variant[] = "isolated";
+static char *raw_argv[] = {raw_path, NULL};
+static char *raw_envp[] = {"VALUE=ok", NULL};
 static char *owned_path;
 static unsigned destroyed, transaction_destroyed, installed, published;
 static unsigned local_closed, transaction_committed, closed, killed, native_exited, exec_called;
-static int failure, comm_failure;
+static int failure, comm_failure, use_prctl;
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
 lpr_boot_diagnostic_state_t lpr_boot_diagnostic_state;
 static unsigned diagnostic_calls;
@@ -29,9 +32,12 @@ void lpr_trace_process_event(const char *event, uint64_t a, uint64_t b, int64_t 
 { (void)event; (void)a; (void)b; (void)status; }
 
 int lpr_exec_values_prepare(filed_exec_path_t *exec, const char *path,
-    uint64_t argv, uint64_t envp)
+    uint64_t argv, uint64_t envp, uint64_t variant)
 {
-    assert(path == raw_path && !argv && !envp);
+    assert(path == raw_path);
+    assert(argv == (uint64_t)(uintptr_t)(use_prctl ? raw_argv : NULL));
+    assert(envp == (uint64_t)(uintptr_t)(use_prctl ? raw_envp : NULL));
+    assert(variant == (uint64_t)(uintptr_t)(use_prctl ? raw_variant : NULL));
     owned_path = malloc(strlen(path) + 1);
     assert(owned_path);
     strcpy(owned_path, path);
@@ -79,8 +85,13 @@ int lpr_supervisor_set_comm(const char *path)
 int64_t lpr_supervisor_call_token(uint32_t op, uint64_t token, pacha_fd_t fd, uint64_t *result)
 {
     assert(op == LPRS_OP_PROCESS_EXEC_COMMIT_BEGIN && token == 101 && fd == 41 && !result);
-    assert(destroyed == 1 && published == 1);
+    assert(!destroyed && published == 1);
     return failure == 4 ? -LPR_LINUX_EIO : 0;
+}
+int lpr_supervisor_set_environ(const filed_exec_path_t *exec)
+{
+    assert(exec->path == owned_path && published && !destroyed);
+    return 0;
 }
 void lpr_destroy_exec_transaction(lpr_exec_transaction_t *tx)
 { (void)tx; assert(destroyed == (unsigned)(failure != 1)); ++transaction_destroyed; }
@@ -125,9 +136,23 @@ int64_t lpr_pacha_syscall3(uint64_t nr, uint64_t process, uint64_t thread, uint6
 int64_t lpr_pacha_status_to_errno(int64_t status)
 { assert(status == 1); return -LPR_LINUX_EINVAL; }
 
-static void run(int stage, int supervisor, int name_error)
+/* An exec prctl must reach the self-exec path before the ordinary prctl RPC. */
+void lpr_signal_source_diag(const char *source, uint32_t sig, uint64_t a, uint64_t b)
+{ (void)source; (void)sig; (void)a; (void)b; abort(); }
+pacha_fd_t lpr_create_standalone_wire_page(void **page)
+{ (void)page; abort(); }
+void lpr_destroy_standalone_wire_page(pacha_fd_t fd, void *page)
+{ (void)fd; (void)page; abort(); }
+void *lpr_supervisor_payload(void *page)
+{ (void)page; abort(); }
+int64_t lpr_supervisor_call(uint32_t op, pacha_fd_t fd, void *page, uint32_t bytes,
+    pacha_fd_t transfer, uint64_t *result)
+{ (void)op; (void)fd; (void)page; (void)bytes; (void)transfer; (void)result; abort(); }
+
+static void run(int stage, int supervisor, int name_error, int prctl)
 {
     failure = stage; comm_failure = name_error;
+    use_prctl = prctl;
     destroyed = transaction_destroyed = installed = published = 0;
     local_closed = transaction_committed = closed = killed = 0;
     native_exited = exec_called = 0;
@@ -141,7 +166,10 @@ static void run(int stage, int supervisor, int name_error)
     strcpy(raw_path, "/sbin/pacha-service-runtime");
     const int replaced = setjmp(replacement);
     if (replaced == 0) {
-        int64_t status = lpr_linux_execve((uint64_t)(uintptr_t)raw_path, 0, 0);
+        const uint64_t path = (uint64_t)(uintptr_t)raw_path;
+        int64_t status = prctl ? lpr_linux_prctl(PACHA_PR_EXEC_LPR, path,
+            (uint64_t)(uintptr_t)raw_argv, (uint64_t)(uintptr_t)raw_envp,
+            (uint64_t)(uintptr_t)raw_variant) : lpr_linux_execve(path, 0, 0);
         assert(stage && status == (stage == 1 ? -LPR_LINUX_ENOMEM :
             stage == 2 ? -LPR_LINUX_ENOENT : stage == 6 ? -LPR_LINUX_EINVAL : -LPR_LINUX_EIO));
     } else assert((replaced == 1 && stage == 0) || (replaced == 2 && stage == 5));
@@ -162,16 +190,23 @@ static void run(int stage, int supervisor, int name_error)
 }
 int main(void)
 {
-    for (int stage = 0; stage <= 6; ++stage) run(stage, 1, 0);
-    run(0, 1, 1); /* Name publication remains best-effort. */
-    run(0, 0, 0); /* No supervisor still releases the arguments. */
+    assert(lpr_linux_prctl(PACHA_PR_EXEC_LPR, 0, 0, 0, 0) == -LPR_LINUX_EFAULT);
+    for (int stage = 0; stage <= 6; ++stage) {
+        run(stage, 1, 0, 0);
+        run(stage, 1, 0, 1);
+    }
+    run(0, 1, 1, 0); /* Name publication remains best-effort. */
+    run(0, 0, 0, 0); /* No supervisor still releases the arguments. */
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
     diagnostic_failure = 1;
-    for (int stage = 0; stage <= 6; ++stage) run(stage, 1, 0);
-    run(0, 1, 1);
-    run(0, 0, 0);
+    for (int stage = 0; stage <= 6; ++stage) {
+        run(stage, 1, 0, 0);
+        run(stage, 1, 0, 1);
+    }
+    run(0, 1, 1, 0);
+    run(0, 0, 0, 0);
 #endif
-    puts("exec SET_COMM: owned copied path survives publication; every success/error path frees exactly once PASS");
+    puts("execve/prctl self-exec: forwarded arguments, owned path and shared cleanup PASS");
 }
 
 #include "lpr_ipc_mock.h"

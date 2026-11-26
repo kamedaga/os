@@ -30,36 +30,61 @@ enum {
      * refer to the same process session, including after self-exec. */
     LPRS_OP_PROCESS_UNIX_SESSION = 4u,
     LPRS_OP_PROCESS_FILED_SESSION = 5u,
-    LPRS_OP_PROCESS_GET_STATE = 6u,
-    LPRS_OP_PROCESS_CREDENTIALS = 7u,
-    LPRS_OP_PROCESS_LIST = 8u,
-    LPRS_OP_PROCESS_FORK_BEGIN = 9u,
-    LPRS_OP_PROCESS_FORK_CANCEL = 10u,
-    LPRS_OP_PROCESS_FORK_PARENT_REGISTER = 11u,
-    LPRS_OP_PROCESS_FORK_CHILD_READY = 12u,
-    LPRS_OP_PROCESS_EXEC_PREPARE = 13u,
-    LPRS_OP_PROCESS_EXEC_COMMIT_BEGIN = 14u,
-    LPRS_OP_PROCESS_EXEC_COMMIT_CANCEL = 15u,
-    LPRS_OP_PROCESS_EXEC_COMMIT_DONE = 16u,
-    LPRS_OP_PROCESS_SET_COMM = 17u,
-    LPRS_OP_PROCESS_QUERY = 18u,
-    LPRS_OP_PROCESS_DIAG_ATTACH = 19u,
-    LPRS_OP_PROCESS_WAIT4 = 20u,
-    LPRS_OP_PROCESS_SETPGID = 21u,
-    LPRS_OP_PROCESS_SETSID = 22u,
-    LPRS_OP_PROCESS_GETPGID = 23u,
-    LPRS_OP_PROCESS_GETSID = 24u,
-    LPRS_OP_PROCESS_SET_PDEATHSIG = 25u,
-    LPRS_OP_PROCESS_GET_PDEATHSIG = 26u,
-    LPRS_OP_SIGNAL_KILL = 27u,
-    LPRS_OP_SIGNAL_DELIVER_TTY = 28u,
-    LPRS_OP_CWD_GET = 29u,
-    LPRS_OP_CWD_SET = 30u,
-    LPRS_OP_DIAG_DUMP = 31u,
-    LPRS_OP_DIAG_ERROR_GET = 32u,
-    LPRS_OP_SYSTEM_POWEROFF = 33u,
-    LPRS_OP_SYSTEM_REBOOT = 34u,
+    LPRS_OP_PROCESS_LIFETIME = 6u,
+    LPRS_OP_PROCESS_GET_STATE = 7u,
+    LPRS_OP_PROCESS_CREDENTIALS = 8u,
+    LPRS_OP_PROCESS_LIST = 9u,
+    LPRS_OP_CGROUP = 10u,
+    LPRS_OP_PROCESS_FORK_BEGIN = 11u,
+    LPRS_OP_PROCESS_FORK_CANCEL = 12u,
+    LPRS_OP_PROCESS_FORK_PARENT_REGISTER = 13u,
+    LPRS_OP_PROCESS_FORK_CHILD_READY = 14u,
+    LPRS_OP_PROCESS_EXEC_PREPARE = 15u,
+    LPRS_OP_PROCESS_EXEC_COMMIT_BEGIN = 16u,
+    LPRS_OP_PROCESS_EXEC_ENVIRON = 17u,
+    LPRS_OP_PROCESS_EXEC_COMMIT_CANCEL = 18u,
+    LPRS_OP_PROCESS_EXEC_COMMIT_DONE = 19u,
+    LPRS_OP_PROCESS_SET_COMM = 20u,
+    LPRS_OP_PROCESS_QUERY = 21u,
+    LPRS_OP_PROCESS_ENVIRON = 22u,
+    LPRS_OP_PROCESS_DIAG_ATTACH = 23u,
+    LPRS_OP_PROCESS_WAIT4 = 24u,
+    LPRS_OP_PROCESS_SETPGID = 25u,
+    LPRS_OP_PROCESS_SETSID = 26u,
+    LPRS_OP_PROCESS_GETPGID = 27u,
+    LPRS_OP_PROCESS_GETSID = 28u,
+    LPRS_OP_PROCESS_SET_PDEATHSIG = 29u,
+    LPRS_OP_PROCESS_GET_PDEATHSIG = 30u,
+    LPRS_OP_SIGNAL_KILL = 31u,
+    /* The caller ends as killed by a signal (a default action that
+     * terminates, or a seccomp kill): its parent's wait reports that signal.
+     * Only the supervisor holds a process FD that can kill the caller. */
+    LPRS_OP_SIGNAL_TERMINATE_SELF = 32u,
+    LPRS_OP_SIGNAL_DELIVER_TTY = 33u,
+    LPRS_OP_CWD_GET = 34u,
+    LPRS_OP_CWD_SET = 35u,
+    LPRS_OP_DIAG_DUMP = 36u,
+    LPRS_OP_DIAG_ERROR_GET = 37u,
+    LPRS_OP_SYSTEM_POWEROFF = 38u,
+    LPRS_OP_SYSTEM_REBOOT = 39u,
 };
+
+/* Linux exec's upper argument/environment allowance is 3/4 of _STK_LIM.
+ * Environment data uses a VMO, never a truncated RPC string. */
+#define LPRS_ENVIRON_MAX_BYTES (6u * 1024u * 1024u)
+typedef struct lprs_exec_environ {
+    uint64_t token;
+    uint64_t bytes;
+} lprs_exec_environ_t;
+
+typedef struct lprs_process_environ {
+    uint64_t token;
+    uint64_t pid;
+    uint64_t offset;
+    uint64_t generation; /* zero starts a snapshot; exec invalidates it */
+    uint64_t length;     /* requested capacity, then returned bytes */
+    uint8_t data[LPRS_PAYLOAD_BYTES - 40u];
+} lprs_process_environ_t;
 
 enum {
     LPRS_PROCESS_COMM_BYTES = 32u,
@@ -106,6 +131,8 @@ typedef struct lprs_diag_attach {
     uint64_t slot_count;  /* filled by the supervisor */
 } lprs_diag_attach_t;
 
+#define LPRS_PROCESS_QUERY_RESOURCES (1ull << 0)
+
 typedef struct lprs_process_query {
     uint64_t token;      /* caller */
     uint64_t pid;        /* target, supplied by the caller */
@@ -122,6 +149,11 @@ typedef struct lprs_process_query {
     uint64_t syscall_arg0;
     uint64_t syscall_arg1;
     uint64_t syscall_enter_tick;
+    /* Native measurements; resource_valid determines which fields exist.
+     * An unsupported/retired native record must not look like measured zero. */
+    uint64_t execution_ns, virtual_bytes, resident_ram_bytes, resident_device_bytes;
+    uint64_t thread_count, started_monotonic_ns, resource_valid;
+    uint32_t uid, euid, suid, gid, egid, sgid;
     char comm[LPRS_PROCESS_COMM_BYTES];
     char cmdline[LPRS_PROCESS_CMDLINE_BYTES];
     char cwd[LPRS_CWD_BYTES];
@@ -130,6 +162,11 @@ typedef struct lprs_process_query {
 typedef struct lprs_token_request {
     uint64_t token;
 } lprs_token_request_t;
+
+typedef struct lprs_process_lifetime_request {
+    uint64_t token;
+    uint64_t pid;
+} lprs_process_lifetime_request_t;
 
 /* Linux compatibility attributes, not native capability authority. Only the
  * supervisor owns these values; state requests never change them. */
@@ -242,7 +279,13 @@ typedef struct lprs_kill {
     uint64_t delivered;
 } lprs_kill_t;
 
+typedef struct lprs_terminate {
+    uint64_t token;
+    uint64_t signal;
+} lprs_terminate_t;
+
 typedef struct lprs_tty_signal {
+    uint64_t pid;
     uint64_t pgrp;
     uint64_t signal;
     uint64_t delivered;
@@ -267,14 +310,37 @@ _Static_assert(sizeof(lprs_wait4_t) == 48, "lprs_wait4 size");
 _Static_assert(sizeof(lprs_pid_op_t) == 32, "lprs_pid_op size");
 _Static_assert(sizeof(lprs_pdeathsig_t) == 24, "lprs_pdeathsig size");
 _Static_assert(sizeof(lprs_kill_t) == 32, "lprs_kill size");
-_Static_assert(sizeof(lprs_tty_signal_t) == 24, "lprs_tty_signal size");
+_Static_assert(sizeof(lprs_terminate_t) == 16, "lprs_terminate size");
+_Static_assert(sizeof(lprs_tty_signal_t) == 32, "lprs_tty_signal size");
 _Static_assert(sizeof(lprs_cwd_t) == 496, "lprs_cwd size");
 _Static_assert(sizeof(lprs_process_state_t) <= LPRS_PAYLOAD_BYTES,
     "lprs_process_state fits payload");
 _Static_assert(sizeof(lprs_process_set_comm_t) == 296, "lprs_process_set_comm size");
-_Static_assert(sizeof(lprs_process_query_t) == 872, "lprs_process_query size");
+_Static_assert(sizeof(lprs_process_query_t) == 952, "lprs_process_query size");
 _Static_assert(sizeof(lprs_process_query_t) <= LPRS_PAYLOAD_BYTES,
     "lprs_process_query fits payload");
 _Static_assert(sizeof(lprs_diag_slot_t) == LPRS_DIAG_SLOT_BYTES,
     "lprs_diag_slot is one cache line");
 _Static_assert(sizeof(lprs_diag_attach_t) == 24, "lprs_diag_attach size");
+
+/* One serialized owner for hierarchy and process membership. IDs identify
+ * objects, not authority: the authenticated process channel supplies identity. */
+enum {
+    LPRS_CGROUP_LOOKUP, LPRS_CGROUP_MKDIR, LPRS_CGROUP_RMDIR,
+    LPRS_CGROUP_STAT, LPRS_CGROUP_READ, LPRS_CGROUP_WRITE,
+    LPRS_CGROUP_LIST, LPRS_CGROUP_PATH, LPRS_CGROUP_MOUNT,
+    LPRS_CGROUP_MOUNTED,
+};
+enum {
+    LPRS_CGROUP_DIRECTORY, LPRS_CGROUP_PROCS, LPRS_CGROUP_EVENTS,
+    LPRS_CGROUP_CONTROLLERS, LPRS_CGROUP_SUBTREE_CONTROL, LPRS_CGROUP_TYPE,
+    LPRS_CGROUP_KIND_COUNT,
+};
+typedef struct lprs_cgroup_request {
+    uint64_t token;
+    uint32_t action, kind;
+    uint64_t id, offset, length, sequence, pid, mode;
+    uint8_t data[LPRS_PAYLOAD_BYTES - 64u];
+} lprs_cgroup_request_t;
+_Static_assert(sizeof(lprs_cgroup_request_t) == LPRS_PAYLOAD_BYTES,
+    "cgroup request occupies one service payload");

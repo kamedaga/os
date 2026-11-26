@@ -334,12 +334,52 @@ void lpr_signal_thread_state_release_current(void)
         slot->state.native_pending_hint_active = 0;
     }
     lpr_linux_fault_runtime_destroy();
-    lpr_memset(&slot->state, 0, sizeof(slot->state));
-    __atomic_store_n(&slot->tid, 0u, __ATOMIC_RELEASE);
+    /* Clears the state and frees the slot under the seccomp lock, so a
+     * TSYNC never gives a chain to a slot between those two steps. */
+    lpr_seccomp_thread_retire(&slot->state, &slot->tid);
+}
+
+void lpr_signal_thread_for_each(
+    void (*visit)(lpr_signal_thread_state_t *state, uint32_t tid, void *context),
+    void *context)
+{
+    for (unsigned i = 0; i < LPR_SIGNAL_THREAD_SLOT_COUNT; ++i) {
+        lpr_signal_thread_slot_t *slot = &lpr_state.signal.threads[i];
+        const uint32_t tid = __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE);
+        if (tid != 0) visit(&slot->state, tid, context);
+    }
+    for (lpr_signal_thread_chunk_t *chunk = __atomic_load_n(
+             &lpr_state.signal.overflow_head, __ATOMIC_ACQUIRE);
+         chunk != 0;
+         chunk = __atomic_load_n(&chunk->next, __ATOMIC_ACQUIRE))
+    {
+        for (unsigned i = 0; i < LPR_SIGNAL_THREAD_CHUNK_SLOT_COUNT; ++i) {
+            lpr_signal_thread_slot_t *slot = &chunk->slots[i];
+            const uint32_t tid = __atomic_load_n(&slot->tid, __ATOMIC_ACQUIRE);
+            if (tid != 0) visit(&slot->state, tid, context);
+        }
+    }
+}
+
+/* The forking thread's slot, recorded in the parent just before the native
+ * copy. The child's thread has another native TID (the kernel's thread
+ * index), so a lookup by TID cannot name the copy of that slot; its seccomp
+ * state, which fork must keep, is taken from here. */
+static lpr_signal_thread_state_t *lpr_fork_parent_signal_state;
+
+void lpr_signal_thread_state_fork_prepare(void)
+{
+    lpr_fork_parent_signal_state = lpr_signal_thread_state_current();
 }
 
 void lpr_signal_thread_state_after_fork_child(void)
 {
+    lpr_signal_thread_state_t *parent = lpr_fork_parent_signal_state;
+    if (parent == 0) lpr_signal_thread_state_exhausted();
+    lpr_fork_parent_signal_state = 0;
+    lpr_seccomp_after_fork_child(parent);
+    const uint32_t seccomp_mode = parent->seccomp_mode;
+    const struct lpr_seccomp_filter *seccomp_filter = parent->seccomp_filter;
     lpr_signal_thread_state_t inherited;
     lpr_memcpy(
         &inherited,
@@ -400,6 +440,10 @@ void lpr_signal_thread_state_after_fork_child(void)
     current->sigwait_deadline_ns = 0;
     current->sigwait_deadline_finite = 0;
     current->dispatching = 0;
+    /* The chain the forking thread held its reference to (kept above). */
+    current->seccomp_mode = seccomp_mode;
+    current->seccomp_filter = seccomp_filter;
+    current->seccomp_exiting = 0;
     const struct lpr_linux_user_frame *frame = lpr_current_linux_user_frame();
     if (frame != 0) {
         ((struct lpr_linux_user_frame *)frame)->runtime_signal_state =

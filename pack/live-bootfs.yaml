@@ -39,7 +39,8 @@ files:
   /lib/libbrotlidec.so.1: live_curl_libbrotlidec
   /lib/libbrotlicommon.so.1: live_curl_libbrotlicommon
   /lib/libunistring.so.5: live_curl_libunistring
-  /lib/pacha/lpr-linux-x86_64.so: linux_lpr_runtime
+  /lib/pacha/lpr/default.so: linux_lpr_runtime
+  /lib/pacha/lpr/isolated.so: linux_lpr_runtime_isolated
   /sbin/filed.elf: filed
   /sbin/lpr_supervisor.elf: lpr_supervisor
   /sbin/seed0root.elf: seed0root

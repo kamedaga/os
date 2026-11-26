@@ -3,6 +3,7 @@
 #include "syscall.h"
 #include "native_fd_capacity.h"
 #include "emfile_diag.h"
+#include "../lpr_isolation.h"
 #include <pacha/status.h>
 
 
@@ -79,12 +80,29 @@ int64_t lpr_pacha_syscall1(uint64_t nr, uint64_t a0)
 }
 int64_t lpr_pacha_syscall2(uint64_t nr, uint64_t a0, uint64_t a1)
 {
+#if LPR_ISOLATION_ENABLED
+    /* Runtime-private memory goes back to the window's reservation. */
+    if (nr == PACHAOS_SYSCALL_MUNMAP && lpr_isolation_in_window(a0, a1))
+        return lpr_isolation_private_unmap(a0, a1);
+#endif
     if (nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY) return lpr_emfile_native_result(nr, pacha_poll_registers(nr, a0, a1, 0, 0));
     lpr_native_fd_prepare(nr, a1);
     return lpr_emfile_native_result(nr, pacha_native_syscall_retry6(nr, a0, a1, 0, 0, 0, 0).status);
 }
+#if LPR_ISOLATION_ENABLED
+static int64_t lpr_isolation_native_mprotect(uint64_t address, uint64_t size, uint64_t prot)
+{
+    return pacha_native_syscall_retry6(PACHAOS_SYSCALL_MPROTECT, address, size, prot, 0, 0, 0).status;
+}
+#endif
 int64_t lpr_pacha_syscall3(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
 {
+#if LPR_ISOLATION_ENABLED
+    /* The runtime never makes its own memory executable: this is guest
+     * memory, and execution is granted only by the isolation policy. */
+    if (nr == PACHAOS_SYSCALL_MPROTECT && (a2 & PACHAOS_PROT_EXEC))
+        return lpr_isolation_exec_protect(a0, a1, a2, lpr_isolation_native_mprotect);
+#endif
     if (nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY) return lpr_emfile_native_result(nr, pacha_poll_registers(nr, a0, a1, a2, 0));
     lpr_native_fd_prepare(nr, a1);
     return lpr_emfile_native_result(nr, pacha_native_syscall_retry6(nr, a0, a1, a2, 0, 0, 0).status);
@@ -103,6 +121,17 @@ int64_t lpr_pacha_syscall5(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, u
 }
 int64_t lpr_pacha_syscall6(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
 {
+#if LPR_ISOLATION_ENABLED
+    /* These wrappers serve the runtime itself: an unplaced mapping is
+     * runtime-private and goes into the window with the runtime's key.
+     * Guest-visible memory uses lpr_guest_vm_* instead. */
+    if (nr == PACHAOS_SYSCALL_MMAP && a1 == 0)
+        return lpr_isolation_private_map(a0, a2, a3, a4, a5);
+    /* A placed mapping is guest memory (window pieces are placed by
+     * lpr_isolation.c itself, not through here). */
+    if (nr == PACHAOS_SYSCALL_MMAP)
+        return lpr_guest_vm_mmap(a0, a1, a2, a3, a4, a5);
+#endif
     if (nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY) return lpr_emfile_native_result(nr, pacha_poll_registers(nr, a0, a1, a2, a3));
     lpr_native_fd_prepare(nr, a1);
     return lpr_emfile_native_result(nr, pacha_native_syscall_retry6(nr, a0, a1, a2, a3, a4, a5).status);

@@ -38,9 +38,12 @@ set(NETD_SOURCES
   ${CMAKE_CURRENT_SOURCE_DIR}/src/kobox2_package.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/kobox2_nic.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_files.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_bus.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_control.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/dhcp.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/libuinet_backend.c
+  ${REPO_ROOT}/userland/gpud/discovery_filed.c
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/link_namespace.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/link.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/mbedtls_compat.c
   ${CMAKE_CURRENT_SOURCE_DIR}/src/metrics.c

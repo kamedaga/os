@@ -41,7 +41,20 @@ pub const syscall_process_last: u64 = syscall_process_memory_barrier;
 pub const syscall_process_count: u64 = syscall_process_last - syscall_process_first + 1;
 
 pub const process_flag_none: u64 = 0;
-pub const process_known_flags_mask: u64 = process_flag_none;
+// The new process accepts a SYSCALL only while the executing thread's PKRU
+// satisfies `(pkru & mask) == value`. R9 carries the gate word (mask in bits
+// 0..31, value in bits 32..63); without this flag R9 must be zero. The gate is
+// fixed at creation because no thread of the target can race it then, and no
+// operation clears or weakens it later: PROCESS_CLONE copies it to the child
+// and PROCESS_EXEC_FROM only keeps it or adds one to an ungated process.
+// A denied SYSCALL is not dispatched and has no effect: it returns
+// syscall_err_invalid to the caller. The kernel only checks PKRU; which
+// values a personality uses for its trusted and guest domains is that
+// personality's policy.
+pub const process_flag_syscall_pkru_gate: u64 = 1 << 0;
+pub const process_known_flags_mask: u64 = process_flag_syscall_pkru_gate;
+pub const process_pkru_gate_mask_shift: u6 = 0;
+pub const process_pkru_gate_value_shift: u6 = 32;
 
 pub const process_clone_flag_none: u64 = 0;
 pub const process_clone_flag_current_thread: u64 = 1 << 0;
@@ -162,6 +175,15 @@ pub const signal_timer_state_remaining_ticks_offset: u64 = 8;
 pub const signal_timer_state_interval_ticks_offset: u64 = 16;
 pub const signal_timer_state_size: u64 = 24;
 pub const signal_frame_magic: u64 = 0x5041_4348_4153_4947;
+// Header: magic u64, size u32, signo u32, pkru u64, xstate_features u64.
+// pkru is part of the interrupted architectural state like the GPRs and
+// XState: RETURN restores it, so a handler's PKRU never leaks into the
+// interrupted context. For DELIVER_PENDING_FRAME it is the issuing thread's
+// PKRU; the receiver decides whether that value is right for its GPRs.
+pub const signal_frame_size_offset: u64 = 8;
+pub const signal_frame_signo_offset: u64 = 12;
+pub const signal_frame_pkru_offset: u64 = 16;
+pub const signal_frame_xstate_features_offset: u64 = 24;
 pub const signal_frame_header_size: u64 = 32;
 pub const signal_frame_context_offset: u64 = signal_frame_header_size;
 pub const signal_xstate_feature_mask: u64 = 0x7;
@@ -173,6 +195,7 @@ pub const signal_frame_size: u64 = signal_frame_xstate_offset + signal_xstate_si
 // error_code preserves CPU bits plus the report-only software reason mask.
 // Extract the original CPU code with `error_code & ~fault_error_software_mask`.
 pub const fault_frame_size: u64 = signal_frame_size + 3 * 8;
+// Fault-frame vectors are CPU exceptions (0..31).
 // A permitted access hit unavailable borrowed backing. Personality-specific
 // consequences (e.g. SIGBUS for a file mapping) belong to the receiving task.
 pub const fault_error_backing_unavailable: u64 = 1 << 63;
@@ -189,8 +212,29 @@ pub const process_map_flag_anonymous: u64 = 1 << 2;
 // Failure-atomic replacement at an explicit address. Not valid with ANYWHERE
 // or PROCESS_MAP_BATCH. Source authority remains in the calling process.
 pub const process_map_flag_replace: u64 = 1 << 3;
-pub const process_map_known_flags_mask: u64 = process_map_flag_private | process_map_flag_shared | process_map_flag_anonymous | process_map_flag_replace;
+// Protection key of the new mapping (PROCESS_MAP and PROCESS_MAP_BATCH).
+// A pkey is an attribute of a mapping, fixed when it is created: MPROTECT
+// cannot change it, so only the mapper can choose it. The local MMAP already
+// takes it in bits 8..11 of its flags; PROCESS_MAP uses the same bits so that
+// the builder of another process's address space (e.g. a personality that
+// keeps its runtime under one key) can tag the mappings it installs, including
+// the VA 0 page that only PROCESS_MAP can create. This grants nothing: the
+// caller already holds MAP_INTO on the target, and a key restricts the target
+// only while the target's own PKRU closes it. Without CR4.PKE the PTE bits
+// are ignored by the CPU, as for MMAP; a personality that depends on the key
+// relies on PROCESS_CREATE refusing its PKRU gate without PKU.
+pub const process_map_pkey_shift: u6 = 8;
+pub const process_map_pkey_mask: u64 = 0xF << process_map_pkey_shift;
+pub const process_map_known_flags_mask: u64 = process_map_flag_private | process_map_flag_shared | process_map_flag_anonymous | process_map_flag_replace | process_map_pkey_mask;
 pub const process_map_offset_low_bits: u64 = 0xfff;
+comptime {
+    // The flags share R9 with the page-aligned VMO offset.
+    if ((process_map_known_flags_mask & ~process_map_offset_low_bits) != 0)
+        @compileError("process map flags must fit below the VMO offset");
+    const vm_abi = @import("vm_abi.zig");
+    if (process_map_pkey_shift != vm_abi.mmap_pkey_shift or process_map_pkey_mask != vm_abi.mmap_pkey_mask)
+        @compileError("process map pkey bits must match MMAP");
+}
 pub const process_map_anywhere_va: u64 = 0xffff_ffff_ffff_ffff;
 pub const process_map_batch_max_entries: u64 = 32;
 pub const process_map_batch_entry_vmo_fd_offset: u64 = 0;

@@ -30,6 +30,11 @@ struct ph_pci {
     struct ph_pci_config config;
     struct pacha_capsule_bar_info bars[KOBOX_PCI_MEMORY_WINDOWS];
     uint64_t native_device;
+    /* Linux probes BAR sizes by writing all ones. Keep those probe latches
+     * local: the native address belongs to the resource capability. */
+    uint32_t bar_value[KOBOX_PCI_MEMORY_WINDOWS];
+    uint32_t bar_mask[KOBOX_PCI_MEMORY_WINDOWS];
+    uint8_t sizing_bars;
     uint8_t hidden_io_bars;
     bool legacy_vga_io;
     unsigned int admitted;

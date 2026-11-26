@@ -117,7 +117,7 @@ const setVmoBackingPageStorePaddr = types.setVmoBackingPageStorePaddr;
 const freeVmoBackingPageStore = types.freeVmoBackingPageStore;
 const resetVmoBackingPageStore = types.resetVmoBackingPageStore;
 pub fn kernelStaticStorageEndAddr() usize {
-    return @max(@import("ipc.zig").channelDiagnosticStaticEndAddr(), @max(types.kernelStaticStorageEndAddr(), @max(@intFromPtr(&object_full_reports) + @sizeOf(usize), @intFromPtr(&fd_full_reports) + @sizeOf(usize))));
+    return @max(@import("vm_reset.zig").staticEnd(), @max(@import("ipc.zig").channelDiagnosticStaticEndAddr(), @max(types.kernelStaticStorageEndAddr(), @max(@intFromPtr(&object_full_reports) + @sizeOf(usize), @intFromPtr(&fd_full_reports) + @sizeOf(usize)))));
 }
 const runtimeStorageBytes = types.runtimeStorageBytes;
 const initRuntimeStorage = types.initRuntimeStorage;
@@ -431,6 +431,8 @@ pub fn resetKernelObjectTable(self: anytype) void {
 }
 
 pub fn resetNativeVmoTable(self: anytype) void {
+    @import("vm_reset.zig").assertQueuesEmpty();
+    if (self.native_vmos.live != 0) @panic("VMO reset requires finalized view/anchor resources");
     self.native_vmos.deinit();
     self.next_native_vmo_scan = 0;
 }
@@ -768,6 +770,57 @@ pub fn eventWriteCounter(self: anytype, owner: PrincipalId, fd: Fd, value: u64) 
     view.payload.* = .{ .event = next };
 }
 
+const EventFdLocation = struct { process: u32, fd: Fd };
+pub const EventFdPair = [2]EventFdLocation;
+
+fn eventFdReader(entry: *const FdEntry) bool {
+    return entry.rights.read and (entry.rights.wait or entry.rights.poll);
+}
+
+fn pairedEventOwners(self: anytype, object: KernelObjectRef, out: []PrincipalId) usize {
+    const hint = &self.event_fd_hints[object.index % self.event_fd_hints.len];
+    var count: usize = 0;
+    // These are weak slot coordinates in process/FD order. K keeps both
+    // validations live until publication. Two distinct current entries exhaust
+    // the object's two references, even after FD reuse or a hash collision.
+    if (hint.*) |pair| hit: {
+        var eligible: [2]?PrincipalId = .{ null, null };
+        for (pair, 0..) |loc, i| {
+            const desc = self.processDescriptorSlotConst(loc.process) orelse break :hit;
+            if (!desc.active) break :hit;
+            const table = self.fdTableForProcessIndexConst(loc.process) orelse break :hit;
+            const entry = table.at(table.index(loc.fd) orelse break :hit);
+            if (!std.meta.eql(entry.object, object)) break :hit;
+            if (eventFdReader(entry)) eligible[i] = desc.principal;
+        }
+        for (eligible) |id| if (id) |principal| {
+            @TypeOf(self.*).appendUniquePrincipal(out, &count, principal);
+        };
+        return count;
+    }
+
+    var pair: EventFdPair = undefined;
+    var found: usize = 0;
+    for (0..self.process_capacity) |process| {
+        const desc = self.processDescriptorSlotConst(process) orelse continue;
+        if (!desc.active) continue;
+        const table = self.fdTableForProcessIndexConst(process) orelse continue;
+        for (0..table.capacity) |fd| {
+            const entry = table.at(fd);
+            if (!std.meta.eql(entry.object, object)) continue;
+            if (eventFdReader(entry)) @TypeOf(self.*).appendUniquePrincipal(out, &count, desc.principal);
+            pair[found] = .{ .process = @intCast(process), .fd = @intCast(fd) };
+            found += 1;
+            if (found == pair.len) {
+                hint.* = pair;
+                return count;
+            }
+        }
+    }
+    // An unpublished reference can also account for the second reference.
+    return count;
+}
+
 pub fn eventWakeOwnersForFd(
     self: anytype,
     owner: PrincipalId,
@@ -778,6 +831,14 @@ pub fn eventWakeOwnersForFd(
     const slot = self.kernelObjectSlotConst(source.object) orelse return KernelError.InvalidState;
     if (slot.kind != .event) return KernelError.InvalidState;
     var count: usize = 0;
+    // K keeps the source entry and its reference stable. Each published FD
+    // owns a reference, so a sole reference rules out aliases in other tables.
+    if (slot.ref_count == 1) {
+        if (eventFdReader(source) and self.isActiveProcess(owner))
+            @TypeOf(self.*).appendUniquePrincipal(out, &count, owner);
+        return count;
+    }
+    if (slot.ref_count == 2) return pairedEventOwners(self, source.object, out);
     var process_index: usize = 0;
     while (process_index < self.process_capacity) : (process_index += 1) {
         const desc = self.processDescriptorSlotConst(process_index) orelse continue;
@@ -862,6 +923,19 @@ pub fn setTimerFd(
     view.payload.* = .{ .timer = timer };
 }
 
+// K pins the handle and its generation. E protects both queues, the
+// notification latch and the peer reference count across this observation.
+fn channelPollEvents(channel: anytype, side: usize, readable: bool, writable: bool) u64 {
+    const abi = @import("kernel_abi_root").fd_abi;
+    @constCast(&channel.exclusion).assertHeld();
+    var events: u64 = if (channel.ref_count == 1) abi.event_hangup else 0;
+    if (readable and (!channel.queues[side].isEmpty() or channel.notify_pending[side]))
+        events |= abi.event_readable;
+    if (writable and !channel.queues[1 - side].isFull())
+        events |= abi.event_writable;
+    return events;
+}
+
 pub fn fdIpcReadable(self: anytype, payload: *const KernelObjectPayload) bool {
     const exclusion = @import("ipc.zig").exclusionForPayload(self, payload) orelse return false;
     var endpoint_guard = exclusion.acquire();
@@ -874,10 +948,7 @@ pub fn fdIpcReadable(self: anytype, payload: *const KernelObjectPayload) bool {
         .channel => |handle| blk: {
             if (handle.side > 1) break :blk false;
             const channel = self.ipcChannelSlotConst(handle.channel) orelse break :blk false;
-            // A latched notification must end WAIT_MANY like a message does:
-            // multi-threaded clients and the owner wait on many doorbells there.
-            break :blk !channel.queues[@as(usize, handle.side)].isEmpty() or
-                channel.notify_pending[@as(usize, handle.side)];
+            break :blk channelPollEvents(channel, handle.side, true, false) & @import("kernel_abi_root").fd_abi.event_readable != 0;
         },
         .reply => false,
         else => false,
@@ -896,7 +967,7 @@ pub fn fdIpcWritable(self: anytype, payload: *const KernelObjectPayload) bool {
         .channel => |handle| blk: {
             if (handle.side > 1) break :blk false;
             const channel = self.ipcChannelSlotConst(handle.channel) orelse break :blk false;
-            break :blk !channel.queues[1 - @as(usize, handle.side)].isFull();
+            break :blk channelPollEvents(channel, handle.side, false, true) & @import("kernel_abi_root").fd_abi.event_writable != 0;
         },
         .reply => |reply_ref| blk: {
             const reply = self.ipcReplySlotConst(reply_ref) orelse break :blk false;
@@ -910,19 +981,30 @@ pub fn fdPollEvents(self: anytype, owner: PrincipalId, fd: Fd, requested: u64, n
     return self.fdPollEventsWithWriteMin(owner, fd, requested, now_ns, 0);
 }
 
-pub fn fdPollEventsWithWriteMin(self: anytype, owner: PrincipalId, fd: Fd, requested: u64, now_ns: u64, min_write_bytes: u64) ?u64 {
+pub fn fdPollEventsWithWriteMin(self: anytype, owner: PrincipalId, fd: Fd, requested: u64, now_ns: anytype, min_write_bytes: u64) ?u64 {
     const entry = self.fdEntryConst(owner, fd) orelse return null;
     if (!entry.rights.poll) return null;
     const slot = self.kernelObjectSlotConst(entry.object) orelse return null;
+    if (slot.payload == .channel) {
+        const abi = @import("kernel_abi_root").fd_abi;
+        const handle = slot.payload.channel;
+        if (handle.side > 1) return null;
+        const channel = self.ipcChannelSlotConst(handle.channel) orelse return null;
+        var guard = @constCast(channel).exclusion.acquire();
+        defer guard.end();
+        return channelPollEvents(channel, handle.side,
+            requested & abi.event_readable != 0 and entry.rights.recv,
+            requested & abi.event_writable != 0 and (entry.rights.send or entry.rights.call));
+    }
     var ready: u64 = 0;
     if ((requested & @import("kernel_abi_root").fd_abi.event_readable) != 0) {
         const readable = switch (slot.payload) {
-            .endpoint, .channel, .reply => entry.rights.recv and self.fdIpcReadable(&slot.payload),
+            .endpoint, .reply => entry.rights.recv and self.fdIpcReadable(&slot.payload),
             .process => |process| process.state.isTerminal(),
             .thread => |thread| thread.state.isTerminal(),
             .event => |counter| entry.rights.read and counter != 0,
             .irq => self.irqPublishedEventPending(entry.object) orelse false,
-            .timer => |timer| @TypeOf(self.*).timerDueCount(timer, now_ns) != 0,
+            .timer => |timer| @TypeOf(self.*).timerDueCount(timer, if (comptime @typeInfo(@TypeOf(now_ns)) == .pointer) now_ns.read() else now_ns) != 0,
             .serial => false,
             .pipe => |endpoint| blk: {
                 const pipe = self.pipeSlotConst(endpoint.pipe) orelse break :blk false;
@@ -934,7 +1016,7 @@ pub fn fdPollEventsWithWriteMin(self: anytype, owner: PrincipalId, fd: Fd, reque
     }
     if ((requested & @import("kernel_abi_root").fd_abi.event_writable) != 0) {
         const writable = switch (slot.payload) {
-            .endpoint, .channel, .reply => (entry.rights.send or entry.rights.call) and
+            .endpoint, .reply => (entry.rights.send or entry.rights.call) and
                 self.fdIpcWritable(&slot.payload),
             .event => entry.rights.write,
             .serial => entry.rights.write,
@@ -949,13 +1031,6 @@ pub fn fdPollEventsWithWriteMin(self: anytype, owner: PrincipalId, fd: Fd, reque
     switch (slot.payload) {
         .irq => |irq| {
             if (irq.retired) ready |= @import("kernel_abi_root").fd_abi.event_hangup;
-        },
-        .channel => |handle| {
-            if (handle.side > 1) return null;
-            const channel = self.ipcChannelSlotConst(handle.channel) orelse return null;
-            var peer_guard = @constCast(channel).exclusion.acquire();
-            defer peer_guard.end();
-            if (channel.ref_count == 1) ready |= @import("kernel_abi_root").fd_abi.event_hangup;
         },
         .pipe => |endpoint| {
             const pipe = self.pipeSlotConst(endpoint.pipe) orelse return null;
@@ -1036,6 +1111,7 @@ pub fn irqKindMatchesInterrupt(kind: u8, irq_entry: u32, entry: u32) bool {
     if (kind == @intFromEnum(CapsuleIrqKind.auto)) {
         return irq_entry == 0 or irq_entry == entry;
     }
+    if (kind == @intFromEnum(CapsuleIrqKind.intx)) return entry == 0 and irq_entry == 0;
     if (kind == @intFromEnum(CapsuleIrqKind.msi) or
         kind == @intFromEnum(CapsuleIrqKind.msix))
     {

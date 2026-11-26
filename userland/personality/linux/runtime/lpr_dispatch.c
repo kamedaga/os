@@ -1,10 +1,11 @@
-#include "lpr_futex_wake.h"
+#include "lpr_isolation.h"
 #include "lpr_clock.h"
 #include "lpr_linux_syscall.h"
 #include "lpr_filed_internal.h"
 #include "lpr_memory.h"
 #include "lpr_fault_diag.h"
 #include "lpr_mlock.h"
+#include "lpr_mincore.h"
 #include "lpr_random.h"
 #include "lpr_socket.h"
 #include <unixd/profile.h>
@@ -70,7 +71,7 @@ const struct lpr_linux_user_frame *lpr_current_linux_user_frame(void)
     return lpr_frame_anchor_find(cursor);
 }
 
-static void lpr_linux_rlimits_init(void)
+void lpr_linux_rlimits_init(void)
 {
     if (lpr_linux_rlimits_initialized) {
         return;
@@ -275,6 +276,7 @@ static lpr_trace_syscall_metric_t lpr_trace_syscall_metrics[] = {
     { .nr = LPR_LINUX_SYS_SOCKET },
     { .nr = LPR_LINUX_SYS_CONNECT },
     { .nr = LPR_LINUX_SYS_ACCEPT },
+    { .nr = LPR_LINUX_SYS_ACCEPT4 },
     { .nr = LPR_LINUX_SYS_SENDTO },
     { .nr = LPR_LINUX_SYS_RECVFROM },
     { .nr = LPR_LINUX_SYS_SENDMSG },
@@ -2675,15 +2677,33 @@ static int64_t lpr_sys_lstat(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 static int64_t lpr_sys_lseek(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_linux_lseek(a0, a1, a2); }
 static int64_t lpr_sys_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
     uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) {
-    if (!(a3&LPR_LINUX_MAP_FIXED)) return lpr_linux_mmap(a0,a1,a2,a3,a4,a5,wait_not_ready);
+    lpr_linux_rlimits_init();
     const int64_t status=lpr_mlock_vm_begin();
     if (status) return status;
-    const int64_t result=lpr_linux_mmap(a0,a1,a2,a3,a4,a5,wait_not_ready);
-    if (result>=0) lpr_mlock_forget((uint64_t)result,a1);
+    int64_t result=lpr_mlock_admit_mapping(a3&LPR_LINUX_MAP_FIXED ? a0 : 0,
+        a1,lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur);
+    if (!result) result=lpr_linux_mmap(a0,a1,a2,a3,a4,a5,wait_not_ready);
+    if (result>=4096) {
+        if (a3&LPR_LINUX_MAP_FIXED) lpr_mlock_forget((uint64_t)result,a1);
+        const int64_t locked=lpr_mlock_finish_mapping(result,a1,a2);
+        if (locked) {
+            if (lpr_drm_native_munmap(result,a1)) {
+                (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_PROCESS_EXIT,127);
+                __builtin_trap();
+            }
+            result=locked;
+        }
+    }
     lpr_mlock_vm_end();
     return result;
 }
 static int64_t lpr_sys_mremap(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a5; return lpr_linux_mremap(a0, a1, a2, a3, a4); }
+static int64_t lpr_sys_mincore(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a3; (void)a4; (void)a5;
+    return lpr_linux_mincore(a0, a1, a2);
+}
 static int64_t lpr_sys_madvise(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
 {
     (void)a3; (void)a4; (void)a5;
@@ -2739,8 +2759,17 @@ static int64_t lpr_sys_mprotect(
     const uint64_t length = (a1 + 4095u) & ~4095ull;
     if (a0 > UINT64_MAX - length) return -LPR_LINUX_EINVAL;
     if (length == 0) return 0;
+#if LPR_ISOLATION_ENABLED
+    /* Granting execution scans the range after making it unwritable; no
+     * other mapping change may interleave (mmap, munmap and mremap hold it). */
+    const int64_t lock_status = lpr_mlock_vm_begin();
+    if (lock_status) return lock_status;
+#endif
     const int64_t status = lpr_mprotect_native_range(
         a0, length, lpr_linux_prot_to_pacha(a2));
+#if LPR_ISOLATION_ENABLED
+    lpr_mlock_vm_end();
+#endif
     if (status != 0) {
         lpr_trace_mmap_error(
             "mprotect",
@@ -2786,7 +2815,28 @@ static int64_t lpr_sys_munmap(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
     return result;
 }
 static int64_t lpr_sys_msync(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_dispatch_msync(a0, a1, a2); }
-static int64_t lpr_sys_brk(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_brk(a0); }
+static int64_t lpr_sys_brk(uint64_t requested, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    if (lpr_mlock_vm_begin()) return lpr_brk_current;
+    uint64_t previous = lpr_linux_brk(0);
+    uint64_t old_end = lpr_page_align_up(previous);
+    uint64_t new_end = lpr_page_align_up(requested);
+    int64_t result = previous;
+    if (requested >= lpr_brk_base && requested <= lpr_brk_limit && new_end > old_end) {
+        lpr_linux_rlimits_init();
+        if (!lpr_mlock_admit_mapping(old_end,new_end-old_end,lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur) &&
+            !lpr_mlock_finish_mapping(old_end,new_end-old_end,PACHAOS_PROT_WRITE))
+            result = lpr_linux_brk(requested);
+    } else if (requested) {
+        result = lpr_linux_brk(requested);
+        if ((uint64_t)result == requested && new_end < old_end)
+            lpr_mlock_forget(new_end,old_end-new_end);
+    }
+    lpr_mlock_vm_end();
+    return result;
+}
 static int64_t lpr_sys_rt_sigaction(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a4; (void)a5; return lpr_linux_rt_sigaction(a0, a1, a2, a3); }
 static int64_t lpr_sys_rt_sigprocmask(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a4; (void)a5; return lpr_linux_rt_sigprocmask(a0, a1, a2, a3); }
 static int64_t lpr_sys_rt_sigpending(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_rt_sigpending(a0, a1); }
@@ -2849,6 +2899,10 @@ static int64_t lpr_sys_execve(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
 static int64_t lpr_sys_exit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; lpr_linux_exit_thread(a0); }
 static int64_t lpr_sys_exit_group(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; lpr_linux_exit_group(a0); }
 static int64_t lpr_sys_wait4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a4; (void)a5; return lpr_linux_wait4(a0, a1, a2, a3, wait_not_ready); }
+static int64_t lpr_sys_pidfd_open(uint64_t pid, uint64_t flags, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready) {
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)wait_not_ready;
+    return lpr_linux_pidfd_open(pid, flags);
+}
 static int64_t lpr_sys_waitid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready) { (void)a5; return lpr_linux_waitid(a0, a1, a2, a3, a4, wait_not_ready); }
 static int64_t lpr_sys_kill(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_kill(a0, a1); }
 static int64_t lpr_sys_tkill(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_tkill(a0, a1); }
@@ -2892,6 +2946,17 @@ static int64_t lpr_sys_fchown(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
 static int64_t lpr_sys_lchown(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_linux_fchownat(LPR_LINUX_AT_FDCWD, a0, a1, a2, LPR_LINUX_AT_SYMLINK_NOFOLLOW); }
 static int64_t lpr_sys_umask(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; const uint64_t previous = lpr_linux_umask_value; lpr_linux_umask_value = a0 & 0777ull; return (int64_t)previous; }
 static int64_t lpr_sys_getrlimit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_copy_out_rlimit(a0, a1); }
+static int64_t lpr_sys_getpriority(uint64_t which, uint64_t who, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)wait_not_ready;
+    if (which > 2) return -LPR_LINUX_EINVAL;
+    if (which || (who && who != (uint64_t)lpr_linux_guest_tid()))
+        return -LPR_LINUX_ENOSYS;
+    /* Native tasks have the default nice level. The raw Linux syscall
+     * returns 20 minus nice; libc converts that to the POSIX result. */
+    return 20;
+}
 static int64_t lpr_sys_zero(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 static int64_t lpr_sys_getgroups(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_getgroups(a0, a1); }
 static int64_t lpr_sys_setgroups(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_setgroups(a0, a1); }
@@ -2907,8 +2972,8 @@ static int64_t lpr_sys_setreuid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t 
 static int64_t lpr_sys_setregid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_setregid(a0, a1); }
 static int64_t lpr_sys_setresuid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_linux_setresuid(a0, a1, a2); }
 static int64_t lpr_sys_setresgid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_linux_setresgid(a0, a1, a2); }
-static int64_t lpr_sys_capget(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_capget(a0, a1, lpr_linux_getpid(), lpr_linux_gettid()); }
-static int64_t lpr_sys_capset(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_capset(a0, a1, lpr_linux_getpid(), lpr_linux_gettid()); }
+static int64_t lpr_sys_capget(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_capget(a0, a1, lpr_linux_getpid(), lpr_linux_guest_tid()); }
+static int64_t lpr_sys_capset(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_capset(a0, a1, lpr_linux_getpid(), lpr_linux_guest_tid()); }
 static int64_t lpr_sys_getppid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_getppid(); }
 static int64_t lpr_sys_getpgrp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_getpgrp(); }
 static int64_t lpr_sys_setpgid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_setpgid(a0, a1); }
@@ -2918,8 +2983,9 @@ static int64_t lpr_sys_getsid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
 static int64_t lpr_sys_setrlimit(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_set_rlimit(a0, a1); }
 static int64_t lpr_sys_prctl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a5; return lpr_linux_prctl(a0, a1, a2, a3, a4); }
 static int64_t lpr_sys_arch_prctl(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_dispatch_arch_prctl(a0, a1); }
+static int64_t lpr_sys_mount(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a5; return lpr_cgroup_mount(a0, a1, a2, a3, a4); }
 static int64_t lpr_sys_unshare(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_unshare(a0); }
-static int64_t lpr_sys_gettid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_gettid(); }
+static int64_t lpr_sys_gettid(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_guest_tid(); }
 static int64_t lpr_sys_set_tid_address(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_set_tid_address(a0); }
 
 static int64_t lpr_futex_timeout_ticks(
@@ -3067,8 +3133,9 @@ static int64_t lpr_sys_futex(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
     if (command == LPR_LINUX_FUTEX_WAKE) {
         /* Counts overlap positive native statuses. Mixed PI/ordinary domain
          * errors use negative native statuses; translate only that half. */
-        const int64_t result = lpr_futex_wake_native(a0, a2, flags,
-            lpr_pacha_syscall2, lpr_pacha_syscall4);
+        /* Native WAKE publishes readiness without donating this thread. */
+        const int64_t result = lpr_pacha_syscall2(
+            PACHAOS_SYSCALL_FUTEX_WAKE, a0, a2);
         return result < 0 ? lpr_linux_pacha_status_to_errno(result) : result;
     }
     if (command == LPR_LINUX_FUTEX_REQUEUE) {
@@ -3274,6 +3341,22 @@ static int64_t lpr_sys_munlock(uint64_t a0,uint64_t a1,uint64_t a2,
     return lpr_linux_munlock(a0,a1);
 }
 
+static int64_t lpr_sys_mlockall(uint64_t flags,uint64_t a1,uint64_t a2,
+    uint64_t a3,uint64_t a4,uint64_t a5,unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
+    lpr_linux_rlimits_init();
+    return lpr_linux_mlockall(flags,lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur,
+        lpr_page_align_up(lpr_brk_current),lpr_brk_limit);
+}
+
+static int64_t lpr_sys_munlockall(uint64_t a0,uint64_t a1,uint64_t a2,
+    uint64_t a3,uint64_t a4,uint64_t a5,unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;
+    return lpr_linux_munlockall();
+}
+
 static int64_t lpr_linux_sched_priority_bound(uint64_t policy,int maximum)
 {
     /* Linux defines policy priority bounds independently of thread admission.
@@ -3381,6 +3464,12 @@ static int64_t lpr_sys_clock_gettime(uint64_t a0, uint64_t a1, uint64_t a2, uint
     case LPR_LINUX_CLOCK_BOOTTIME:
         native_clock = LPR_LINUX_CLOCK_MONOTONIC;
         break;
+    case 2: /* Linux CLOCK_PROCESS_CPUTIME_ID */
+        native_clock = PACHAOS_CLOCK_PROCESS_EXECUTION;
+        break;
+    case 3: /* Linux CLOCK_THREAD_CPUTIME_ID */
+        native_clock = PACHAOS_CLOCK_THREAD_EXECUTION;
+        break;
     default:
         return -LPR_LINUX_EINVAL;
     }
@@ -3468,6 +3557,12 @@ static int64_t lpr_sys_clock_getres(uint64_t a0, uint64_t a1, uint64_t a2, uint6
     case LPR_LINUX_CLOCK_MONOTONIC_COARSE:
     case LPR_LINUX_CLOCK_BOOTTIME:
         native_clock = LPR_LINUX_CLOCK_MONOTONIC;
+        break;
+    case 2:
+        native_clock=PACHAOS_CLOCK_PROCESS_EXECUTION;
+        break;
+    case 3:
+        native_clock=PACHAOS_CLOCK_THREAD_EXECUTION;
         break;
     default:
         return -LPR_LINUX_EINVAL;
@@ -3594,6 +3689,7 @@ static int64_t lpr_sys_timerfd_settime(uint64_t a0, uint64_t a1, uint64_t a2, ui
 static int64_t lpr_sys_timerfd_gettime(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_timerfd_gettime(a0, a1); }
 static int64_t lpr_sys_signalfd4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a4; (void)a5; return lpr_linux_signalfd4(a0, a1, a2, a3); }
 static int64_t lpr_sys_accept(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_epoll_note_result(a0, LPR_EPOLL_IO_READ, lpr_linux_accept(a0, a1, a2, 0, wait_not_ready), wait_not_ready); }
+static int64_t lpr_sys_accept4(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a4; (void)a5; return lpr_epoll_note_result(a0, LPR_EPOLL_IO_READ, lpr_linux_accept(a0, a1, a2, a3, wait_not_ready), wait_not_ready); }
 static int64_t lpr_sys_listen(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_listen(a0, a1); }
 static int64_t lpr_sys_dup3(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return a0 == a1 ? -LPR_LINUX_EINVAL : lpr_linux_dup2(a0, a1, a2); }
 static int64_t lpr_sys_pipe2(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_pipe2(a0, a1); }
@@ -3617,6 +3713,9 @@ static int64_t lpr_sys_kcmp(uint64_t pid1, uint64_t pid2, uint64_t type,
         (lpr_linux_fd_t)fd1, (lpr_linux_fd_t)fd2);
     return comparison < 0 ? -LPR_LINUX_EBADF : comparison;
 }
+#if LPR_ISOLATION_ENABLED
+static int64_t lpr_sys_seccomp(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_seccomp_syscall(a0, a1, a2); }
+#endif
 static int64_t lpr_sys_getrandom(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a3; (void)a4; (void)a5; return lpr_linux_getrandom(a0, a1, a2); }
 static int64_t lpr_sys_memfd_create(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a2; (void)a3; (void)a4; (void)a5; return lpr_linux_memfd_create(a0, a1); }
 static int64_t lpr_sys_membarrier(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
@@ -3673,10 +3772,13 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_MMAP, "mmap", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mmap, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MLOCK, "mlock", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_mlock, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MUNLOCK, "munlock", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_munlock, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_MLOCKALL, "mlockall", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_mlockall, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_MUNLOCKALL, "munlockall", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_munlockall, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MPROTECT, "mprotect", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mprotect, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MUNMAP, "munmap", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_munmap, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MREMAP, "mremap", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mremap, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MSYNC, "msync", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_msync, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_MINCORE, "mincore", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mincore, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MADVISE, "madvise", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_madvise, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_BRK, "brk", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_brk, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_RT_SIGACTION, "rt_sigaction", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_rt_sigaction, 0),
@@ -3717,6 +3819,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_EXECVE, "execve", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_execve, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_EXIT, "exit", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_exit, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_WAIT4, "wait4", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_wait4, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_PIDFD_OPEN, "pidfd_open", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_pidfd_open, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_WAITID, "waitid", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_waitid, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_KILL, "kill", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_kill, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_TKILL, "tkill", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_tkill, 0),
@@ -3777,6 +3880,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_SIGALTSTACK, "sigaltstack", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_sigaltstack, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_STATFS, "statfs", LPR_LINUX_SYSCALL_CLASS_VFS_PATH, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_statfs, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_FSTATFS, "fstatfs", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_fstatfs, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_GETPRIORITY, "getpriority", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_getpriority, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_SETPRIORITY, "setpriority", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_zero, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_SETRLIMIT, "setrlimit", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_setrlimit, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_PRCTL, "prctl", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_prctl, 0),
@@ -3819,6 +3923,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_PPOLL, "ppoll", LPR_LINUX_SYSCALL_CLASS_FD_IO, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_ppoll, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_EPOLL_WAIT, "epoll_wait", LPR_LINUX_SYSCALL_CLASS_FD_IO, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_epoll_wait, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_EPOLL_CTL, "epoll_ctl", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_epoll_ctl, LPR_SYSCALL_TRACE),
+    LPR_SYSCALL(LPR_LINUX_SYS_MOUNT, "mount", LPR_LINUX_SYSCALL_CLASS_VFS_PATH, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_mount, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_UNSHARE, "unshare", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_unshare, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_UTIMENSAT, "utimensat", LPR_LINUX_SYSCALL_CLASS_VFS_PATH, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_utimensat, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_EPOLL_PWAIT, "epoll_pwait", LPR_LINUX_SYSCALL_CLASS_FD_IO, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_epoll_pwait, LPR_SYSCALL_TRACE),
@@ -3829,6 +3934,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_EVENTFD, "eventfd", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_eventfd, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_TIMERFD_SETTIME, "timerfd_settime", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_timerfd_settime, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_TIMERFD_GETTIME, "timerfd_gettime", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_timerfd_gettime, LPR_SYSCALL_TRACE),
+    LPR_SYSCALL(LPR_LINUX_SYS_ACCEPT4, "accept4", LPR_LINUX_SYSCALL_CLASS_FD_IO, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_accept4, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_SIGNALFD4, "signalfd4", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_signalfd4, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_EVENTFD2, "eventfd2", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_eventfd2, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_EPOLL_CREATE, "epoll_create", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_epoll_create, 0),
@@ -3841,6 +3947,9 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_SYNCFS, "syncfs", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_syncfs, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_SENDMMSG, "sendmmsg", LPR_LINUX_SYSCALL_CLASS_FD_IO, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_sendmmsg, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_KCMP, "kcmp", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_kcmp, 0),
+#if LPR_ISOLATION_ENABLED
+    LPR_SYSCALL(LPR_LINUX_SYS_SECCOMP, "seccomp", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_seccomp, 0),
+#endif
     LPR_SYSCALL(LPR_LINUX_SYS_GETRANDOM, "getrandom", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_getrandom, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MEMFD_CREATE, "memfd_create", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_memfd_create, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MEMBARRIER, "membarrier", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_membarrier, 0),
@@ -3877,10 +3986,13 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_MMAP].handler = lpr_sys_mmap;
     lpr_syscall_table[LPR_LINUX_SYS_MLOCK].handler = lpr_sys_mlock;
     lpr_syscall_table[LPR_LINUX_SYS_MUNLOCK].handler = lpr_sys_munlock;
+    lpr_syscall_table[LPR_LINUX_SYS_MLOCKALL].handler = lpr_sys_mlockall;
+    lpr_syscall_table[LPR_LINUX_SYS_MUNLOCKALL].handler = lpr_sys_munlockall;
     lpr_syscall_table[LPR_LINUX_SYS_MPROTECT].handler = lpr_sys_mprotect;
     lpr_syscall_table[LPR_LINUX_SYS_MUNMAP].handler = lpr_sys_munmap;
     lpr_syscall_table[LPR_LINUX_SYS_MREMAP].handler = lpr_sys_mremap;
     lpr_syscall_table[LPR_LINUX_SYS_MSYNC].handler = lpr_sys_msync;
+    lpr_syscall_table[LPR_LINUX_SYS_MINCORE].handler = lpr_sys_mincore;
     lpr_syscall_table[LPR_LINUX_SYS_MADVISE].handler = lpr_sys_madvise;
     lpr_syscall_table[LPR_LINUX_SYS_BRK].handler = lpr_sys_brk;
     lpr_syscall_table[LPR_LINUX_SYS_RT_SIGACTION].handler = lpr_sys_rt_sigaction;
@@ -3923,6 +4035,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_EXECVE].handler = lpr_sys_execve;
     lpr_syscall_table[LPR_LINUX_SYS_EXIT].handler = lpr_sys_exit;
     lpr_syscall_table[LPR_LINUX_SYS_WAIT4].handler = lpr_sys_wait4;
+    lpr_syscall_table[LPR_LINUX_SYS_PIDFD_OPEN].handler = lpr_sys_pidfd_open;
     lpr_syscall_table[LPR_LINUX_SYS_WAITID].handler = lpr_sys_waitid;
     lpr_syscall_table[LPR_LINUX_SYS_KILL].handler = lpr_sys_kill;
     lpr_syscall_table[LPR_LINUX_SYS_TKILL].handler = lpr_sys_tkill;
@@ -3981,6 +4094,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_SIGALTSTACK].handler = lpr_sys_sigaltstack;
     lpr_syscall_table[LPR_LINUX_SYS_STATFS].handler = lpr_sys_statfs;
     lpr_syscall_table[LPR_LINUX_SYS_FSTATFS].handler = lpr_sys_fstatfs;
+    lpr_syscall_table[LPR_LINUX_SYS_GETPRIORITY].handler = lpr_sys_getpriority;
     lpr_syscall_table[LPR_LINUX_SYS_SETPRIORITY].handler = lpr_sys_zero;
     lpr_syscall_table[LPR_LINUX_SYS_SETRLIMIT].handler = lpr_sys_setrlimit;
     lpr_syscall_table[LPR_LINUX_SYS_PRCTL].handler = lpr_sys_prctl;
@@ -4023,6 +4137,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_PPOLL].handler = lpr_sys_ppoll;
     lpr_syscall_table[LPR_LINUX_SYS_EPOLL_WAIT].handler = lpr_sys_epoll_wait;
     lpr_syscall_table[LPR_LINUX_SYS_EPOLL_CTL].handler = lpr_sys_epoll_ctl;
+    lpr_syscall_table[LPR_LINUX_SYS_MOUNT].handler = lpr_sys_mount;
     lpr_syscall_table[LPR_LINUX_SYS_UNSHARE].handler = lpr_sys_unshare;
     lpr_syscall_table[LPR_LINUX_SYS_UTIMENSAT].handler = lpr_sys_utimensat;
     lpr_syscall_table[LPR_LINUX_SYS_EPOLL_PWAIT].handler = lpr_sys_epoll_pwait;
@@ -4033,6 +4148,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_EVENTFD].handler = lpr_sys_eventfd;
     lpr_syscall_table[LPR_LINUX_SYS_TIMERFD_SETTIME].handler = lpr_sys_timerfd_settime;
     lpr_syscall_table[LPR_LINUX_SYS_TIMERFD_GETTIME].handler = lpr_sys_timerfd_gettime;
+    lpr_syscall_table[LPR_LINUX_SYS_ACCEPT4].handler = lpr_sys_accept4;
     lpr_syscall_table[LPR_LINUX_SYS_SIGNALFD4].handler = lpr_sys_signalfd4;
     lpr_syscall_table[LPR_LINUX_SYS_EVENTFD2].handler = lpr_sys_eventfd2;
     lpr_syscall_table[LPR_LINUX_SYS_EPOLL_CREATE].handler = lpr_sys_epoll_create;
@@ -4045,6 +4161,9 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_SYNCFS].handler = lpr_sys_syncfs;
     lpr_syscall_table[LPR_LINUX_SYS_SENDMMSG].handler = lpr_sys_sendmmsg;
     lpr_syscall_table[LPR_LINUX_SYS_KCMP].handler = lpr_sys_kcmp;
+#if LPR_ISOLATION_ENABLED
+    lpr_syscall_table[LPR_LINUX_SYS_SECCOMP].handler = lpr_sys_seccomp;
+#endif
     lpr_syscall_table[LPR_LINUX_SYS_GETRANDOM].handler = lpr_sys_getrandom;
     lpr_syscall_table[LPR_LINUX_SYS_MEMFD_CREATE].handler = lpr_sys_memfd_create;
     lpr_syscall_table[LPR_LINUX_SYS_MEMBARRIER].handler = lpr_sys_membarrier;
@@ -4229,6 +4348,22 @@ int64_t lpr_dispatch_syscall(uint64_t nr,
     return lpr_dispatch_syscall_frame(0, nr, a0, a1, a2, a3, a4, a5);
 }
 
+static int64_t lpr_dispatch_admitted(struct lpr_linux_user_frame *frame,
+                                     uint64_t nr,
+                                     uint64_t a0,
+                                     uint64_t a1,
+                                     uint64_t a2,
+                                     uint64_t a3,
+                                     uint64_t a4,
+                                     uint64_t a5);
+#if LPR_ISOLATION_ENABLED
+static int64_t lpr_dispatch_nested_copy(void *frame, uint64_t nr, uint64_t a0,
+    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    return lpr_dispatch_admitted(frame, nr, a0, a1, a2, a3, a4, a5);
+}
+#endif
+
 int64_t lpr_dispatch_syscall_frame(struct lpr_linux_user_frame *frame,
                                    uint64_t nr,
                                    uint64_t a0,
@@ -4237,6 +4372,49 @@ int64_t lpr_dispatch_syscall_frame(struct lpr_linux_user_frame *frame,
                                    uint64_t a3,
                                    uint64_t a4,
                                    uint64_t a5) {
+#if LPR_ISOLATION_ENABLED
+    /* seccomp first, on the syscall exactly as the guest issued it: before
+     * the pkey_mprotect rewrite, the admit check, nested copies and any
+     * handler, including the early ARCH_PRCTL path and rt_sigreturn. */
+    {
+        const uint64_t args[6] = { a0, a1, a2, a3, a4, a5 };
+        int64_t decided;
+        if (lpr_seccomp_enter(frame, nr, args, &decided)) {
+            /* The syscall did not run; signals pending meanwhile are still
+             * delivered on this return, as on every other. */
+            (void)lpr_linux_dispatch_pending_signals_with_result(decided);
+            lpr_linux_deliver_native_pending_frame(decided);
+            return decided;
+        }
+    }
+    /* Before any handler, including the early ARCH_PRCTL path: a guest
+     * address argument must never name runtime memory. */
+    {
+        /* No key but the default exists for the guest (it cannot run
+         * WRPKRU), so pkey_mprotect with key 0 or -1 is mprotect. */
+        if (nr == LPR_ISOLATION_SYS_PKEY_MPROTECT) {
+            if ((int32_t)a3 != 0 && (int32_t)a3 != -1) return -LPR_LINUX_EINVAL;
+            nr = LPR_LINUX_SYS_MPROTECT;
+        }
+        const uint64_t args[6] = { a0, a1, a2, a3, a4, a5 };
+        const int64_t refused = lpr_isolation_admit(nr, args);
+        if (refused) return refused;
+        int64_t result;
+        if (lpr_isolation_dispatch_nested(frame, nr, args, lpr_dispatch_nested_copy, &result))
+            return result;
+    }
+#endif
+    return lpr_dispatch_admitted(frame, nr, a0, a1, a2, a3, a4, a5);
+}
+
+static int64_t lpr_dispatch_admitted(struct lpr_linux_user_frame *frame,
+                                     uint64_t nr,
+                                     uint64_t a0,
+                                     uint64_t a1,
+                                     uint64_t a2,
+                                     uint64_t a3,
+                                     uint64_t a4,
+                                     uint64_t a5) {
 #if defined(LPR_WAIT_TRACE) && LPR_WAIT_TRACE
     if (nr == 39u && a0 == 0x574149545052494dull) {
         lpr_wait_trace_enabled = 1;
@@ -4383,6 +4561,8 @@ int64_t lpr_dispatch_syscall_frame(struct lpr_linux_user_frame *frame,
                 lpr_gui_profile_process((unsigned)nr, gui_start, result);
             if (nr == LPR_LINUX_SYS_PREAD64)
                 lpr_gui_pread(a0, gui_end - gui_start, result > 0 ? (uint64_t)result : 0);
+            if (lpr_gui_kind(nr, a3) == 20)
+                lpr_gui_path_op(nr, a0, a1, gui_end - gui_start, result);
             if (lpr_gui_kind(nr, a3) == 4)
                 lpr_gui_stat(nr, a0, a1, gui_end - gui_start, result);
         }

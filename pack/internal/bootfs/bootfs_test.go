@@ -47,7 +47,7 @@ func TestLiveExecutablePathsKeepExecutableMetadata(t *testing.T) {
 		"/bin/busybox",
 		"/usr/bin/dropbearkey",
 		"/usr/sbin/dropbear",
-		"/lib/pacha/lpr-linux-x86_64.so",
+		"/lib/pacha/lpr/default.so",
 		"/lib/ld-musl-x86_64.so.1",
 		"/lib/linux/ld-musl-x86_64.so.1",
 		"/usr/lib/pachaos/ld-musl-x86_64.so.1",

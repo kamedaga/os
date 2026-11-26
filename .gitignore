@@ -34,6 +34,9 @@ tools/java25/*
 !tools/build_wsl_libinput_smoke.sh
 !tools/build_wsl_alpine_sway.sh
 !tools/build_wsl_alpine_xfce.sh
+!tools/build_alpine_plasma.py
+!tools/build_consolekit.sh
+!tools/build_termd_vt.sh
 !tools/stage_void_webkit.py
 !tools/build_dbus_system_config.sh
 !tools/rootfs_overlay.py
@@ -75,6 +78,8 @@ target/
 *.lock
 !flake.lock
 !tools/manifests/alpine-xfce-v3.22-x86_64.lock
+!tools/manifests/alpine-plasma-v3.22-x86_64.lock
+!tools/manifests/alpine-consolekit-build-v3.22-x86_64.lock
 !tools/manifests/alpine-epiphany-v3.22-x86_64.lock
 !tools/manifests/void-webkit-x86_64-musl.lock
 !tools/manifests/void-linux-public.pem

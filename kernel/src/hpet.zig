@@ -25,7 +25,7 @@ pub const InitReason = enum {
     boot_mapped,
     mmio_not_uc,
     invalid_capabilities,
-    counter_32bit,
+    counter_wrap_too_short,
     counter_not_advancing,
     ready,
 };
@@ -107,10 +107,10 @@ pub fn registerAddress(table: []const u8) ?u64 {
 
 pub fn period(capabilities: u64) ?u32 {
     const value: u32 = @truncate(capabilities >> 32);
-    // A 32-bit counter needs wrap accounting; do not advertise it as this
-    // unbounded, cross-CPU 64-bit clocksource.
-    if ((capabilities & (1 << 13)) == 0 or (capabilities & 0xff) == 0 or
-        value == 0 or value > 100_000_000) return null;
+    // 64-bit policy is unchanged. 32-bit elapsed differences require a
+    // keepalive faster than wrapping; one second allows 1000 nominal BSP ticks.
+    if ((capabilities & 0xff) == 0 or value == 0 or value > 100_000_000) return null;
+    if ((capabilities & (1 << 13)) == 0 and !wrapLongEnough(value)) return null;
     return value;
 }
 
@@ -119,11 +119,44 @@ pub fn elapsedNs(count: u64, period_fs: u32) u64 {
     return @intCast(@min(ns, std.math.maxInt(u64)));
 }
 
+const minimum_wrap_ns: u64 = 1_000_000_000;
+fn wrapLongEnough(fs: u32) bool {
+    return elapsedNs(@as(u64, 1) << 32, fs) >= minimum_wrap_ns;
+}
+
+// A: publication is monotonic even with reentry or arbitrarily missed wraps.
+// B: accurate elapsed differences require all observation gaps < one wrap.
+// BSP timer IRQ samples realtime_clock before its runtime readiness gate.
+// IRQ blackouts and boot work must obey B too; monotonicity alone cannot
+// reconstruct a missed wrap. Resume must reinitialize the extension upper word.
+const Extended32 = struct {
+    published: u64 = 0,
+    fn publish(self: *Extended32, prev: u64, low: u32) u64 {
+        var cand = (prev & ~@as(u64, 0xffffffff)) | low;
+        if (cand < prev) cand +|= @as(u64, 1) << 32;
+        return @max(cand, @atomicRmw(u64, &self.published, .Max, cand, .monotonic));
+    }
+};
+
 const Counter = struct {
     registers: mmio.Borrow = undefined,
     period_fs: u32 = 0,
     origin: u64 = 0,
     epoch_ns: u64 = 0,
+    narrow: bool = false,
+    extended: Extended32 = .{},
+
+    fn raw(self: *const Counter) u64 {
+        return if (self.narrow) self.registers.read(u32, counter_offset) else self.read(counter_offset);
+    }
+    fn ticks(self: *Counter) u64 {
+        if (!self.narrow) return self.read(counter_offset);
+        // Load before MMIO prevents using a newer epoch with an older low word.
+        // No retry: IRQ/NMI reentry and CPU contention cannot make us spin.
+        const prev = @atomicLoad(u64, &self.extended.published, .monotonic);
+        const low = self.registers.read(u32, counter_offset);
+        return self.extended.publish(prev, low);
+    }
 
     fn read(self: *const Counter, offset: u64) u64 {
         return self.registers.read(u64, offset);
@@ -156,8 +189,9 @@ pub fn initialize(rsdp: u64, mmio_allowed: *const fn (u64, u64) bool) bool {
     const caps = candidate.read(capabilities_offset);
     init_diagnostic.capabilities = caps;
     init_diagnostic.period_fs = @truncate(caps >> 32);
+    candidate.narrow = (caps & (1 << 13)) == 0;
     candidate.period_fs = period(caps) orelse {
-        init_diagnostic.reason = if ((caps & (1 << 13)) == 0) .counter_32bit else .invalid_capabilities;
+        init_diagnostic.reason = if (candidate.narrow and (caps & 0xff) != 0 and init_diagnostic.period_fs != 0 and init_diagnostic.period_fs <= 100_000_000 and !wrapLongEnough(init_diagnostic.period_fs)) .counter_wrap_too_short else .invalid_capabilities;
         return false;
     };
     const config = candidate.read(configuration_offset);
@@ -171,10 +205,18 @@ pub fn initialize(rsdp: u64, mmio_allowed: *const fn (u64, u64) bool) bool {
         candidate.write(offset, timer_config & ~@as(u64, (1 << 2) | (1 << 14)));
     }
     candidate.write(configuration_offset, (config & ~@as(u64, 2)) | 1);
-    candidate.origin = candidate.read(counter_offset);
+    candidate.origin = candidate.raw();
+    candidate.extended.published = candidate.origin;
     candidate.epoch_ns = @import("scheduler_connection.zig").lapic_tick_count *| 1_000_000;
     for (0..10000) |_| {
-        if (candidate.read(counter_offset) > candidate.origin) {
+        // Preserve firmware count and use wrapping difference so enable just
+        // before rollover does not falsely diagnose a stopped 32-bit device.
+        const raw = candidate.raw();
+        const advancing = if (candidate.narrow)
+            @as(u32, @truncate(raw)) -% @as(u32, @truncate(candidate.origin)) != 0
+        else
+            raw > candidate.origin;
+        if (advancing) {
             counter = candidate;
             init_diagnostic.reason = .ready;
             return true;
@@ -199,7 +241,7 @@ test "HPET boot mapping bounds only the firmware-declared register pages" {
 
 pub fn monotonicNs() ?u64 {
     if (counter.period_fs == 0) return null;
-    const value = counter.read(counter_offset);
+    const value = counter.ticks();
     return counter.epoch_ns +| elapsedNs(value -% counter.origin, counter.period_fs);
 }
 
@@ -216,7 +258,7 @@ test "HPET counter conversion retains sub-millisecond precision and saturates" {
     try std.testing.expectEqual(@as(?u32, 100_000_000), period((@as(u64, 100_000_000) << 32) | 0x2001));
     try std.testing.expect(period(0x2001) == null);
     try std.testing.expect(period((@as(u64, 100_000_001) << 32) | 0x2001) == null);
-    try std.testing.expect(period((@as(u64, 100_000_000) << 32) | 1) == null);
+    try std.testing.expectEqual(@as(?u32, 100_000_000), period((@as(u64, 100_000_000) << 32) | 1));
 }
 
 fn checksumTable(table: []u8) void {
@@ -243,4 +285,65 @@ test "HPET ACPI validates checksum, length, GAS and register alignment" {
     checksumTable(&table);
     try std.testing.expect(registerAddress(&table) == null);
     try std.testing.expect(registerAddress(table[0..55]) == null);
+}
+
+test "32bit boundaries consecutive wraps stale interleavings and lost wraps" {
+    const w = @as(u64, 1) << 32;
+    var e: Extended32 = .{ .published = w - 1 };
+    const stale = e.published;
+    try std.testing.expectEqual(w, e.publish(stale, 0));
+    try std.testing.expectEqual(w + 3, e.publish(e.published, 3));
+    try std.testing.expectEqual(w + 3, e.publish(stale, 0xffffffff));
+    try std.testing.expectEqual(w + 3, e.publish(stale, 1));
+    _ = e.publish(e.published, 0xffffffff);
+    try std.testing.expectEqual(2 * w, e.publish(e.published, 0));
+    const before = e.published;
+    const after = e.publish(before, 7); // actual gap could be w + 7
+    try std.testing.expect(after >= before);
+    try std.testing.expect(after - before != w + 7);
+}
+
+test "32bit real hardware admission short wrap rejection and 64bit regression" {
+    try std.testing.expectEqual(@as(?u32, 69841279), period((@as(u64, 69841279) << 32) | 0x10228201));
+    try std.testing.expect(period((@as(u64, 232830) << 32) | 1) == null);
+    try std.testing.expect(wrapLongEnough(232831));
+    for ([_]u32{ 0, 1, 232830, 69841279, 100000000, 100000001, 0xffffffff }) |fs| {
+        for ([_]u64{ 0x2000, 0x2001, 0x20ff }) |caps| {
+            const expected: ?u32 = if ((caps & 255) != 0 and fs != 0 and fs <= 100000000) fs else null;
+            try std.testing.expectEqual(expected, period((@as(u64, fs) << 32) | caps));
+        }
+    }
+}
+
+fn keepaliveContract(traps: []const u8, events: []const u8) bool {
+    const pos = std.mem.indexOf(u8, traps, "const now_ns = clock.monotonicNs();") orelse return false;
+    const gate = std.mem.indexOf(u8, traps, "if (!kernel_runtime.kernel_state_ready) return;") orelse return false;
+    return pos < gate and std.mem.indexOf(u8, events, "const next_tick = now_ns +| (1_000_000 - now_ns % 1_000_000);") != null;
+}
+
+test "BSP keepalive contract detects removed reordered and tickless paths" {
+    const whole = @embedFile("traps.zig");
+    const traps = whole[std.mem.indexOf(u8, whole, "    const clockevent = @import(\"clockevent.zig\");").?..];
+    const events = @embedFile("clockevent.zig");
+    try std.testing.expect(keepaliveContract(traps, events));
+    try std.testing.expect(!keepaliveContract("", events));
+    try std.testing.expect(!keepaliveContract("if (!kernel_runtime.kernel_state_ready) return; const now_ns = clock.monotonicNs();", events));
+    try std.testing.expect(!keepaliveContract(traps, ""));
+}
+
+test "64bit raw reads and elapsed results preserve the existing path" {
+    var storage: [256]u8 align(8) = @splat(0);
+    var c: Counter = .{ .registers = mmio.mappedAfterValidation(&storage, storage.len, .uc) };
+    for ([_]u64{ 0, 1, 0xffffffff, 0x123456789abcdef0, std.math.maxInt(u64) }) |value| {
+        c.registers.write(u64, counter_offset, value);
+        try std.testing.expectEqual(value, c.raw());
+        try std.testing.expectEqual(value, c.ticks());
+        try std.testing.expectEqual(elapsedNs(value -% 19, 69841279), elapsedNs(c.ticks() -% 19, 69841279));
+    }
+    c.narrow = true;
+    c.registers.write(u64, counter_offset, 0xdeadbeef00000007);
+    try std.testing.expectEqual(@as(u64, 7), c.raw());
+    try std.testing.expectEqual(@as(u64, 7), c.ticks());
+    try std.testing.expectEqual(@as(u32, 1), @as(u32, 0) -% @as(u32, 0xffffffff));
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, 5) -% @as(u32, 5));
 }

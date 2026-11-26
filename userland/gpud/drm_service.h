@@ -80,6 +80,10 @@ struct gpud_drm_service {
     struct gpud_drm_files files;
     struct gpud_gpu_rpc gpu;
     uint32_t profile_kind;
+    pacha_fd_t hotplug_fd, netd_fd;
+    uint64_t hotplug_device;
+    pacha_fd_t backlight_fd;
+    int backlight_ready;
     pacha_fd_t log_endpoint_fd;
     uint64_t backend_client, correlation, event_sequence;
     /* Linux DRM grants the first primary open master implicitly. Track the
@@ -104,7 +108,7 @@ struct gpud_drm_service {
         unsigned char reply[GPUD_GPU_CHANNEL_PAGE], output[GPUD_GPU_CHANNEL_PAGE];
     } ioctl_workspace;
     struct gpud_drm_pending_fence *fences;
-    struct gpud_drm_connection *connections;
+    struct gpud_drm_connection *connections, *next_connection;
     struct gpud_ready *ready;
     struct gpud_drm_connection *connection_ready_head, *connection_ready_tail;
     struct gpud_drm_object_lease *prime_ready_head, *prime_ready_tail;
@@ -134,11 +138,11 @@ struct gpud_drm_service {
 /* Binds this generation to filed's process-lifetime DRM endpoint. The
  * endpoint is borrowed so a replacement generation can bind it again. */
 int gpud_drm_service_bind(struct gpud_drm_service *service, pacha_fd_t endpoint_fd);
-/* Call reap_hangups before each receive to refresh level readiness, as the
- * generation loop does. Receives and replies to one existing LPR native IPC_CALL. -EAGAIN means no
+/* The owner applies the current readiness snapshot before receive. This
+ * receives and replies to one LPR native IPC_CALL. -EAGAIN means no
  * request; other errors stop the service. A Linux operation error is sent in
  * the reply, not returned here. CLOSE waits for the real backend completion. */
-int gpud_drm_service_receive(struct gpud_drm_service *service);
+int gpud_drm_service_receive(struct gpud_drm_service *service, int public_readable);
 /* Owner-only optional instrumentation: disabled until runtime trace control,
  * bounded sampling, explicit disarm. Builds without it are no-ops. No wire extension. */
 void gpud_drm_service_profile_arm(pacha_fd_t log_fd);
@@ -158,6 +162,10 @@ int gpud_drm_service_reap_hangups(struct gpud_drm_service *service);
 /* Generation retirement revokes every exported view and closes all lease
  * endpoints. The stopped sandbox already quiesced its Linux mapping ledger. */
 int gpud_drm_service_retire_mappings(struct gpud_drm_service *service);
+/* Apply the exact pollfds snapshot from this owner turn before dispatch. */
+int gpud_drm_service_apply_readiness(struct gpud_drm_service *,
+    const struct pacha_pollfd *, size_t);
+int gpud_drm_service_reap_notifications(struct gpud_drm_service *);
 /* Returns the full required count even when capacity is smaller. */
 size_t gpud_drm_service_pollfds(const struct gpud_drm_service *service,
     struct pacha_pollfd *fds, size_t capacity);

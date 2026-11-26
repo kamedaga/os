@@ -98,7 +98,10 @@ LPR_SYSCALL_ENTRY_NAME:
     mov 80(%r11), %rdi
     mov 88(%r11), %rsi
     mov 96(%r11), %rdx
-#ifdef LPR_SYSCALL_RETURN_ENTRY
+#if defined(LPR_ISOLATION_ENABLED) && LPR_ISOLATION_ENABLED
+    # RCX and RDX were loaded above; the exit takes them from the frame.
+    jmp lpr_isolation_frame_exit
+#elif defined(LPR_SYSCALL_RETURN_ENTRY)
     jmp LPR_SYSCALL_RETURN_ENTRY
 #else
     mov 128(%r11), %rsp

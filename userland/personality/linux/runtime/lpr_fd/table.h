@@ -6,20 +6,21 @@
 enum {
     LPR_FD_OPS_NONE = 0u,
     LPR_FD_OPS_FILED = 1u,
-    LPR_FD_OPS_DEVICE = 2u,
-    LPR_FD_OPS_TTY = 3u,
-    LPR_FD_OPS_DRM = 4u,
-    LPR_FD_OPS_INPUT = 5u,
-    LPR_FD_OPS_AUDIO = 6u,
-    LPR_FD_OPS_PIPE = 7u,
-    LPR_FD_OPS_EVENT = 8u,
-    LPR_FD_OPS_SOCKET = 9u,
-    LPR_FD_OPS_UNIX = 10u,
-    LPR_FD_OPS_EPOLL = 11u,
-    LPR_FD_OPS_DMABUF = 12u,
-    LPR_FD_OPS_SYNC_FILE = 13u,
-    LPR_FD_OPS_INSTALL_DISK = 14u,
-    LPR_FD_OPS_COUNT = 15u,
+    LPR_FD_OPS_CGROUP = 2u,
+    LPR_FD_OPS_DEVICE = 3u,
+    LPR_FD_OPS_TTY = 4u,
+    LPR_FD_OPS_DRM = 5u,
+    LPR_FD_OPS_INPUT = 6u,
+    LPR_FD_OPS_AUDIO = 7u,
+    LPR_FD_OPS_PIPE = 8u,
+    LPR_FD_OPS_EVENT = 9u,
+    LPR_FD_OPS_SOCKET = 10u,
+    LPR_FD_OPS_UNIX = 11u,
+    LPR_FD_OPS_EPOLL = 12u,
+    LPR_FD_OPS_DMABUF = 13u,
+    LPR_FD_OPS_SYNC_FILE = 14u,
+    LPR_FD_OPS_INSTALL_DISK = 15u,
+    LPR_FD_OPS_COUNT = 16u,
 
     LPR_FD_ENTRY_CLOEXEC = 1u << 0,
 
@@ -59,6 +60,18 @@ typedef struct lpr_filed_backend {
     uint32_t reserved2;
     uint64_t lease_handle;
 } lpr_filed_backend_t;
+
+/* The shared description contains only unprivileged offset/notification state.
+ * Object identity stays in this record and is validated by LPRS on each RPC. */
+typedef struct lpr_cgroup_backend {
+    uint8_t active, kind;
+    uint16_t reserved;
+    uint32_t flags;
+    uint64_t id;
+    lpr_native_fd_t description_fd;
+    uint32_t reserved2;
+    uint64_t description_map;
+} lpr_cgroup_backend_t;
 
 typedef struct lpr_pipe_backend {
     uint8_t active;
@@ -100,6 +113,7 @@ enum {
     LPR_EVENT_BACKEND_TIMERFD = 1u,
     LPR_EVENT_BACKEND_SIGNALFD = 2u,
     LPR_EVENT_BACKEND_INOTIFY = 3u,
+    LPR_EVENT_BACKEND_PIDFD = 4u,
 };
 
 typedef struct lpr_tty_backend {
@@ -110,6 +124,8 @@ typedef struct lpr_tty_backend {
     uint64_t handle;
     lpr_native_fd_t wait_fd;
     lpr_native_fd_t lease_fd;
+    /* Pinned FileD inode; independent of terminal I/O and pathname lifetime. */
+    lpr_filed_backend_t metadata;
 } lpr_tty_backend_t;
 
 enum {
@@ -206,6 +222,7 @@ typedef struct lpr_socket_backend {
     uint8_t connected;
     uint8_t connecting;
     uint8_t domain;
+    uint8_t netlink_passcred;
     uint16_t protocol;
     uint32_t flags;
     uint32_t sndbuf;
@@ -230,7 +247,7 @@ typedef struct lpr_socket_backend {
     lpr_native_fd_t lease_fd;
     uint64_t readiness_address;
     uint32_t readiness_lock;
-    uint32_t readiness_reserved;
+    int32_t poll_watch; /* 0 empty, -1 exclusively held, otherwise a private FD. */
 } lpr_socket_backend_t;
 
 typedef struct lpr_epoll_backend {

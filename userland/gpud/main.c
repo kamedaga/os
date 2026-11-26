@@ -3,6 +3,7 @@
 #include <gpud/boot_config.h>
 #include "bootstrap.h"
 #include "drm_service.h"
+#include "../netd/include/netd/ipc_protocol.h"
 #include "emfile_diag.h"
 #include "launch.h"
 #include "lifecycle.h"
@@ -11,6 +12,7 @@
 #include "discovery.h"
 #include "process.h"
 #include "control_poll.h"
+#include "ready.h"
 #include "pci_topology.h"
 #include "../kobox2_adapter/gpu_query_message.h"
 #include "../kobox2_adapter/gpu_queue_message.h"
@@ -24,6 +26,8 @@
 #include <pacha/ipc.h>
 #include <pacha/log.h>
 #include <filed_client/module_image.h>
+#include <filed_client/client.h>
+#include <filed/ipc_protocol.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,19 +88,61 @@ static void log_runtime_event(const struct gpud_boot_config *config,
  * a command. The file lives only in the RAM root and is never an authority
  * to select a PCI function or bypass package/firmware verification. */
 static int manual_control(pacha_fd_t filed_fd) {
-    struct filed_client_module_image image = {0};
-    int error = filed_client_load_optional_module_image_limited(filed_fd,
-        GPUD_INSPECT_CONTROL_PATH, "gpu-control", 16, &image);
-    if (error)
-        return error == -ENOENT || error == -7 ? 0 : error;
-    int command = image.size == 6 &&
-        !memcmp(image.data, "probe\n", 6) ? 1 :
-        image.size == 5 && !memcmp(image.data, "stop\n", 5) ? 2 : 0;
+    /* The inspection worker has no libc TLS. Use a bounded inline request
+     * and a stack buffer; never allocate or call the module image loader. */
+    const char path[] = GPUD_INSPECT_CONTROL_PATH;
+    kb2_fs_request_t req = {.opcode = KB2_FILESYSTEM_OP_OPENAT2, .flags = 02000000,
+        .generation = 1, .sequence = 1, .path = {KB2_FILESYSTEM_REQUEST_SIZE, sizeof(path)}};
+    kb2_fs_response_t response;
+    int error = filed_client_call(filed_fd, &req, path, sizeof(path), NULL, 0,
+        &response, NULL, 0, NULL, NULL);
+    if (error) return error;
+    if (response.result < 0) return response.result == -ENOENT ? 0 : (int)response.result;
+    uint64_t handle = response.handle;
+    char text[16];
+    req = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_PREAD, .generation = 1,
+        .sequence = 2, .handle = handle, .length = sizeof(text)};
+    error = filed_client_call(filed_fd, &req, NULL, 0, text, sizeof(text),
+        &response, NULL, 0, NULL, NULL);
+    int command = 0;
+    if (!error) {
+        if (response.result < 0) error = (int)response.result;
+        else if (response.data_length == 6 && !memcmp(text, "probe\n", 6)) command = 1;
+        else if (response.data_length == 5 && !memcmp(text, "stop\n", 5)) command = 2;
 #if defined(GPUD_DRM_RPC_PROFILE) && GPUD_DRM_RPC_PROFILE
-    if (image.size == 6 && !memcmp(image.data, "trace\n", 6)) command = 3;
+        else if (response.data_length == 6 && !memcmp(text, "trace\n", 6)) command = 3;
 #endif
-    filed_client_release_module_image(&image);
-    return command;
+    }
+    req = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_CLOSE,
+        .generation = 1, .sequence = 3, .handle = handle};
+    int closed = filed_client_call(filed_fd, &req, NULL, 0, NULL, 0,
+        &response, NULL, 0, NULL, NULL);
+    if (!closed && response.result < 0) closed = (int)response.result;
+    if (error) return error;
+    return closed ? closed : command;
+}
+
+struct inspect_control {
+    pacha_fd_t filed, stop;
+    _Atomic int command;
+};
+
+static void monitor_inspect_control(void *context) {
+    /* FileD can itself be waiting for gpud to answer a sysfs read. The
+     * thread that serves GPU requests must remain available during this RPC. */
+    struct inspect_control *watch = context;
+    struct pacha_pollfd stop = {.fd = watch->stop, .events = PACHA_FD_EVENT_READABLE};
+    for (;;) {
+        int command = manual_control(watch->filed);
+        atomic_store_explicit(&watch->command, command, memory_order_release);
+        if (command < 0 || command == 2) return;
+        long result = pacha_fd_wait_many(&stop, 1, GPUD_CONTROL_POLL_MS);
+        if (stop.revents) return;
+        if (result < 0 && result != PACHA_ERR_NOT_READY) {
+            atomic_store_explicit(&watch->command, -EIO, memory_order_release);
+            return;
+        }
+    }
 }
 
 static int wait_manual_probe(const struct gpud_boot_config *config) {
@@ -264,11 +310,15 @@ static int wait_readable(pacha_fd_t fd, pacha_fd_t process_fd, uint64_t deadline
     return -EIO;
 }
 
+struct service_wakeup {
+    int control, gpu, lifetimes, requests, public_readable;
+};
+
 static int wait_service(
     struct gpud_drm_service *service, pacha_fd_t endpoint_fd,
     pacha_fd_t process_fd, pacha_fd_t control_fd, uint64_t timeout_ticks,
-    struct pacha_fd_wait_retained *retained) {
-    int error = gpud_drm_service_reserve_pollfds(service, 4);
+    struct pacha_fd_wait_retained *retained, struct service_wakeup *wake) {
+    int error = gpud_drm_service_reserve_pollfds(service, 6);
     if (error) return error;
     struct pacha_pollfd *events = service->pollfds;
     events[0] = (struct pacha_pollfd){
@@ -290,6 +340,17 @@ static int wait_service(
             .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP,
         };
     }
+    size_t backlight_index = SIZE_MAX;
+    if (service->backlight_fd >= 16) {
+        backlight_index = event_count++;
+        events[backlight_index] = (struct pacha_pollfd){.fd = service->backlight_fd,
+            .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
+    }
+    size_t hotplug_index = SIZE_MAX;
+    if (service->hotplug_fd >= 16) {
+        hotplug_index = event_count++;
+        events[hotplug_index] = (struct pacha_pollfd){.fd = service->hotplug_fd, .events = PACHA_FD_EVENT_READABLE};
+    }
     size_t source_count = gpud_drm_service_pollfds(
         service, events + event_count, service->poll_capacity - event_count);
     long result = pacha_fd_wait_many_retained(
@@ -300,17 +361,33 @@ static int wait_service(
         return -EAGAIN;
     if (result <= 0)
         return -EIO;
-    if (events[0].revents & PACHA_FD_EVENT_READABLE)
-        return 0;
-    if (events[gpu_index].revents & PACHA_FD_EVENT_READABLE)
-        return 0;
-    if (control_index != SIZE_MAX && events[control_index].revents)
-        return 0;
-    for (size_t i = 0; i < source_count; ++i)
-        if (events[event_count + i].revents &
-            (PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP))
-            return 0;
-    return -EIO;
+    if (hotplug_index != SIZE_MAX && events[hotplug_index].revents) {
+        uint64_t count;
+        if (pacha_fd_read(service->hotplug_fd, &count, sizeof(count)) != sizeof(count)) return -EIO;
+        struct pacha_ipc_msg msg = {.word0 = PACHA_SERVICE_REQUEST_MAGIC, .word1 = NETD_OP_UEVENT_PUBLISH,
+            .word2 = service->hotplug_device};
+        int sent = pacha_ipc_send(service->netd_fd, &msg);
+        if (sent) {
+            const uint64_t one = 1;
+            (void)pacha_fd_write(service->hotplug_fd, &one, sizeof(one));
+            return -EAGAIN;
+        }
+    }
+    if (backlight_index != SIZE_MAX && events[backlight_index].revents)
+        service->backlight_ready = 1;
+
+    wake->control = control_index != SIZE_MAX && events[control_index].revents;
+    wake->gpu = !!(events[gpu_index].revents & PACHA_FD_EVENT_READABLE);
+    if ((!wake->gpu && events[gpu_index].revents) ||
+        (events[0].revents && !(events[0].revents & PACHA_FD_EVENT_READABLE)))
+        return -EPIPE;
+    const struct pacha_pollfd *sources = events + event_count;
+    wake->lifetimes = sources[0].revents != 0;
+    wake->public_readable = !!(events[0].revents & PACHA_FD_EVENT_READABLE);
+    wake->requests = wake->public_readable;
+    for (size_t i = 1; i < source_count; ++i)
+        wake->requests |= !!(sources[i].revents & PACHA_FD_EVENT_READABLE);
+    return gpud_drm_service_apply_readiness(service, sources, source_count);
 }
 
 static int wait_process(pacha_fd_t process_fd) {
@@ -433,6 +510,10 @@ static int retire_drm_generation(
     if (!generation || !handle_sequence)
         return -EINVAL;
     struct gpud_drm_service *service = &generation->service;
+    if (service->backlight_fd >= 16) {
+        (void)pacha_fd_close(service->backlight_fd);
+        service->backlight_fd = -1;
+    }
     *handle_sequence = service->files.handle_sequence;
     {
         int e = gpud_drm_service_stop_ready(service);
@@ -664,7 +745,7 @@ static uint32_t package_gpu_profile(const struct gpud_package *package) {
 
 static int start_generation(const struct gpud_boot_config *config,
     kb2_controller_t *controller, struct gpud_package *package,
-    uint64_t handle_sequence, uint32_t profile_kind, struct gpud_generation *current) {
+    uint64_t handle_sequence, uint32_t profile_kind, pacha_fd_t hotplug_fd, struct gpud_generation *current) {
     const int inspect = config->backend == GPUD_BACKEND_PCI_DRM_INSPECT;
     memset(current, 0, sizeof(*current));
     current->id = kb2_controller_generation(controller);
@@ -706,7 +787,7 @@ static int start_generation(const struct gpud_boot_config *config,
         sandbox_config.log_endpoint_fd = config->log_endpoint_fd >= 16 ?
             PH_SANDBOX_LOG_FD : 0;
     }
-    const struct ph_owner_boot_config start = {.controller = controller,
+    const struct ph_owner_boot_config start = {.controller = controller, .gpu_hotplug_fd = hotplug_fd,
         .launch = &current->launch, .ipc = &current->ipc,
         .management = &current->management, .watch = &current->watch,
         .lifecycle = &current->lifecycle,
@@ -833,6 +914,10 @@ static int start_generation(const struct gpud_boot_config *config,
     if ((error = ph_ipc_send(&current->ipc, &binding)))
         return error;
 
+    current->service.hotplug_fd = hotplug_fd;
+    current->service.netd_fd = config->netd_endpoint_fd;
+    current->service.hotplug_device = netd_drm_hotplug_event(config->pci_topology.segment,
+        config->pci_topology.bus, config->pci_topology.devfn);
     current->service.backend_client = sandbox_config.client_id;
     current->service.profile_kind = profile_kind;
     current->service.log_endpoint_fd = (pacha_fd_t)config->log_endpoint_fd;
@@ -866,43 +951,103 @@ static int generation_failure(const struct gpud_boot_config *config,
     return error;
 }
 
+static int publish_backlight(struct gpud_drm_service *service, pacha_fd_t filed_fd)
+{
+    struct pacha_ipc_channel_pair pair = {.a = -1, .b = -1};
+    int error = pacha_ipc_channel_create(&pair,
+        PH_IPC_CHANNEL_RIGHTS | PACHA_FD_RIGHT_CALL | PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_CLOSE, 0);
+    if (error) return error;
+    kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_SERVICE_BIND,
+        .generation = 1, .sequence = ++service->correlation, .mode = FILED_SERVICE_BACKLIGHT};
+    kb2_fs_response_t response = {0};
+    size_t count = 0;
+    error = filed_client_call(filed_fd, &request, NULL, 0, NULL, 0, &response,
+        &pair.b, 1, NULL, &count);
+    (void)pacha_fd_close(pair.b);
+    if (!error) error = (int)response.result;
+    if (error) (void)pacha_fd_close(pair.a);
+    else service->backlight_fd = pair.a;
+    return error;
+}
+
+static void serve_backlight(struct gpud_drm_service *service,
+    const struct gpud_boot_config *config)
+{
+    struct pacha_ipc_msg request = {0};
+    service->backlight_ready = 0;
+    int error = pacha_ipc_recv(service->backlight_fd, &request);
+    if (error == PACHA_ERR_EMPTY || error == PACHA_ERR_NOT_READY) {
+        struct pacha_pollfd event = {.fd = service->backlight_fd,
+            .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
+        if (pacha_fd_poll(&event, 1) >= 0 &&
+            (!(event.revents & PACHA_FD_EVENT_HANGUP) ||
+             (event.revents & PACHA_FD_EVENT_READABLE))) return;
+    }
+    if (error) {
+        log_runtime_event(config, "backlight channel receive failed", error);
+        (void)pacha_fd_close(service->backlight_fd);
+        service->backlight_fd = -1;
+        return;
+    }
+    int result = -EINVAL;
+    if (request.word0 <= 2 && request.word1 <= 1 && request.word2 <= UINT32_MAX &&
+        !request.word3 && !request.fd_count)
+        result = gpud_gpu_rpc_backlight(&service->gpu, ++service->correlation,
+            request.word0, request.word1, request.word2);
+    struct pacha_ipc_msg reply = {.word0 = (uint64_t)(int64_t)result};
+    error = pacha_ipc_reply(PACHA_IPC_REPLY_IMPLICIT, &reply);
+    if (error) log_runtime_event(config, "backlight reply failed", error);
+}
+
 static int serve_generation(
-    struct gpud_generation *current, pacha_fd_t filed_fd, pacha_fd_t *control_fd, int inspect,
+    struct gpud_generation *current, struct inspect_control *watch, pacha_fd_t *control_fd, int inspect,
     int *forced, int *stop_requested, const struct gpud_boot_config *config) {
     *forced = 0;
     *stop_requested = 0;
-    struct gpud_control_poll command_poll = {0};
 #if defined(GPUD_DRM_RPC_PROFILE) && GPUD_DRM_RPC_PROFILE
     int trace_seen = 0;
 #endif
     for (;;) {
         if (inspect) {
-            struct timespec now;
-            if (clock_gettime(CLOCK_MONOTONIC, &now))
-                return -EIO;
-            uint64_t now_ms = (uint64_t)now.tv_sec * 1000 +
-                (uint64_t)now.tv_nsec / 1000000;
-            if (gpud_control_poll_due(&command_poll, now_ms)) {
-                int command = manual_control(filed_fd);
+            int command = atomic_load_explicit(&watch->command, memory_order_acquire);
 #if defined(GPUD_DRM_RPC_PROFILE) && GPUD_DRM_RPC_PROFILE
-                /* Reuse the existing one-second diagnostic control check.
-                 * A stable trace command arms once, never resets every poll. */
-                if (command == 3 && !trace_seen)
-                    gpud_drm_service_profile_arm(current->service.log_endpoint_fd);
-                if (command != 3 && trace_seen)
-                    gpud_drm_service_profile_disarm();
-                trace_seen = command == 3;
+            /* Reuse the existing one-second diagnostic control check.
+             * A stable trace command arms once, never resets every poll. */
+            if (command == 3 && !trace_seen)
+                gpud_drm_service_profile_arm(current->service.log_endpoint_fd);
+            if (command != 3 && trace_seen)
+                gpud_drm_service_profile_disarm();
+            trace_seen = command == 3;
 #endif
-                if (command == 2) {
-                    log_runtime_event(config, "stop requested by manual control", 0);
-                    *stop_requested = 1;
-                    return 0;
-                }
-                if (command < 0)
-                    return command;
+            if (command == 2) {
+                log_runtime_event(config, "stop requested by manual control", 0);
+                *stop_requested = 1;
+                return 0;
             }
+            if (command < 0)
+                return command;
         }
-        int control = receive_control(*control_fd, current->id);
+        /* A synchronous GPU reply can carry an event notification consumed
+         * from the channel already. Drain it before sleeping on native FDs. */
+        int error = current->service.error ? current->service.error :
+            current->service.files.terminal_error;
+        if (error)
+            return generation_failure(config, current, "request", error);
+        if (current->service.gpu.event_notification &&
+            (error = gpud_drm_service_pump_events(&current->service)))
+            return generation_failure(config, current, "events", error);
+        struct service_wakeup wake = {0};
+        error = wait_service(&current->service, current->service.endpoint_fd,
+            current->launch.process.fd, *control_fd,
+            inspect ? GPUD_CONTROL_POLL_MS : PACHA_FD_WAIT_FOREVER,
+            &current->wait_set, &wake);
+        if (error == -EAGAIN && inspect)
+            continue;
+        if (error)
+            return generation_failure(config, current, "wait", error);
+        if (current->service.backlight_ready)
+            serve_backlight(&current->service, config);
+        int control = wake.control ? receive_control(*control_fd, current->id) : GPUD_CONTROL_IDLE;
         if (control == GPUD_CONTROL_STOP ||
             (inspect && control == GPUD_CONTROL_PEER_CLOSED)) {
             log_runtime_event(config, control == GPUD_CONTROL_STOP ?
@@ -926,32 +1071,16 @@ static int serve_generation(
         } else if (control < 0) {
             return control;
         }
-        int error = gpud_drm_service_pump_events(&current->service);
-        if (error)
+        if (wake.gpu && (error = gpud_drm_service_pump_events(&current->service)))
             return generation_failure(config, current, "events", error);
-        error = gpud_drm_service_reap_hangups(&current->service);
-        if (error)
+        if (wake.lifetimes &&
+            (error = gpud_drm_service_reap_notifications(&current->service)))
             return generation_failure(config, current, "leases", error);
-        error = gpud_drm_service_receive(&current->service);
-        if (!error)
-            continue;
-        if (error != -EAGAIN)
-            return generation_failure(config, current, "request", error);
-        uint64_t timeout = PACHA_FD_WAIT_FOREVER;
-        if (inspect) {
-            struct timespec now;
-            if (clock_gettime(CLOCK_MONOTONIC, &now))
-                return -EIO;
-            timeout = gpud_control_poll_timeout(&command_poll,
-                (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000);
+        if (wake.requests) {
+            error = gpud_drm_service_receive(&current->service, wake.public_readable);
+            if (error && error != -EAGAIN)
+                return generation_failure(config, current, "request", error);
         }
-        error = wait_service(&current->service, current->service.endpoint_fd,
-            current->launch.process.fd, *control_fd,
-            timeout, &current->wait_set);
-        if (inspect && error == -EAGAIN)
-            continue;
-        if (error)
-            return generation_failure(config, current, "wait", error);
     }
 }
 
@@ -1037,6 +1166,13 @@ static int run(const struct gpud_boot_config *config) {
 
     uint64_t handle_sequence = 0;
     pacha_fd_t control_fd = (pacha_fd_t)config->control_channel_fd;
+    pacha_fd_t hotplug_fd = -1;
+    if (profile_kind == KB2_GPU_PROFILE_I915 && config->netd_endpoint_fd >= 16) {
+        hotplug_fd = pacha_eventfd_create(0, PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_READ |
+            PACHA_FD_RIGHT_WRITE | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_TRANSFER |
+            PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_WAIT, PACHA_FD_FLAG_NONBLOCK);
+        if (hotplug_fd < 16) return -ENOMEM;
+    }
     int notify_restart = 0;
     for (;;) {
         /* One owner serves one generation at a time and retires it fully
@@ -1044,7 +1180,7 @@ static int run(const struct gpud_boot_config *config) {
          * not call-stack scratch space. */
         static struct gpud_generation current;
         error = start_generation(
-            config, controller, &package, handle_sequence, profile_kind, &current);
+            config, controller, &package, handle_sequence, profile_kind, hotplug_fd, &current);
         if (error) {
             if (config->backend == GPUD_BACKEND_PCI_DRM_INSPECT) {
                 /* Startup may fail after the PCI grant reached Linux. The
@@ -1088,6 +1224,14 @@ static int run(const struct gpud_boot_config *config) {
             log_runtime_event(config, "sandbox startup failed", error);
             return error;
         }
+        if (profile_kind == KB2_GPU_PROFILE_I915) {
+            int maximum = gpud_gpu_rpc_backlight(&current.service.gpu,
+                ++current.service.correlation, 2, 0, 0);
+            if (maximum > 0) {
+                int published = publish_backlight(&current.service, config->filed_endpoint_fd);
+                log_runtime_event(config, "backlight sysfs publication", published);
+            }
+        }
         error = gpud_discovery_publish(&discovery, (pacha_fd_t)config->filed_endpoint_fd);
         if (error) {
             log_runtime_event(config, "DRM discovery publication failed", error);
@@ -1124,10 +1268,26 @@ static int run(const struct gpud_boot_config *config) {
             log_runtime_event(config, "PCI DRM probe ready", 0);
 
         int forced = 0, stop_requested = 0;
-        const int restart_error = serve_generation(
-            &current, (pacha_fd_t)config->filed_endpoint_fd, &control_fd,
-            config->backend == GPUD_BACKEND_PCI_DRM_INSPECT,
-            &forced, &stop_requested, config);
+        const int inspect = config->backend == GPUD_BACKEND_PCI_DRM_INSPECT;
+        struct inspect_control watch = {.filed = config->filed_endpoint_fd, .stop = -1};
+        void *worker = NULL;
+        int restart_error = inspect ? gpud_ready_os_event(&watch.stop) : 0;
+        if (!restart_error && inspect)
+            restart_error = gpud_native_worker_start(&watch, monitor_inspect_control, &worker);
+        if (!restart_error)
+            restart_error = serve_generation(&current, &watch, &control_fd,
+                inspect, &forced, &stop_requested, config);
+        /* No further GPU requests can be served. Release the storage caller
+         * before joining a worker which may be waiting for that same FileD. */
+        if (current.service.backlight_fd >= 16) {
+            (void)pacha_fd_close(current.service.backlight_fd);
+            current.service.backlight_fd = -1;
+        }
+        if (worker) {
+            (void)gpud_ready_os_signal(watch.stop);
+            if (gpud_ready_os_join(worker)) abort();
+        }
+        if (watch.stop >= 16) (void)pacha_fd_close(watch.stop);
         if (restart_error)
             log_runtime_event(config, "DRM generation service failed", restart_error);
         int discovery_error = gpud_discovery_remove(&discovery,

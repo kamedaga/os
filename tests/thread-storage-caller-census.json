@@ -335,8 +335,12 @@
         "threadContextLocked": 1
       }
     },
-    "releaseThreadLocked": {
+    "admittedThreadReleaseLocked": {
       "exclusion": "inherited_table",
+      "calls": { "threadContextLocked": 1 }
+    },
+    "releaseThreadLocked": {
+      "exclusion": "table",
       "calls": {
         "threadContextLocked": 1
       }
@@ -546,13 +550,13 @@
         "threadContextLocked": 1
       }
     },
-    "copyCurrentSignalXState": {
+    "copyCurrentSignalState": {
       "exclusion": "table",
       "calls": {
         "threadContextLocked": 1
       }
     },
-    "restoreCurrentSignalXState": {
+    "restoreCurrentSignalReturn": {
       "exclusion": "table",
       "calls": {
         "threadContextLocked": 1

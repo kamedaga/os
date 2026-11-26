@@ -172,8 +172,14 @@ static int64_t io(const lpr_fd_pin_t *pin, const lpr_linux_iovec_t *vectors,
 {
     if (!pin || pin->ops_id != LPR_FD_OPS_UNIX || !pin->state) return -EBADF;
     if (!(pin->effective_rights & (writing ? LPR_FD_RIGHT_WRITE : LPR_FD_RIGHT_READ))) return -EBADF;
-    if (flags & ~(uint64_t)(UX_DONTWAIT | UX_NOSIGNAL | (writing ? 0 : UX_PEEK | UX_TRUNC | UX_CMSG_CLOEXEC)))
+    /* Linux accepts MSG_CMSG_CLOEXEC on sendmsg as an ignored flag;
+     * libwayland uses the same flag set for both transport directions. */
+    if (flags & ~(uint64_t)(UX_DONTWAIT | UX_NOSIGNAL | UX_CMSG_CLOEXEC |
+            (writing ? 0 : UX_PEEK | UX_TRUNC))) {
+        lpr_unix_diag('E', ((struct lpr_unix_socket *)pin->state)->socket,
+            -EOPNOTSUPP, 105, flags);
         return -EOPNOTSUPP;
+    }
     struct lpr_unix_socket *socket = pin->state;
     if (socket->type == UNIX_TRANSPORT_DGRAM)
         return lpr_unix_dgram_io(pin, vectors, count, length, writing, flags, message_flags, ancillary, wait_not_ready);

@@ -62,9 +62,13 @@ int filed_storage_exec_close(filed_runtime_t *rt,uint64_t handle)
 {
     assert(!rt->actor && handle==42);++guards_closed;return 0;
 }
+/* An isolated runtime on key 1: the relay must return exactly this word. */
+#define TEST_STAGED_GATE_WORD 0xcull
 int filed_exec_linux_lpr_prepare_self(filed_runtime_t *rt,filed_handle_id_t handle,
-    const filed_exec_path_t *request,pacha_fd_t *process,pacha_fd_t *thread)
+    const filed_exec_path_t *request,pacha_fd_t *process,pacha_fd_t *thread,
+    uint64_t *pkru_gate_word)
 {
+    *pkru_gate_word=TEST_STAGED_GATE_WORD;
     assert(!rt->actor && handle==42 && !strcmp(request->path,"/bin/true"));
     assert(request->flags==(FILED_EXEC_LINUX_LPR|FILED_EXEC_BOOTSTRAP_FD|FILED_EXEC_SELF));
     assert(!request->inherit_fd_count && !request->inherit_handle_count && !request->fd_patch_count);
@@ -98,7 +102,8 @@ int pacha_ipc_reply(pacha_fd_t fd,const struct pacha_ipc_msg *message)
     kb2_fs_response_t decoded;
     assert(!kb2_fs_response_decode(memory,KB2_FILESYSTEM_RESPONSE_SIZE,&decoded));
     assert(decoded.opcode==KB2_FILESYSTEM_OP_EXEC_SELF && decoded.generation==1);
-    assert(decoded.sequence==7 && decoded.result==expect_result && !decoded.handle);
+    assert(decoded.sequence==7 && decoded.result==expect_result);
+    assert(decoded.handle==(expect_result ? 0 : TEST_STAGED_GATE_WORD));
     if(expect_result) {
         assert(!message->fd_count);return reply_error;
     }
@@ -144,6 +149,7 @@ int filed_storage_executable_mapping(filed_runtime_t *a,uint64_t b) { abort(); }
 int filed_client_create(filed_runtime_t *a,const kb2_fs_request_t *b,const uint8_t *c,size_t d,pacha_fd_t *e,uint64_t *f) { abort(); }
 int filed_client_credentials(filed_runtime_t *a,const kb2_fs_request_t *b,const uint8_t *c,size_t d) { abort(); }
 int filed_client_release(filed_runtime_t *a,struct filed_client *b) { abort(); }
+int filed_clients_reap(filed_runtime_t *a) { (void)a; return 0; }
 int filed_owner_control(filed_runtime_t *a,kb2_fs_request_t *b,const uint8_t *c,size_t d,kb2_fs_response_t *e) { abort(); }
 pacha_fd_t pacha_vmo_create(uint64_t a,uint64_t b,uint32_t c) { abort(); }
 int ph_fs_channel_layout(const struct ph_fs_channel_config *a,size_t *b,size_t *c) { abort(); }
@@ -222,3 +228,10 @@ int filed_storage_snapshot_stat(filed_runtime_t *rt,uint64_t handle,filed_storag
 int filed_storage_snapshot_pread(filed_runtime_t *rt,uint64_t handle,uint64_t offset,
     void *data,size_t length,size_t *got,const filed_storage_stat_t *expected,int *valid)
 { (void)expected;*valid=0;return filed_storage_pread(rt,handle,offset,data,length,got); }
+
+/* relay.c asks for it only when building a FILE_VMO, which this test never does. */
+int filed_storage_memory_backed(filed_runtime_t *rt,uint64_t handle)
+{ (void)rt; (void)handle; abort(); }
+/* SERVICE_BIND for the backlight is not exercised here. */
+int filed_storage_owner_bind_backlight(struct filed_storage_owner *owner,pacha_fd_t fd)
+{ (void)owner; (void)fd; abort(); }

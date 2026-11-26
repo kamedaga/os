@@ -56,7 +56,7 @@ static __attribute__((noinline)) int64_t lpr_i915_query_ioctl(
     void *page = 0, *aux = 0;
     pacha_fd_t aux_fd = -1;
     uint64_t aux_size = 0;
-    const pacha_fd_t page_fd = lpr_create_tty_wire_page(&page);
+    const pacha_fd_t page_fd = lpr_create_drm_wire_page(&page);
     if (page_fd < 0) return page_fd;
     int64_t status = 0;
     if (bytes) {
@@ -104,6 +104,6 @@ static __attribute__((noinline)) int64_t lpr_i915_query_ioctl(
     }
 done:
     lpr_drm_aux_destroy(aux_fd, aux, aux_size);
-    lpr_destroy_tty_wire_page(page_fd, page);
+    lpr_destroy_drm_wire_page(page_fd, page);
     return status;
 }

@@ -21,17 +21,18 @@ static int64_t lpr_ops_filed_close(void *state)
 
 static int64_t lpr_ops_tty_close(void *state)
 {
-    const lpr_tty_backend_t *tty = state;
+    lpr_tty_backend_t *tty = state;
     const int transfer_lease =
         (tty->reserved1 & LPR_BACKEND_TRANSFER_LEASE) != 0;
     const int64_t handle_status = !transfer_lease && tty->handle != 0 ?
         lpr_termd_call_handle(TERMD_OP_HANDLE_CLOSE, tty->handle, 0) : 0;
     const int64_t wait_status = tty->wait_fd.raw >= 16 ?
         lpr_close_native_fd_if_open((uint64_t)tty->wait_fd.raw) : 0;
+    const int64_t metadata_status = tty->metadata.active ? lpr_ops_filed_close(&tty->metadata) : 0;
     const int64_t lease_status = tty->lease_fd.raw >= 16 ?
         lpr_close_native_fd_if_open((uint64_t)tty->lease_fd.raw) : 0;
     return handle_status != 0 ? handle_status :
-        (wait_status != 0 ? wait_status : lease_status);
+        (wait_status != 0 ? wait_status : lease_status != 0 ? lease_status : metadata_status);
 }
 
 static int64_t lpr_ops_drm_close(void *state)
@@ -168,6 +169,7 @@ static int64_t lpr_ops_epoll_close(void *state)
 static int64_t lpr_fd_close_backend(uint8_t ops_id, void *state)
 {
     switch (ops_id) {
+    case LPR_FD_OPS_CGROUP: return lpr_cgroup_close(state);
     case LPR_FD_OPS_FILED: return lpr_ops_filed_close(state);
     case LPR_FD_OPS_DEVICE: return lpr_device_description_close(state);
     case LPR_FD_OPS_INSTALL_DISK:
@@ -327,7 +329,7 @@ int lpr_fd_transfer_prepare(
         if (!tty->active || tty->handle == 0 || tty->wait_fd.raw < 16 ||
             tty->reserved0 > LPR_TTY_BACKEND_PTY_SLAVE)
             return -LPR_LINUX_EOPNOTSUPP;
-        if (capability_fds == 0 || capability_capacity < 2)
+        if (capability_fds == 0 || capability_capacity < (tty->metadata.active ? 3u : 2u))
             return -LPR_LINUX_EMSGSIZE;
         const pacha_fd_t wait_fd =
             lpr_transfer_duplicate_capability(tty->wait_fd.raw);
@@ -357,6 +359,25 @@ int lpr_fd_transfer_prepare(
         capability_fds[0] = wait_fd;
         capability_fds[1] = lease_fd;
         *out_capability_count = 2;
+        if (tty->metadata.active) {
+            lpr_fd_pin_t inode_pin=*pin;
+            inode_pin.ops_id=LPR_FD_OPS_FILED;
+            inode_pin.state=(void*)&tty->metadata;
+            inode_pin.effective_rights=LPR_FD_RIGHT_STAT|LPR_FD_RIGHT_DUP;
+            struct unix_transfer_item inode_item;
+            uint32_t count=0;
+            int error=lpr_fd_transfer_prepare(&inode_pin,&inode_item,capability_fds+2,
+                capability_capacity-2,&count);
+            if (error) {
+                (void)lpr_close_native_fd_if_open(wait_fd);
+                (void)lpr_close_native_fd_if_open(lease_fd);
+                *out_capability_count=0;
+                return error;
+            }
+            item->metadata_object=inode_item.object;
+            item->capability_count=3;
+            *out_capability_count=3;
+        }
         return 0;
     }
     if (pin->ops_id == LPR_FD_OPS_INPUT) {
@@ -368,35 +389,45 @@ int lpr_fd_transfer_prepare(
             return -LPR_LINUX_EMSGSIZE;
         const pacha_fd_t wait_fd = lpr_transfer_duplicate_capability(input->wait_fd.raw);
         if (wait_fd < 0) return wait_fd;
-        pacha_fd_t lease_fd = -1;
-        pacha_fd_t remote_lease_fd = -1;
-        const int pair_status = lpr_native_wait_pair(&lease_fd, &remote_lease_fd);
-        if (pair_status != 0) {
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            return pair_status;
-        }
         const pacha_fd_t ring_fd = lpr_transfer_duplicate_capability(input->ring_fd.raw);
         if (ring_fd < 0) {
             (void)lpr_close_native_fd_if_open(wait_fd);
-            (void)lpr_close_native_fd_if_open(lease_fd);
-            (void)lpr_close_native_fd_if_open(remote_lease_fd);
             return ring_fd;
         }
-        uint64_t ticket = 0;
-        const int64_t status = lpr_input_transfer_dup_handle(
-            input->handle, remote_lease_fd, &ticket);
-        if (status != 0) {
-            (void)lpr_close_native_fd_if_open(ring_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)remote_lease_fd);
-            return (int)status;
-        }
-        if (ticket != input->handle) {
-            (void)lpr_close_native_fd_if_open(ring_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
-            return -LPR_LINUX_EIO;
+        pacha_fd_t lease_fd = -1;
+        uint64_t ticket = input->handle;
+        if (input->reserved1 & LPR_BACKEND_TRANSFER_LEASE) {
+            /* A forwarding broker retains the received OFD lease; it need
+             * not have authority to open arbitrary input devices. */
+            lease_fd = lpr_transfer_duplicate_capability(input->lease_fd.raw);
+            if (lease_fd < 0) {
+                (void)lpr_close_native_fd_if_open(wait_fd);
+                (void)lpr_close_native_fd_if_open(ring_fd);
+                return lease_fd;
+            }
+        } else {
+            pacha_fd_t remote_lease_fd = -1;
+            const int pair_status = lpr_native_wait_pair(&lease_fd, &remote_lease_fd);
+            if (pair_status != 0) {
+                (void)lpr_close_native_fd_if_open(wait_fd);
+                (void)lpr_close_native_fd_if_open(ring_fd);
+                return pair_status;
+            }
+            const int64_t status = lpr_input_transfer_dup_handle(
+                input->handle, remote_lease_fd, &ticket);
+            if (status != 0) {
+                (void)lpr_close_native_fd_if_open(ring_fd);
+                (void)lpr_close_native_fd_if_open(wait_fd);
+                (void)lpr_close_native_fd_if_open(lease_fd);
+                (void)lpr_close_native_fd_if_open(remote_lease_fd);
+                return (int)status;
+            }
+            if (ticket != input->handle) {
+                (void)lpr_close_native_fd_if_open(ring_fd);
+                (void)lpr_close_native_fd_if_open(wait_fd);
+                (void)lpr_close_native_fd_if_open(lease_fd);
+                return -LPR_LINUX_EIO;
+            }
         }
         item->object = ticket | ((uint64_t)input->event_index << 56u);
         item->flags = input->flags & ~(uint32_t)LPR_LINUX_O_CLOEXEC;
@@ -416,26 +447,40 @@ int lpr_fd_transfer_prepare(
         const pacha_fd_t wait_fd = lpr_transfer_duplicate_capability(drm->wait_fd.raw);
         if (wait_fd < 0) return wait_fd;
         pacha_fd_t lease_fd = -1;
-        pacha_fd_t remote_lease_fd = -1;
-        const int pair_status = lpr_native_wait_pair(&lease_fd, &remote_lease_fd);
-        if (pair_status != 0) {
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            return pair_status;
+        uint64_t ticket = drm->handle;
+        if (drm->reserved1 & LPR_BACKEND_TRANSFER_LEASE) {
+            /* The imported lease already retains this OFD until every
+             * escrow/recipient copy closes. Forward that authority without
+             * requiring the broker to have a global GPU client endpoint. */
+            lease_fd = lpr_transfer_duplicate_capability(drm->lease_fd.raw);
+            if (lease_fd < 0) {
+                (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
+                return lease_fd;
+            }
+        } else {
+            pacha_fd_t remote_lease_fd = -1;
+            const int pair_status = lpr_native_wait_pair(&lease_fd, &remote_lease_fd);
+            if (pair_status != 0) {
+                (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
+                return pair_status;
+            }
+            const int64_t status = lpr_drm_transfer_dup_handle(
+                drm->handle, remote_lease_fd, &ticket);
+            if (status != 0) {
+                (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
+                (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
+                (void)lpr_close_native_fd_if_open((uint64_t)remote_lease_fd);
+                return (int)status;
+            }
+            if (ticket != drm->handle) {
+                (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
+                (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
+                return -LPR_LINUX_EIO;
+            }
         }
-        uint64_t ticket = 0;
-        const int64_t status = lpr_drm_transfer_dup_handle(
-            drm->handle, remote_lease_fd, &ticket);
-        if (status != 0) {
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)remote_lease_fd);
-            return (int)status;
-        }
-        if (ticket != drm->handle) {
-            (void)lpr_close_native_fd_if_open((uint64_t)wait_fd);
-            (void)lpr_close_native_fd_if_open((uint64_t)lease_fd);
-            return -LPR_LINUX_EIO;
-        }
+        /* Descriptive metadata only: gpud keeps the node authority on the
+         * unchanged handle/session, independently of this sender value. */
+        item->provider_data = drm->node_kind;
         item->object = ticket;
         item->flags = drm->flags & ~(uint32_t)LPR_LINUX_O_CLOEXEC;
         item->capability_count = 2;
@@ -468,6 +513,21 @@ int lpr_fd_transfer_prepare(
         capability_fds[0] = native_fd;
         capability_fds[1] = lease_fd;
         *out_capability_count = 2;
+        return 0;
+    }
+    if (pin->ops_id == LPR_FD_OPS_PIPE) {
+        const lpr_pipe_backend_t *pipe = pin->state;
+        if (!pipe->active || pipe->native.raw < 16) return -LPR_LINUX_EBADF;
+        if (!capability_fds || capability_capacity < 1) return -LPR_LINUX_EMSGSIZE;
+        const pacha_fd_t native = lpr_transfer_duplicate_capability(pipe->native.raw);
+        if (native < 0) return native;
+        /* Retain the existing endpoint, including its peer and shared flags.
+         * Closing the sender must not turn a transferred pipe into EOF. */
+        item->object = 1;
+        item->flags = pipe->flags & ~(uint32_t)LPR_LINUX_O_CLOEXEC;
+        item->capability_count = 1;
+        capability_fds[0] = native;
+        *out_capability_count = 1;
         return 0;
     }
     if (pin->ops_id == LPR_FD_OPS_SYNC_FILE) {
@@ -518,9 +578,10 @@ int lpr_fd_transfer_stage_batch(
     int status = 0;
     for (; prepared_count < item_count; ++prepared_count) {
         const struct unix_transfer_item *item = &items[prepared_count];
-        if (item->object == 0 ||
+        if (item->object == 0 || (item->metadata_object && item->provider!=LPR_FD_OPS_TTY) ||
             (item->provider != LPR_FD_OPS_TTY &&
              item->provider != LPR_FD_OPS_FILED && item->provider != LPR_FD_OPS_SOCKET &&
+             item->provider != LPR_FD_OPS_DRM &&
              item->provider_data != 0) ||
             (item->rights & ~known_rights) != 0 ||
             item->capability_first != next_capability ||
@@ -565,7 +626,9 @@ int lpr_fd_transfer_stage_batch(
                 status=-LPR_LINUX_EINVAL;break;
             }
         } else if (item->provider == LPR_FD_OPS_TTY) {
-            if (item->capability_count != 2 ||
+            if (item->capability_count != (item->metadata_object ? 3u : 2u) ||
+                item->metadata_object>UINT32_MAX ||
+                (item->metadata_object && item_capabilities[2]<16) ||
                 item->provider_data > LPR_TTY_BACKEND_PTY_SLAVE ||
                 item_capabilities[0] < 16 || item_capabilities[1] < 16)
             {
@@ -581,7 +644,8 @@ int lpr_fd_transfer_stage_batch(
             }
             handle = lpr_transfer_input_handle(item->object);
         } else if (item->provider == LPR_FD_OPS_DRM) {
-            if (item->capability_count != 2 || item_capabilities[0] < 16 ||
+            if (item->provider_data > LPR_DRM_NODE_RENDER ||
+                item->capability_count != 2 || item_capabilities[0] < 16 ||
                 item_capabilities[1] < 16)
             {
                 status = -LPR_LINUX_EINVAL;
@@ -611,6 +675,26 @@ int lpr_fd_transfer_stage_batch(
                 ((item->flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDWR &&
                  (item->flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDONLY))
             {
+                status = -LPR_LINUX_EINVAL;
+                break;
+            }
+        } else if (item->provider == LPR_FD_OPS_PIPE) {
+            struct pacha_fd_info info;
+            if (item->object != 1 || item->capability_count != 1 ||
+                item_capabilities[0] < 16 ||
+                !lpr_native_fd_info(item_capabilities[0], &info) ||
+                info.kind != PACHA_FD_KIND_PIPE) {
+                status = -LPR_LINUX_EINVAL;
+                break;
+            }
+            const uint32_t flags = lpr_pipe_flags_from_info(&info);
+            const uint64_t allowed = LPR_FD_RIGHT_STAT | LPR_FD_RIGHT_DUP |
+                LPR_FD_RIGHT_IOCTL |
+                ((info.rights & PACHA_FD_RIGHT_READ) ? LPR_FD_RIGHT_READ : 0) |
+                ((info.rights & PACHA_FD_RIGHT_WRITE) ? LPR_FD_RIGHT_WRITE : 0);
+            if ((item->rights & ~allowed) ||
+                (item->flags & LPR_LINUX_O_ACCMODE) != (flags & LPR_LINUX_O_ACCMODE) ||
+                (item->flags & ~(uint32_t)(LPR_LINUX_O_ACCMODE | LPR_LINUX_O_NONBLOCK))) {
                 status = -LPR_LINUX_EINVAL;
                 break;
             }
@@ -685,6 +769,18 @@ int lpr_fd_transfer_stage_batch(
             tty->wait_fd.raw = item_capabilities[0];
             tty->lease_fd.raw = item_capabilities[1];
             tty->reserved1 |= LPR_BACKEND_TRANSFER_LEASE;
+            if (item->metadata_object) {
+                uint64_t inode=item->metadata_object;
+                status=lpr_filed_adopt(&inode,item_capabilities[2]);
+                if (status) {
+                    (void)lpr_backend_state_free(states[prepared_count],state_bytes);
+                    states[prepared_count]=0;
+                    break;
+                }
+                tty->metadata=(lpr_filed_backend_t){.active=1,.flags=LPR_LINUX_O_PATH,
+                    .handle=inode,.lease_handle=item->metadata_object,
+                    .lease_fd.raw=item_capabilities[2],.reserved2=LPR_BACKEND_TRANSFER_LEASE};
+            }
         } else if (item->provider == LPR_FD_OPS_INPUT) {
             lpr_input_backend_t *input = states[prepared_count];
             input->active = 1;
@@ -696,6 +792,13 @@ int lpr_fd_transfer_stage_batch(
             input->lease_fd.raw = item_capabilities[1];
             input->ring_fd.raw = item_capabilities[2];
             input->ring_address = 0;
+        } else if (item->provider == LPR_FD_OPS_PIPE) {
+            lpr_pipe_backend_t *pipe = states[prepared_count];
+            pipe->active = 1;
+            pipe->flags = (uint32_t)linux_flags;
+            pipe->readable = (linux_flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_WRONLY;
+            pipe->writable = (linux_flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDONLY;
+            pipe->native.raw = item_capabilities[0];
         } else if (item->provider == LPR_FD_OPS_SYNC_FILE) {
             lpr_sync_file_backend_t *sync_file = states[prepared_count];
             sync_file->active = 1;
@@ -726,6 +829,7 @@ int lpr_fd_transfer_stage_batch(
             drm->active = 1;
             drm->flags = (uint32_t)linux_flags;
             drm->handle = handle;
+            drm->node_kind = (uint8_t)item->provider_data;
             drm->reserved1 |= LPR_BACKEND_TRANSFER_LEASE;
             drm->wait_fd.raw = item_capabilities[0];
             drm->lease_fd.raw = item_capabilities[1];
@@ -806,6 +910,7 @@ int64_t lpr_fd_prepare_dup(uint64_t fd)
 static int lpr_fd_io_supported(uint8_t ops_id, uint32_t operation)
 {
     switch (ops_id) {
+    case LPR_FD_OPS_CGROUP:
     case LPR_FD_OPS_FILED:
     case LPR_FD_OPS_DEVICE:
     case LPR_FD_OPS_INSTALL_DISK:
@@ -831,12 +936,57 @@ static int lpr_fd_io_supported(uint8_t ops_id, uint32_t operation)
     }
 }
 
+enum { LPR_SIOCGIFNAME = 0x8910, LPR_SIOCGIFINDEX = 0x8933 };
+
+static int64_t lpr_netdev_identity(uint64_t request, uint64_t arg)
+{
+    if (!arg) return -LPR_LINUX_EFAULT;
+    struct { char name[16]; int32_t index; } *ifr = (void *)(uintptr_t)arg;
+    if (request == LPR_SIOCGIFINDEX && lpr_memcmp(ifr->name, "net0", sizeof("net0")))
+        return -LPR_LINUX_ENODEV;
+
+    /* netd publishes this index only while its primary device is attached. */
+    uint64_t handle;
+    int64_t status = lpr_filed_open_handle_at((uint64_t)(int64_t)LPR_LINUX_AT_FDCWD,
+        "/sys/class/net/net0/ifindex", LPR_LINUX_O_RDONLY, 0, &handle, 0);
+    if (status) return status == -LPR_LINUX_ENOENT ? -LPR_LINUX_ENODEV : status;
+    char bytes[16];
+    kb2_fs_request_t read = {.opcode = KB2_FILESYSTEM_OP_PREAD, .handle = handle,
+        .length = sizeof(bytes)};
+    kb2_fs_response_t response;
+    status = lpr_fs_call(&read, 0, 0, 0, 0, bytes, sizeof(bytes), &response, -1, 0);
+    int64_t closed = lpr_filed_close_handle(handle);
+    if (status < 0 || closed) return status < 0 ? status : closed;
+    size_t n = response.data_length;
+    if ((uint64_t)status != n) return -LPR_LINUX_EIO;
+    if (n < 2 || n > sizeof(bytes) || bytes[n - 1] != '\n') return -LPR_LINUX_EIO;
+    int32_t index = 0;
+    for (size_t i = 0; i < n - 1; ++i) {
+        int digit = bytes[i] - '0';
+        if (digit < 0 || digit > 9 || index > (INT32_MAX - digit) / 10) return -LPR_LINUX_EIO;
+        index = index * 10 + digit;
+    }
+    if (!index) return -LPR_LINUX_ENODEV;
+    if (request == LPR_SIOCGIFINDEX) ifr->index = index;
+    else {
+        if (ifr->index != index) return -LPR_LINUX_ENODEV;
+        lpr_memset(ifr->name, 0, sizeof(ifr->name));
+        lpr_memcpy(ifr->name, "net0", sizeof("net0"));
+    }
+    return 0;
+}
+
 static int64_t lpr_fd_dispatch_direct(
     const lpr_fd_pin_t *pin,
     uint64_t arg0,
     uint64_t arg1,
     uint32_t operation, unsigned *wait_not_ready __attribute__((unused)))
 {
+    if (operation == 4 && (arg0 == LPR_SIOCGIFNAME || arg0 == LPR_SIOCGIFINDEX) &&
+        (pin->ops_id == LPR_FD_OPS_SOCKET || pin->ops_id == LPR_FD_OPS_UNIX))
+        return lpr_netdev_identity(arg0, arg1);
+    if (pin->ops_id == LPR_FD_OPS_CGROUP)
+        return lpr_cgroup_io(pin, arg0, arg1, operation);
     if (pin->ops_id == LPR_FD_OPS_UNIX) {
         if (operation <= 1) return lpr_unix_socket_io(pin, arg0, arg1, operation == 1, 0, wait_not_ready);
         if (operation <= 3) return arg1 > 1024 ? -LPR_LINUX_EINVAL : arg1 == 0 ? 0 :
@@ -872,7 +1022,7 @@ static int64_t lpr_fd_dispatch_direct(
     case 1: return lpr_backend_write(pin->fd, arg0, arg1, wait_not_ready);
     case 2: return lpr_backend_readv(pin, arg0, arg1, wait_not_ready);
     case 3: return lpr_backend_writev(pin->fd, arg0, arg1, wait_not_ready);
-    case 4: return lpr_backend_ioctl(pin->fd, arg0, arg1, wait_not_ready);
+    case 4: return lpr_backend_ioctl(pin, arg0, arg1, wait_not_ready);
     case 5: return lpr_backend_fstat(pin->fd, arg0);
     default: return -LPR_LINUX_EOPNOTSUPP;
     }
@@ -975,6 +1125,7 @@ static int64_t lpr_filed_statfs_handle(uint64_t handle, uint64_t statfsbuf)
 int64_t lpr_linux_fstatfs(uint64_t fd, uint64_t statfsbuf)
 {
     if (statfsbuf == 0) return -LPR_LINUX_EFAULT;
+    if (lpr_cgroup_active(fd)) return lpr_cgroup_statfs(statfsbuf);
     if (!lpr_fd_is_filed(fd)) return -LPR_LINUX_EBADF;
     const int64_t binding_status = lpr_filed_endpoint_ready();
     if (binding_status) return binding_status;
@@ -987,6 +1138,8 @@ int64_t lpr_linux_statfs(uint64_t path_raw, uint64_t statfsbuf)
 {
     const char *path = (const char *)(uintptr_t)path_raw;
     if (path == 0 || statfsbuf == 0) return -LPR_LINUX_EFAULT;
+    int64_t cg_status;
+    if (lpr_cgroup_path((uint64_t)-100, path, LPR_CGROUP_STATFS, statfsbuf, &cg_status)) return cg_status;
     uint64_t handle = 0;
     int64_t status = lpr_filed_open_handle_at(
         (uint64_t)(int64_t)LPR_LINUX_AT_FDCWD,

@@ -82,6 +82,9 @@ static bool PageHighMem(struct page *p) { return p->high; }
 static bool PageReserved(struct page *p) { return p->reserved; }
 static bool is_zone_device_page(struct page *p) { return p->device; }
 static int page_count(struct page *p) { return (int)p->refs; }
+static void kobox_linux_resident_assert_page(struct page *p) {
+    assert(p && !p->reserved && p->pfn<RAM_PAGES);
+}
 static unsigned long page_to_pfn(struct page *p) { return p->pfn; }
 static void *page_address(struct page *p) { return (void *)(BASE+(p->pfn<<PAGE_SHIFT)); }
 static void get_page(struct page *p) { ++p->refs; }
@@ -250,7 +253,7 @@ static void normal(void) {
         assert(!kobox_cache_lease_restore_wb(lease));all_wb();
         unsigned frees_before=free_calls;
         assert(!kobox_cache_lease_restore_wb(lease) && free_calls==frees_before);
-        if(mode) { assert(remote_calls && reserve_calls==3 && free_calls==3); }
+        if(mode) { assert(remote_calls && reserve_calls==3 && free_calls==3 && !native_attempts[1]); }
         destroy(&lease);
     }
 }
@@ -272,10 +275,23 @@ static void refusal_and_allocation(void) {
     assert(kobox_cache_lease_acquire(lease,2)==-EINVAL);
     assert(!kobox_cache_lease_restore_wb(lease));destroy(&lease);
 }
+static void sparse_lease_overlap(void) {
+    struct cache_page a_pages[] = {{.pfn=4}, {.pfn=8}, {.pfn=13}};
+    struct cache_page b_pages[] = {{.pfn=6}, {.pfn=14}};
+    struct kobox_cache_lease a = {.pages=a_pages, .count=3};
+    struct kobox_cache_lease b = {.pages=b_pages, .count=2};
+
+    assert(!leases_share_page(&a,&b) && !leases_share_page(&b,&a));
+    b_pages[1].pfn=13;
+    assert(leases_share_page(&a,&b) && leases_share_page(&b,&a));
+    b_pages[0].pfn=14;
+    b_pages[1].pfn=16;
+    assert(!leases_share_page(&a,&b) && !leases_share_page(&b,&a));
+}
 static void partial_and_phase_failures(void) {
-    for(unsigned mode=1;mode<=3;mode+=2) {
+    {
         reset();struct kobox_cache_lease *lease=make(false);
-        partial_fail_mode=(int)mode;partial_failures_left=1;
+        partial_fail_mode=KOBOX_LINUX_MEMORY_CACHE_WC;partial_failures_left=1;
         assert(kobox_cache_lease_acquire(lease,3)==-EAGAIN);
         assert(status(lease).state==KOBOX_CACHE_RESTORED && status(lease).native_error==-EAGAIN);
         assert(mirror_calls==1); /* Only WB rollback; its PTE edit is a no-op. */
@@ -284,9 +300,15 @@ static void partial_and_phase_failures(void) {
     reset();struct kobox_cache_lease *lease=make(true);reserve_fail_page=6;
     assert(kobox_cache_lease_acquire(lease,3)==-EBUSY);all_wb();
     assert(free_per_page[4]==1 && free_per_page[6]==0 && free_per_page[10]==0);destroy(&lease);
-    reset();lease=make(false);mirror_failures_left=1;mirror_fail_after=1;
-    assert(kobox_cache_lease_acquire(lease,3)==-ENOMEM);
-    assert(status(lease).cpa_error==-ENOMEM);all_wb();assert(free_calls==3);destroy(&lease);
+    const unsigned int shadow_modes[] = {
+        KOBOX_LINUX_MEMORY_CACHE_UC_MINUS, KOBOX_LINUX_MEMORY_CACHE_WC,
+    };
+    for (size_t i = 0; i < sizeof(shadow_modes) / sizeof(shadow_modes[0]); ++i) {
+        reset();lease=make(false);mirror_failures_left=1;mirror_fail_after=1;
+        mirror_fail_cache=shadow_modes[i];
+        assert(kobox_cache_lease_acquire(lease,3)==-ENOMEM);
+        assert(status(lease).cpa_error==-ENOMEM);all_wb();assert(free_calls==3);destroy(&lease);
+    }
     reset();lease=make(false);wb_failures_left=1;
     assert(kobox_cache_lease_acquire(lease,3)==-ENOMEM);
     assert(status(lease).state==KOBOX_CACHE_RESTORED && !reserve_calls);
@@ -318,7 +340,7 @@ static void retained_retry(void) {
     assert(kobox_cache_lease_acquire(lease,3)==-EIO);
     assert(status(lease).state==KOBOX_CACHE_RETAINED && !owner_puts && !free_calls);
     for(unsigned i=4;i<=6;++i)assert(shadow_cache[i]==0);
-    assert(native_cache[4]==3 && native_cache[5]==1);
+    assert(native_cache[4]==KOBOX_LINUX_MEMORY_CACHE_WC && native_cache[5]==KOBOX_LINUX_MEMORY_CACHE_WB);
     assert(!kobox_cache_lease_restore_wb(lease));all_wb();destroy(&lease);
 
     reset();lease=make(false);assert(!kobox_cache_lease_acquire(lease,3));
@@ -460,7 +482,7 @@ static void vmap_cache_cases(void) {
 
 int main(void) {
     normal();refusal_and_allocation();partial_and_phase_failures();retained_retry();boundaries_and_fatal();
-    registry_publication();vmap_cache_cases();
+    sparse_lease_overlap();registry_publication();vmap_cache_cases();
     puts("CACHE_LEASE actual engine+early_boot hooks WB/WC/partial-host/UC-minus/CPA rollback: PASS");
     puts("CACHE_LEASE retained retry/owner refs/exactly-once memtype/remote CPU/outside fatal/fresh drain: PASS");
     puts("CACHE_LEASE old unmanaged publisher exclusion/WB recheck/reference rollback: PASS");

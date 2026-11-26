@@ -12,6 +12,7 @@ const user_vm = @import("../memory/user_vm.zig");
 const user_copy = @import("../user_copy.zig");
 const halt = @import("../halt.zig");
 const resource_pages = @import("resource_pages.zig");
+const acpi_snapshot = @import("acpi_snapshot.zig");
 
 const init_bootstrap_abi = boot_abi.init_bootstrap_abi;
 const service_registry_abi = boot_abi.service_registry_abi;
@@ -267,6 +268,7 @@ pub fn publishInitBootstrapDescriptorPage(
     user_page_paddr: u64,
     bootfs_setup: BootFsImageSetup,
     framebuffer_info: ?boot_resources.FramebufferInfo,
+    firmware: acpi_snapshot.Snapshot,
 ) void {
     var bytes: [4096]u8 align(@alignOf(init_bootstrap_abi.DescriptorPage)) = [_]u8{0} ** 4096;
     const page: *init_bootstrap_abi.DescriptorPage = @ptrCast(&bytes);
@@ -274,6 +276,8 @@ pub fn publishInitBootstrapDescriptorPage(
     page.size = @sizeOf(init_bootstrap_abi.DescriptorPage);
     page.spawn_page_count = init_bootstrap_layout.builtin_spawn_pages.len;
     page.boot_image_count = init_bootstrap_abi.builtin_boot_images.len;
+    page.acpi_tables_fd = firmware.fd;
+    page.acpi_tables_bytes = firmware.size;
     page.bootfs_archive = .{
         .flags = init_bootstrap_abi.boot_archive_flag_present,
         .image_va = init_bootstrap_layout.bootfs_image_va,
@@ -332,6 +336,7 @@ pub fn setupInitBootstrapResources(
     bootfs_stage_pages: []resource_pages.StagedPage,
     bootfs_size: usize,
     framebuffer_info: ?boot_resources.FramebufferInfo,
+    rsdp: u64,
     free_list: *kernel.FreePageList,
 ) void {
     const config_page = process_factory.allocAndMapOwnedPageForProcessOrHalt(
@@ -378,10 +383,15 @@ pub fn setupInitBootstrapResources(
         free_list,
     );
     publishInitBootstrapConfigPage(config_page.paddr, init_bootstrap_layout.descriptor_page_va);
+    const firmware = acpi_snapshot.create(state, init_process_principal, rsdp, free_list) catch |err| blk: {
+        kernel_log.writeFmt("boot: ACPI table snapshot unavailable: {s}\n", .{@errorName(err)});
+        break :blk acpi_snapshot.Snapshot{};
+    };
     publishInitBootstrapDescriptorPage(
         descriptor_page.paddr,
         bootfs_setup,
         framebuffer_info,
+        firmware,
     );
     refreshInitBootLogSnapshot(state, init_process_principal);
 }

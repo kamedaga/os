@@ -19,6 +19,7 @@
     PACHA_FD_RIGHT_SEND | PACHA_FD_RIGHT_RECV | PACHA_FD_RIGHT_CALL)
 
 struct service_session {
+    size_t wait_index;
     struct service_session *next;
     struct unix_session *session;
     pacha_fd_t control_fd;
@@ -62,6 +63,7 @@ static void server_dump(struct service_session *s)
 #endif
 
 struct service_thread {
+    size_t wait_index;
     struct service_thread *next;
     struct service_session *session;
     uint64_t owner;
@@ -74,6 +76,7 @@ struct service_watch {
 };
 
 struct service_waiter {
+    size_t wait_index;
     struct service_waiter *next;
     struct service_session *session;
     struct service_watch *watches;
@@ -91,6 +94,7 @@ struct service_readiness {
 };
 struct service_path { struct service_path *next; uint64_t socket, hold; };
 struct service_handoff {
+    size_t wait_index;
     struct service_handoff *next;
     uint64_t id, socket, target;
     pacha_fd_t fd, imported;
@@ -1142,12 +1146,28 @@ static int receive_one(struct unix_service *service, struct service_session *ses
     return 0;
 }
 
+/* Slot zero belongs to admin. A newly allocated endpoint therefore has
+ * no result until it participates in the following wait. */
+static uint64_t wait_events(const struct pacha_service_wait_set *set,
+    size_t index, pacha_fd_t fd)
+{
+    if (!index || index >= set->count || set->fds[index].fd != (uint64_t)fd) return 0;
+    return set->fds[index].revents;
+}
+
+static int add_wait(struct pacha_service_wait_set *set, size_t *index,
+    pacha_fd_t fd, uint32_t events)
+{
+    *index = set->count;
+    return pacha_service_wait_add(set, fd, events);
+}
+
 static void reap(struct unix_service *service, const struct pacha_service_wait_set *set)
 {
     struct service_handoff **handoff_cursor = &service->handoffs;
     while (*handoff_cursor) {
         struct service_handoff *handoff = *handoff_cursor;
-        if (!(pacha_service_wait_revents(set, handoff->fd) & PACHA_FD_EVENT_HANGUP)) {
+        if (!(wait_events(set, handoff->wait_index, handoff->fd) & PACHA_FD_EVENT_HANGUP)) {
             handoff_cursor = &handoff->next; continue;
         }
         *handoff_cursor = handoff->next;
@@ -1158,7 +1178,7 @@ static void reap(struct unix_service *service, const struct pacha_service_wait_s
     struct service_thread **thread_cursor = &service->threads;
     while (*thread_cursor) {
         struct service_thread *thread = *thread_cursor;
-        if (!(pacha_service_wait_revents(set, thread->thread_fd) & PACHA_FD_EVENT_READABLE)) {
+        if (!(wait_events(set, thread->wait_index, thread->thread_fd) & PACHA_FD_EVENT_READABLE)) {
             thread_cursor = &thread->next;
             continue;
         }
@@ -1173,14 +1193,14 @@ static void reap(struct unix_service *service, const struct pacha_service_wait_s
     struct service_waiter *waiter = service->waiters;
     while (waiter) {
         struct service_waiter *next = waiter->next;
-        if (pacha_service_wait_revents(set, waiter->notify_fd) & PACHA_FD_EVENT_HANGUP)
+        if (wait_events(set, waiter->wait_index, waiter->notify_fd) & PACHA_FD_EVENT_HANGUP)
             drop_waiter(service, waiter);
         waiter = next;
     }
     struct service_session **cursor = &service->sessions;
     while (*cursor) {
         struct service_session *session = *cursor;
-        if (!(pacha_service_wait_revents(set, session->control_fd) & PACHA_FD_EVENT_HANGUP)) {
+        if (!(wait_events(set, session->wait_index, session->control_fd) & PACHA_FD_EVENT_HANGUP)) {
             cursor = &session->next;
             continue;
         }
@@ -1221,19 +1241,20 @@ int unix_service_run(const struct unix_boot_config *config)
     (void)pacha_fd_close((int)config->ready_channel);
     puts("[unixd] ready");
     fflush(stdout);
-    static struct pacha_fd_wait_retained retained_wait;
+    static struct pacha_fd_wait_retained_item large_wait[PACHA_PERSISTENT_POLL_MAX_FDS];
+    static struct pacha_fd_wait_retained retained_wait = { .large = &large_wait };
     for (;;) {
         struct pacha_service_wait_set set;
         int status = pacha_service_wait_init(&set, service.admin);
         for (struct service_session *session = service.sessions; status == 0 && session; session = session->next)
-            status = pacha_service_wait_add(&set, session->control_fd,
+            status = add_wait(&set, &session->wait_index, session->control_fd,
                 PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP);
         for (struct service_thread *thread = service.threads; status == 0 && thread; thread = thread->next)
-            status = pacha_service_wait_add(&set, thread->thread_fd, PACHA_FD_EVENT_READABLE);
+            status = add_wait(&set, &thread->wait_index, thread->thread_fd, PACHA_FD_EVENT_READABLE);
         for (struct service_handoff *handoff = service.handoffs; status == 0 && handoff; handoff = handoff->next)
-            status = pacha_service_wait_add(&set, handoff->fd, PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP);
+            status = add_wait(&set, &handoff->wait_index, handoff->fd, PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP);
         for (struct service_waiter *waiter = service.waiters; status == 0 && waiter; waiter = waiter->next)
-            status = pacha_service_wait_add(&set, waiter->notify_fd, PACHA_FD_EVENT_HANGUP);
+            status = add_wait(&set, &waiter->wait_index, waiter->notify_fd, PACHA_FD_EVENT_HANGUP);
         if (status != 0) {
             fprintf(stderr, "[unixd] wait capacity exhausted count=%llu\n", (unsigned long long)set.count);
             return 5;
@@ -1248,13 +1269,13 @@ int unix_service_run(const struct unix_boot_config *config)
         /* WAIT_MANY is level-triggered: queues left nonempty by the fairness
          * budget wake the next iteration. Do not probe every idle client on
          * each request; newly added endpoints join the next wait snapshot. */
-        if (pacha_service_wait_revents(&set, service.admin) & PACHA_FD_EVENT_READABLE)
+        if (set.fds[0].revents & PACHA_FD_EVENT_READABLE)
             for (unsigned i = 0; i < 8 && receive_one(&service, NULL, NULL) == 0; i++) {}
         for (struct service_session *session = service.sessions; session; session = session->next)
-            if (pacha_service_wait_revents(&set, session->control_fd) & PACHA_FD_EVENT_READABLE)
+            if (wait_events(&set, session->wait_index, session->control_fd) & PACHA_FD_EVENT_READABLE)
                 for (unsigned i = 0; i < 8 && receive_one(&service, session, NULL) == 0; i++) {}
         for (struct service_handoff *handoff = service.handoffs; handoff; handoff = handoff->next)
-            if (pacha_service_wait_revents(&set, handoff->fd) & PACHA_FD_EVENT_READABLE)
+            if (wait_events(&set, handoff->wait_index, handoff->fd) & PACHA_FD_EVENT_READABLE)
                 for (unsigned i = 0; i < 8 && receive_one(&service, NULL, handoff) == 0; i++) {}
     }
 }

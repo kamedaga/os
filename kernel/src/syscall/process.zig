@@ -12,6 +12,7 @@ const sc = @import("numbers.zig");
 const runtime = @import("runtime.zig");
 const fd_syscall = @import("fd.zig");
 const x86_platform = @import("../arch/x86_64/platform.zig");
+const pkru_gate = @import("../syscall_pkru_gate.zig");
 const perf = @import("../smp_perf.zig");
 
 const fd_abi = abi_root.fd_abi;
@@ -319,7 +320,10 @@ fn exitProcessAfterTeardown(
 }
 
 fn createProcess(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
-    if ((frame.rdi & ~process_abi.process_known_flags_mask) != 0) return sc.syscall_err_invalid;
+    // Decode before any allocation: an unsupported request fails without
+    // creating a process that would run with weaker isolation than asked.
+    const gate = pkru_gate.decodeCreate(frame.rdi, frame.r9, x86_platform.pku_enabled != 0) catch
+        return sc.syscall_err_invalid;
     if ((frame.rsi & ~kernel.fd_known_rights_mask) != 0 or
         (frame.rdx & ~@as(u64, kernel.fd_known_flags_mask)) != 0 or
         frame.r8 > process_abi.process_create_max_grants) return sc.syscall_err_invalid;
@@ -352,7 +356,7 @@ fn createProcess(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalI
         }
         _ = state.removeProcessDescriptor(principal);
     };
-    user_vm.buildEmptyUserAddressSpace(principal) catch |err| return addressSpacePreparationStatus(err);
+    user_vm.buildEmptyUserAddressSpace(principal, gate) catch |err| return addressSpacePreparationStatus(err);
     state.grantFdsForProcessCreate(proc, principal, grants[0..count], h.free_list) catch |err| {
         return switch (err) {
             kernel.KernelError.TableFull, kernel.KernelError.OutOfFreePages => sc.syscall_err_alloc,
@@ -510,7 +514,10 @@ fn cloneCurrentProcessForFork(comptime Scheduler: type, h: anytype, state: *kern
     };
 
     if (comptime ForkProfile.enabled) fork_sample.mark(.empty_as);
-    user_vm.buildEmptyUserAddressSpace(child) catch |err|
+    // The child continues the parent's image, so it must keep the parent's
+    // SYSCALL admission; without the copy fork would be a way to drop it.
+    const parent_gate = user_vm.syscallPkruGate(proc) orelse return sc.syscall_err_invalid;
+    user_vm.buildEmptyUserAddressSpace(child, parent_gate) catch |err|
         return reportForkFailure("address_space", addressSpacePreparationStatus(err));
     if (comptime ForkProfile.enabled) fork_sample.mark(.fd);
     const source_table = state.getFdTableConst(proc) orelse return sc.syscall_err_invalid;
@@ -807,14 +814,20 @@ fn signalThread(state: *kernel.KernelState, proc: kernel.PrincipalId, fd: kernel
 
 const NativeSignalFrame = extern struct {
     magic: u64,
-    size: u64,
-    signo: u64,
-    reserved0: u64,
+    size: u32,
+    signo: u32,
+    pkru: u64,
+    xstate_features: u64,
     context: TrapFrame,
     x_state: [process_abi.signal_xstate_size]u8,
 };
 
 comptime {
+    if (@offsetOf(NativeSignalFrame, "size") != process_abi.signal_frame_size_offset or
+        @offsetOf(NativeSignalFrame, "signo") != process_abi.signal_frame_signo_offset or
+        @offsetOf(NativeSignalFrame, "pkru") != process_abi.signal_frame_pkru_offset or
+        @offsetOf(NativeSignalFrame, "xstate_features") != process_abi.signal_frame_xstate_features_offset)
+        @compileError("native signal frame header offsets mismatch");
     if (@offsetOf(NativeSignalFrame, "context") != process_abi.signal_frame_context_offset) @compileError("native signal frame context offset mismatch");
     if (@offsetOf(NativeSignalFrame, "x_state") != process_abi.signal_frame_xstate_offset) @compileError("native signal frame xstate offset mismatch");
     if (@sizeOf(NativeSignalFrame) != process_abi.signal_frame_size) @compileError("native signal frame size mismatch");
@@ -904,11 +917,15 @@ fn deliverPendingSignalToUserFrame(
         .magic = process_abi.signal_frame_magic,
         .size = process_abi.signal_frame_size,
         .signo = claimed.signo,
-        .reserved0 = process_abi.signal_xstate_feature_mask,
+        .pkru = undefined,
+        .xstate_features = process_abi.signal_xstate_feature_mask,
         .context = trapFrameFromProcessCloneUserFrame(&user_frame),
         .x_state = undefined,
     };
-    if (!scheduler.copyCurrentSignalXState(&signal_frame.x_state) or
+    // The GPRs are the caller-supplied frame, but PKRU (like XState) is the
+    // issuing thread's saved value. The ABI leaves it to the receiver to
+    // replace it when the supplied GPRs belong to another protection domain.
+    if (!scheduler.copyCurrentSignalState(&signal_frame.x_state, &signal_frame.pkru) or
         !h.copy_bytes_to_user_va(proc, signal_frame_va, std.mem.asBytes(&signal_frame)))
     {
         scheduler.restoreClaimedSignal(claimed);
@@ -987,7 +1004,11 @@ fn signalControl(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
             if (!h.copy_user_bytes_from_va(proc, frame.rsi, std.mem.asBytes(&returned))) return sc.syscall_err_invalid;
             if (returned.magic != process_abi.signal_frame_magic or
                 (returned.size != process_abi.signal_frame_size and returned.size != process_abi.fault_frame_size) or
-                returned.reserved0 != process_abi.signal_xstate_feature_mask or
+                returned.xstate_features != process_abi.signal_xstate_feature_mask or
+                returned.pkru > std.math.maxInt(u32) or
+                // Without PKE, writePkru is a no-op: accepting a nonzero value
+                // would report a restore that never reaches hardware.
+                (x86_platform.pku_enabled == 0 and returned.pkru != 0) or
                 (if (returned.size == process_abi.fault_frame_size) returned.signo != 0 else returned.signo == 0 or returned.signo > process_abi.signal_max) or
                 !validReturnedSignalContext(&returned.context) or
                 !x86_platform.validateUserXState(&returned.x_state))
@@ -998,9 +1019,11 @@ fn signalControl(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
             returned.context.rflags &= ~(@as(u64, 1) << 14);
             returned.context.rflags &= ~(@as(u64, 1) << 17);
             returned.context.rflags |= (@as(u64, 1) << 1) | (@as(u64, 1) << 9);
-            if (returned.size == process_abi.fault_frame_size and !scheduler.completeCurrentFault(frame.rsi))
+            // One transition: fault completion only for a matched fault frame,
+            // and the frame is installed only after state commit succeeded.
+            const fault_va: ?u64 = if (returned.size == process_abi.fault_frame_size) frame.rsi else null;
+            if (!scheduler.restoreCurrentSignalReturn(fault_va, &returned.x_state, @intCast(returned.pkru)))
                 return sc.syscall_err_invalid;
-            if (!scheduler.restoreCurrentSignalXState(&returned.x_state)) return sc.syscall_err_not_ready;
             frame.* = returned.context;
             return returned.context.rax;
         },
@@ -1208,6 +1231,7 @@ fn prepareProcessMapRequest(
     };
     const private_map = (map_flags_bits & process_abi.process_map_flag_private) != 0;
     const anonymous_map = (map_flags_bits & process_abi.process_map_flag_anonymous) != 0;
+    const pkey: u4 = @intCast((map_flags_bits & process_abi.process_map_pkey_mask) >> process_abi.process_map_pkey_shift);
     if (anonymous_map and (!private_map or vmo_fd != 0 or vmo_offset != 0)) {
         return .{ .status = sc.syscall_err_invalid };
     }
@@ -1224,12 +1248,16 @@ fn prepareProcessMapRequest(
             .target_va = target_va,
             .size_bytes = size_bytes,
             .aligned_size = aligned_size,
-            .prot = prot,
+            // Both carry the key: an FD mapping derives its max_prot from
+            // flags.pkey (maxProtForFdMapping), and a VMA is valid only while
+            // prot.pkey == max_prot.pkey. Setting one of them fails the map.
+            .prot = .{ .read = prot.read, .write = prot.write, .exec = prot.exec, .pkey = pkey },
             .flags = .{
                 .fixed = true,
                 .private = private_map,
                 .shared = !private_map,
                 .anonymous = anonymous_map,
+                .pkey = pkey,
             },
             .vmo_offset = vmo_offset,
             .replace = replace,
@@ -1256,7 +1284,7 @@ fn installProcessMapLocked(
         if (!user_vm.prepareUserReservationSlots(target_owner, slots))
             return .{ .status = sc.syscall_err_alloc };
         var prepared = (if (req.flags.anonymous)
-            state.prepareFixedAnonymousMmap(target_owner, target_va, req.aligned_size, req.prot, .{ .read = true, .write = true, .exec = true }, req.flags, free_list)
+            state.prepareFixedAnonymousMmap(target_owner, target_va, req.aligned_size, req.prot, .{ .read = true, .write = true, .exec = true, .pkey = req.prot.pkey }, req.flags, free_list)
         else
             state.prepareFixedFdMmapIntoProcess(proc, req.vmo_fd, target_owner, target_va, req.aligned_size, req.prot, req.flags, req.vmo_offset, free_list)) catch |err|
             return .{ .status = switch (err) {
@@ -1504,6 +1532,62 @@ fn execFromStagedProcess(
     proc: kernel.PrincipalId,
     frame: *TrapFrame,
 ) u64 {
+    if (scheduler.liveThreadCount(proc) <= 1)
+        return replaceExecImage(h, state, proc, frame, false);
+    const drop = h.before_current_thread_leave orelse return sc.syscall_err_not_ready;
+    const reacquire = h.reacquire_kernel_state_lock orelse return sc.syscall_err_not_ready;
+    const caller: scheduler.ThreadAllocation = .{
+        .index = scheduler.currentThread(),
+        .generation = scheduler.currentThreadGeneration() orelse return sc.syscall_err_invalid,
+    };
+    const owner_generation = (state.processDescriptor(proc) orelse return sc.syscall_err_invalid).generation;
+    const donor_fd: kernel.Fd = @intCast(frame.rdi);
+    const donor = state.processObjectForFd(proc, donor_fd, .{ .kill = true, .set_context = true }) orelse return sc.syscall_err_invalid;
+    const donor_generation = donor.generation;
+    const donor_raw = donor.principal_raw;
+    const thread_fd: kernel.Fd = @intCast(frame.rsi);
+    const thread = state.threadObjectForFd(proc, thread_fd, .{ .set_context = true }) orelse return sc.syscall_err_invalid;
+    const staged_index = thread.thread_index;
+    const staged_generation = thread.thread_generation;
+    if (!scheduler.tryBeginExecLifecycle(proc)) return sc.syscall_err_not_ready;
+    var exec_gate_owned = true;
+    defer if (exec_gate_owned) {
+        scheduler.undoExecSiblingStops(proc);
+        scheduler.endExecLifecycle();
+    };
+    while (true) {
+        _ = scheduler.stopExecSiblings(proc, caller);
+        drop.run(drop.context);
+        scheduler.waitForRemotePrincipalQuiescence(proc);
+        reacquire.run(reacquire.context);
+        const pending = scheduler.takePrincipalLifecycleAction(proc);
+        if (pending.action == .kill) {
+            scheduler.endExecLifecycle();
+            exec_gate_owned = false;
+            exitProcessAfterTeardown(h, state, proc, .killed, pending.code, frame);
+            return frame.rax;
+        }
+        if ((state.processDescriptor(proc) orelse return sc.syscall_err_invalid).generation != owner_generation or
+            scheduler.currentThread() != caller.index or scheduler.currentThreadGeneration() != caller.generation)
+            return sc.syscall_err_invalid;
+        _ = scheduler.stopExecSiblings(proc, caller);
+        if (!scheduler.principalRunningExcept(proc, scheduler.currentCpu())) break;
+    }
+    const checked = state.processObjectForFd(proc, donor_fd, .{ .kill = true, .set_context = true }) orelse return sc.syscall_err_invalid;
+    const checked_thread = state.threadObjectForFd(proc, thread_fd, .{ .set_context = true }) orelse return sc.syscall_err_invalid;
+    if (checked.principal_raw != donor_raw or checked.generation != donor_generation or
+        checked_thread.thread_index != staged_index or checked_thread.thread_generation != staged_generation)
+        return sc.syscall_err_invalid;
+    return replaceExecImage(h, state, proc, frame, true);
+}
+
+fn replaceExecImage(
+    h: anytype,
+    state: *kernel.KernelState,
+    proc: kernel.PrincipalId,
+    frame: *TrapFrame,
+    siblings_stopped: bool,
+) u64 {
     const process_fd: kernel.Fd = @intCast(frame.rdi);
     const thread_fd: kernel.Fd = @intCast(frame.rsi);
     const flags = frame.rdx;
@@ -1522,20 +1606,55 @@ fn execFromStagedProcess(
     const thread = state.threadObjectForFd(proc, thread_fd, .{ .set_context = true }) orelse return sc.syscall_err_invalid;
     if (!processRunnable(thread.state) or !threadObjectIsLive(thread)) return sc.syscall_err_invalid;
     if (thread.owner_principal_raw != process.principal_raw) return sc.syscall_err_invalid;
+    // The new image runs under the staged process's gate. Reject a removal or
+    // change here, before any sibling is released or VM state is replaced,
+    // so a refused exec leaves the caller's image and gate intact.
+    const exec_gate = pkru_gate.execResult(
+        user_vm.syscallPkruGate(proc) orelse return sc.syscall_err_invalid,
+        user_vm.syscallPkruGate(staged_owner) orelse return sc.syscall_err_invalid,
+    ) orelse return sc.syscall_err_invalid;
 
-    const image = scheduler.singleThreadExecImage(
+    const image = scheduler.execImage(
         proc,
         staged_owner,
         @intCast(thread.thread_index),
         thread.thread_generation,
+        siblings_stopped,
     ) orelse return sc.syscall_err_invalid;
 
-    state.cancelFdWaitGroupsForOwner(proc);
-
-    {
+    const prepared = prepare: {
         if (!user_vm.lockVmTransactionPair(staged_owner, proc)) return sc.syscall_err_map;
         defer user_vm.unlockVmTransactionPair(staged_owner, proc);
-        user_vm.cloneAddressSpaceMetadataForFork(staged_owner, proc) catch |err| return addressSpacePreparationStatus(err);
+        break :prepare user_vm.prepareExecMetadata(staged_owner, proc) catch |err| return addressSpacePreparationStatus(err);
+    };
+    if (siblings_stopped) {
+        const survivor = scheduler.currentThread();
+        var start: usize = 0;
+        while (scheduler.nextExecSibling(proc, survivor, start)) |sibling| {
+            if (!scheduler.releaseThreadGeneration(sibling.index, sibling.generation, proc)) unreachable;
+            kernel.persistent_wait.clearThread(state, proc, sibling.index, sibling.generation);
+            state.markThreadObjectsExitedBySlot(sibling.index, sibling.generation, .killed, 0);
+            start = sibling.index + 1;
+        }
+        _ = wakeTaskFdWaiters(h, state, proc);
+        _ = scheduler.singleThreadExecImage(proc, staged_owner, @intCast(thread.thread_index), thread.thread_generation) orelse unreachable;
+    }
+    scheduler.detachPrincipalIpcBindings(proc);
+    state.drainIpcCancellations(h.free_list);
+    state.cancelFdWaitGroupsForOwner(proc);
+    // All allocation and validation succeeded. Close token admission and drain
+    // old-image F records before taking A for the no-fail VM replacement.
+    scheduler.drainCurrentExecFutex(proc);
+    const old_descriptor = state.processDescriptorSlotConst(@intFromEnum(proc)) orelse unreachable;
+    @import("../pci.zig").releaseIntelOutputs(@intFromEnum(proc), old_descriptor.generation);
+    {
+        if (!user_vm.lockVmTransactionPair(staged_owner, proc)) unreachable;
+        defer user_vm.unlockVmTransactionPair(staged_owner, proc);
+        prepared.commit();
+        // Publish the gate with the new image. Every sibling is released and
+        // this thread is in the kernel, so no SYSCALL of the old image can
+        // observe the new gate or the new image the old one.
+        if (!user_vm.setSyscallPkruGateForExec(proc, exec_gate)) unreachable;
         // The destination page tables were replaced in place while retaining
         // the process PCID.  Flush that context on every CPU before returning
         // any old VMA backing page to the allocator.

@@ -33,7 +33,11 @@ typedef struct filed_exec_fd_grant {
 /* Decoded process-local values. Only the little-endian encoder below may
  * serialize these values; pointers never cross the ABI. */
 typedef struct filed_exec_path {
-    uint64_t dir_handle, flags, inherit_fd_count, fd_patch_count;
+    uint64_t dir_handle, flags;
+    /* Linux runtime variant, a reference into strings; empty selects the
+     * launcher default. Only meaningful with FILED_EXEC_LINUX_LPR. */
+    filed_exec_string_ref_t lpr_variant;
+    uint64_t inherit_fd_count, fd_patch_count;
     uint64_t inherit_handle_count, string_bytes, argc, envc;
     uint64_t *inherit_handles;
     filed_exec_fd_grant_t *fd_grants;
@@ -55,6 +59,20 @@ static inline int filed_exec_string_ref_valid(const filed_exec_path_t *r,
     const char *s = r->strings + ref.offset;
     if (s[ref.length - 1]) return 0;
     for (uint64_t i = 0; i + 1 < ref.length; ++i) if (!s[i]) return 0;
+    return 1;
+}
+/* Linux runtime variant names: 1..FILED_EXEC_LPR_VARIANT_MAX_BYTES-1 bytes of
+ * [a-z0-9-]; length excludes the NUL. The name is also a path component of
+ * /lib/pacha/lpr/<variant>.so, so this rule is what keeps it inside that
+ * directory. */
+#define FILED_EXEC_LPR_VARIANT_MAX_BYTES 32u
+static inline int filed_exec_lpr_variant_valid(const char *name, uint64_t length)
+{
+    if (!name || length == 0 || length >= FILED_EXEC_LPR_VARIANT_MAX_BYTES) return 0;
+    for (uint64_t i = 0; i < length; ++i) {
+        const char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) return 0;
+    }
     return 1;
 }
 static inline const char *filed_exec_string(const filed_exec_path_t *r,

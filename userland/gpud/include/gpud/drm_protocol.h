@@ -173,6 +173,8 @@ typedef struct gpud_drm_version_wire {
 } gpud_drm_version_wire_t;
 
 _Static_assert(sizeof(gpud_drm_open_request_t) == 16, "gpud_drm_open_request size");
+_Static_assert(sizeof(gpud_drm_mode_atomic_wire_t) <= GPUD_DRM_IOCTL_DATA_BYTES,
+    "Atomic modeset snapshot must fit in DRM ioctl IPC data");
 _Static_assert(sizeof(gpud_drm_kms_connector_wire_t) <= GPUD_DRM_IOCTL_DATA_BYTES,
     "DRM connector wire must fit in an ioctl page");
 _Static_assert(sizeof(gpud_drm_handle_request_t) == 32, "gpud_drm_handle_request size");

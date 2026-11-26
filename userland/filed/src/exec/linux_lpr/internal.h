@@ -71,6 +71,7 @@ typedef struct lpr_exec_loaded {
     uint64_t entry;
     uint64_t base;
     uint64_t phdr_va;
+    uint64_t end; /* page-aligned end of the highest mapped segment */
     uint16_t phent;
     uint16_t phnum;
     uint16_t load_segments;
@@ -91,6 +92,12 @@ typedef struct lpr_exec_plan {
     uint64_t phdr_va;
     uint64_t phent;
     uint64_t phnum;
+    /* The staged process's SYSCALL PKRU gate word (mask bits 0..31, value
+     * bits 32..63), zero when ungated. */
+    uint64_t pkru_gate_word;
+    /* Gated: the initial thread starts with this PKRU (the runtime's key
+     * closed), so no guest instruction ever runs with the key open. */
+    uint64_t initial_pkru;
 } lpr_exec_plan_t;
 
 static inline uint16_t lpr_exec_rd16(const unsigned char *p)
@@ -183,6 +190,9 @@ int lpr_exec_meta_get_interp_path(
     const lpr_exec_meta_t *meta,
     char *out_path,
     size_t out_size);
+/* -2 when the image has no section of that name. */
+int lpr_exec_image_find_section(const lpr_exec_image_t *image, const char *name,
+    uint64_t *out_offset, uint64_t *out_size);
 int lpr_exec_image_find_text_section(const lpr_exec_image_t *image, uint64_t *out_offset, uint64_t *out_size);
 int lpr_exec_image_find_symbol(const lpr_exec_image_t *image, const char *symbol, uint64_t *out_value);
 /* file_offset is the image offset of bytes[0]; image supplies .eh_frame. */
@@ -194,7 +204,14 @@ int lpr_exec_patch_syscalls(
     uint64_t *out_patched);
 void lpr_exec_map_dump_metrics(void);
 
-int lpr_exec_install_low_layout(pacha_fd_t process_fd, uint64_t syscall_entry_va);
+/* pkey 0 for an unisolated runtime; otherwise the runtime's key (the zpoline
+ * page is then execute-only for code that runs with the key closed). */
+int lpr_exec_install_low_layout(pacha_fd_t process_fd, uint64_t syscall_entry_va,
+    uint64_t pkey);
+/* Isolated runtime only: PROT_NONE reservations of the guard, the window
+ * after the runtime image and the tail (lpr_image_abi.h). */
+int lpr_exec_reserve_isolation_layout(pacha_fd_t process_fd, uint64_t image_end,
+    uint64_t pkey);
 int lpr_exec_load_image_into_process(
     pacha_fd_t process_fd,
     const lpr_exec_image_t *image,
@@ -207,6 +224,7 @@ int lpr_exec_load_image_with_low_layout_into_process(
     uint64_t dyn_base,
     int patch_text,
     uint64_t syscall_entry_offset,
+    uint64_t pkey,
     lpr_exec_loaded_t *loaded);
 int lpr_exec_load_file_into_process(
     filed_runtime_t *runtime,
@@ -219,12 +237,15 @@ int lpr_exec_load_file_into_process(
 void lpr_exec_pending_map_batch_init(lpr_exec_pending_map_batch_t *batch);
 void lpr_exec_pending_map_batch_discard(lpr_exec_pending_map_batch_t *batch);
 int lpr_exec_pending_map_batch_commit(pacha_fd_t process_fd, lpr_exec_pending_map_batch_t *batch);
+/* isolated_guest: the image of an isolated process (ISOLATION.md); refused
+ * (-13) when its executable pages keep a WRPKRU encoding. */
 int lpr_exec_prepare_file_into_map_batch(
     filed_runtime_t *runtime,
     const lpr_exec_file_t *file,
     const lpr_exec_meta_t *meta,
     uint64_t dyn_base,
     int patch_text,
+    int isolated_guest,
     lpr_exec_pending_map_batch_t *batch,
     lpr_exec_loaded_t *loaded);
 

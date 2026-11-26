@@ -19,6 +19,17 @@ enum {
     LPR_MANIFEST_CAPABILITY_CWD_LEASE = 1u << 0,
 
     LPR_MANIFEST_CTTY_BYTES = 64u,
+
+    /* Linux seccomp modes (SECCOMP_MODE_*), for seccomp_mode. */
+    LPR_MANIFEST_SECCOMP_DISABLED = 0u,
+    LPR_MANIFEST_SECCOMP_STRICT = 1u,
+    LPR_MANIFEST_SECCOMP_FILTER = 2u,
+    LPR_MANIFEST_SECCOMP_FILTER_LOG = 1u << 0,
+    /* Linux BPF_MAXINSNS, and MAX_INSNS_PER_PATH for a whole chain counting
+     * LPR_MANIFEST_SECCOMP_PENALTY instructions per filter. */
+    LPR_MANIFEST_SECCOMP_MAX_INSNS = 4096u,
+    LPR_MANIFEST_SECCOMP_MAX_PATH = 32768u,
+    LPR_MANIFEST_SECCOMP_PENALTY = 4u,
 };
 
 #define LPR_MANIFEST_MAGIC 0x3154464e4d52504cull
@@ -55,6 +66,14 @@ typedef struct lpr_manifest_capability {
     uint64_t rights;
 } lpr_manifest_capability_t;
 
+/* One seccomp filter of the exec'ing thread, followed by insn_count
+ * struct sock_filter instructions (8 bytes each). The section holds the
+ * chain oldest first; the new image verifies every program again. */
+typedef struct lpr_manifest_seccomp_filter {
+    uint32_t insn_count;
+    uint32_t flags;
+} lpr_manifest_seccomp_filter_t;
+
 typedef struct lpr_manifest {
     uint64_t magic;
     uint64_t byte_size;
@@ -70,6 +89,9 @@ typedef struct lpr_manifest {
     uint64_t capability_count;
     uint64_t record_offset;
     uint64_t record_bytes;
+    uint64_t seccomp_offset;
+    uint64_t seccomp_filter_count;
+    uint64_t seccomp_bytes;
     uint64_t linux_pid;
     uint64_t linux_ppid;
     uint64_t linux_sid;
@@ -78,8 +100,13 @@ typedef struct lpr_manifest {
     /* Admission state survives exec; inherited entries may exceed soft. */
     uint64_t nofile_soft;
     uint64_t nofile_hard;
+    /* exec releases locks, but Linux preserves the locked-memory budget. */
+    uint64_t memlock_soft;
+    uint64_t memlock_hard;
     uint64_t signal_mask;
     uint64_t signal_ignored_mask;
+    /* Linux keeps the calling thread's mode and filters across execve. */
+    uint64_t seccomp_mode;
     uint64_t cwd_handle;
     uint64_t cwd_capability_index;
     uint64_t supervisor_token;
@@ -96,13 +123,17 @@ typedef struct lpr_manifest_layout {
     uint64_t ofd_offset;
     uint64_t capability_offset;
     uint64_t record_offset;
+    uint64_t seccomp_offset;
 } lpr_manifest_layout_t;
 
+/* Sections in this order: entries, OFDs, capabilities, backend records, and
+ * the 8-byte aligned seccomp filters (seccomp_bytes in all). */
 int lpr_manifest_layout(
     uint64_t entry_count,
     uint64_t ofd_count,
     uint64_t capability_count,
     uint64_t record_bytes,
+    uint64_t seccomp_bytes,
     lpr_manifest_layout_t *out);
 int lpr_manifest_begin(
     void *memory,
@@ -111,7 +142,9 @@ int lpr_manifest_begin(
     uint64_t entry_count,
     uint64_t ofd_count,
     uint64_t capability_count,
-    uint64_t record_bytes);
+    uint64_t record_bytes,
+    uint64_t seccomp_filter_count,
+    uint64_t seccomp_bytes);
 uint64_t lpr_manifest_checksum(const void *memory, uint64_t byte_size);
 int lpr_manifest_seal(lpr_manifest_t *manifest, uint64_t capacity);
 int lpr_manifest_validate(const void *memory, uint64_t capacity);
@@ -131,7 +164,13 @@ static inline lpr_manifest_capability_t *lpr_manifest_capabilities(lpr_manifest_
     return (lpr_manifest_capability_t *)((uint8_t *)manifest + manifest->capability_offset);
 }
 
+static inline uint8_t *lpr_manifest_seccomp(lpr_manifest_t *manifest)
+{
+    return (uint8_t *)manifest + manifest->seccomp_offset;
+}
+
 _Static_assert(sizeof(lpr_manifest_entry_t) == 32, "lpr manifest entry size");
 _Static_assert(sizeof(lpr_manifest_ofd_t) == 64, "lpr manifest ofd size");
 _Static_assert(sizeof(lpr_manifest_capability_t) == 24, "lpr manifest capability size");
-_Static_assert(sizeof(lpr_manifest_t) == 288, "lpr manifest header size");
+_Static_assert(sizeof(lpr_manifest_seccomp_filter_t) == 8, "lpr manifest seccomp filter size");
+_Static_assert(sizeof(lpr_manifest_t) == 336, "lpr manifest header size");

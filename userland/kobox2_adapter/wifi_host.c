@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "wifi_host.h"
+#include "boot/wifi_control.h"
 #include "host.h"
 #include "vm_internal.h"
 #include "exec_image.h"
@@ -15,7 +16,7 @@ static const char program_path[] = "/usr/sbin/wpa_supplicant";
 static const char configuration_path[] = "/etc/wpa_supplicant.conf";
 static const char empty_configuration[] = "update_config=0\n";
 static const char *const arguments[] = {program_path, NULL};
-static const char *const environment[] = {"HOME=/", "LANG=C", NULL};
+static const char *const environment[] = {"HOME=/", "LANG=C", KOBOX_WIFI_BUS_ENV, NULL};
 
 void ph_wifi_host_prepare(void) {
     PH_CHECK(!space);

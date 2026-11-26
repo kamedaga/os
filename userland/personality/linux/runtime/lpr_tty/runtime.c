@@ -180,7 +180,7 @@ int64_t lpr_tty_io(uint64_t op, uint64_t fd, uint64_t buf, uint64_t count, unsig
     }
 }
 
-int64_t lpr_tty_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
+static int64_t lpr_tty_ioctl_once(uint64_t fd, uint64_t request, uint64_t arg)
 {
     if (!lpr_linux_tty_fd_active(fd)) {
         return -LPR_LINUX_EBADF;
@@ -207,14 +207,28 @@ int64_t lpr_tty_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
         &ioctl_req->tty.signal_ignored);
 
     switch (request) {
+    case 0x5605: case 0x5606: case 0x5607: /* VT_RELDISP/ACTIVATE/WAITACTIVE */
+    case 0x4b3a: case 0x4b45: case 0x4b51: case LPR_LINUX_TIOCSCTTY:
+        ioctl_req->arg0 = arg;
+        break;
+    case 0x5602: /* VT_SETMODE */
+        if (!arg) { lpr_destroy_tty_wire_page(page_fd,page); return -LPR_LINUX_EFAULT; }
+        lpr_memcpy(ioctl_req->data,(const void *)(uintptr_t)arg,8);
+        break;
     case LPR_LINUX_TCSETS:
     case LPR_LINUX_TCSETSW:
     case LPR_LINUX_TCSETSF:
+    case LPR_LINUX_TCSETS2:
+    case LPR_LINUX_TCSETSW2:
+    case LPR_LINUX_TCSETSF2:
         if (arg == 0) {
             lpr_destroy_tty_wire_page(page_fd, page);
             return -LPR_LINUX_EFAULT;
         }
-        lpr_memcpy(ioctl_req->data, (const void *)(uintptr_t)arg, LPR_LINUX_KERNEL_TERMIOS_BYTES);
+        lpr_memcpy(ioctl_req->data, (const void *)(uintptr_t)arg,
+            request == LPR_LINUX_TCSETS2 || request == LPR_LINUX_TCSETSW2 ||
+            request == LPR_LINUX_TCSETSF2 ? LPR_LINUX_KERNEL_TERMIOS2_BYTES :
+            LPR_LINUX_KERNEL_TERMIOS_BYTES);
         break;
     case LPR_LINUX_TIOCSWINSZ:
         if (arg == 0) {
@@ -239,16 +253,52 @@ int64_t lpr_tty_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
     }
 
     uint64_t result = 0;
-    const int64_t status =
-        lpr_termd_call(TERMD_OP_HANDLE_IOCTL, page_fd, page, sizeof(*ioctl_req), &result);
+    pacha_fd_t observer=-1;
+    if ((ioctl_req->handle&(UINT64_C(1)<<63)) &&
+        (request==LPR_LINUX_TIOCSCTTY || request==0x5602 ||
+         request==0x4b3a || request==0x4b45 || request==0x4b51)) {
+        void *lifetime_page=0;
+        pacha_fd_t lifetime_fd=lpr_create_standalone_wire_page(&lifetime_page);
+        int64_t lifetime_status=lifetime_fd<16?lifetime_fd:0;
+        uint64_t process=0;
+        if(!lifetime_status) lifetime_status=lpr_process_client_service_session(
+            LPRS_OP_PROCESS_LIFETIME,&lpr_request_id,lpr_pacha_status_to_errno,
+            lpr_supervisor_token,lifetime_fd,lifetime_page,&process,&observer);
+        if(lifetime_fd>=16) lpr_destroy_standalone_wire_page(lifetime_fd,lifetime_page);
+        if(lifetime_status || process!=ioctl_req->tty.process_id) {
+            if(observer>=16) (void)lpr_close_native_fd_if_open((uint64_t)observer);
+            lpr_destroy_tty_wire_page(page_fd,page);
+            return lifetime_status?lifetime_status:-LPR_LINUX_EIO;
+        }
+        if(observer<16) {
+            lpr_destroy_tty_wire_page(page_fd,page);
+            return -LPR_LINUX_EIO;
+        }
+    }
+    int64_t status = lpr_termd_call_with_fd(TERMD_OP_HANDLE_IOCTL,
+        page_fd,page,sizeof(*ioctl_req),observer,&result);
+    if(observer>=16) (void)lpr_close_native_fd_if_open((uint64_t)observer);
     if (status == 0) {
         switch (request) {
+        case 0x5601: /* VT_GETMODE */
+        case 0x5603: /* VT_GETSTATE */
+        case 0x5600: /* VT_OPENQRY */
+        case 0x4b3b: /* KDGETMODE */
+        case 0x4b44: /* KDGKBMODE */
+        case 0x80045432: /* TIOCGDEV */
+            if (!arg) { lpr_destroy_tty_wire_page(page_fd,page); return -LPR_LINUX_EFAULT; }
+            lpr_memcpy((void *)(uintptr_t)arg,ioctl_req->data,
+                request==0x5601 ? 8 : request==0x5603 ? 6 : 4);
+            break;
         case LPR_LINUX_TCGETS:
+        case LPR_LINUX_TCGETS2:
             if (arg == 0) {
                 lpr_destroy_tty_wire_page(page_fd, page);
                 return -LPR_LINUX_EFAULT;
             }
-            lpr_memcpy((void *)(uintptr_t)arg, ioctl_req->data, LPR_LINUX_KERNEL_TERMIOS_BYTES);
+            lpr_memcpy((void *)(uintptr_t)arg, ioctl_req->data,
+                request == LPR_LINUX_TCGETS2 ? LPR_LINUX_KERNEL_TERMIOS2_BYTES :
+                LPR_LINUX_KERNEL_TERMIOS_BYTES);
             break;
         case LPR_LINUX_TIOCGWINSZ:
             if (arg == 0) {
@@ -275,6 +325,20 @@ int64_t lpr_tty_ioctl(uint64_t fd, uint64_t request, uint64_t arg)
     }
     lpr_destroy_tty_wire_page(page_fd, page);
     return status;
+}
+
+int64_t lpr_tty_ioctl(uint64_t fd,uint64_t request,uint64_t arg)
+{
+    for (;;) {
+        int64_t status=lpr_tty_ioctl_once(fd,request,arg);
+        if ((uint32_t)request!=0x5607 || status!=-LPR_LINUX_EAGAIN) return status;
+        /* Release the shared RPC page before waiting: ConsoleKit's VT
+         * monitor has one waiter per VT and must still serve other ioctls. */
+        const struct pachaos_timespec delay={.tv_sec=0,.tv_nsec=100000000};
+        status=lpr_pacha_nanosleep(&delay);
+        if(status) return status;
+        if(lpr_linux_pump_tty_signals()) return -LPR_LINUX_EINTR;
+    }
 }
 
 int64_t lpr_iov_scalar_io(uint64_t fd, uint64_t iov_raw, uint64_t iov_count, int write, unsigned *wait_not_ready __attribute__((unused)))

@@ -267,9 +267,51 @@ pub fn add(counter: Counter, value: u64) void {
 pub fn elapsed(counter: Counter, start: u64) void {
     if (enabled) add(counter, timestamp() -% start);
 }
+// CPU-local timer IRQs are serialized. Readers take approximate monotonic
+// snapshots; they never clear a row while its CPU may still be writing it.
+const PcRow = [34]u64;
+var pc_seed: [boot_rows]PcRow align(128) = @splat(@splat(0));
+var pc_rows: []PcRow = &pc_seed;
+extern var __kernel_text_start: u8;
+extern var __kernel_rodata_start: u8;
+
+pub fn sampleTimerPc(user: bool, rip: usize) void {
+    if (comptime !enabled) return;
+    const cpu = smp.currentCpuSlotIfKnown() orelse return;
+    if (cpu >= pc_rows.len) return;
+    const start = @intFromPtr(&__kernel_text_start);
+    // Never retain a user address. Bucket 33 includes text beyond the
+    // representable 2 MiB and PCs outside the linked kernel text range.
+    const index: usize = if (user) 32 else if (rip < start or rip >= @intFromPtr(&__kernel_rodata_start) or
+        rip - start >= 32 * 65536) 33 else (rip - start) >> 16;
+    const slot = &pc_rows[cpu][index];
+    @atomicStore(u64, slot, @atomicLoad(u64, slot, .monotonic) +| 1, .monotonic);
+}
+
+pub fn dumpTimerPc() void {
+    if (comptime !enabled) return;
+    const log = @import("kernel_log.zig");
+    const limit = @min(8, pc_rows.len);
+    log.writeProfileFmt("pcsample cpus={} reported={} shift=16\n", .{pc_rows.len, limit});
+    for (pc_rows[0..limit], 0..) |*row, cpu| {
+        for (0..4) |group| {
+            var v: [8]u64 = undefined;
+            for (&v, 0..) |*item, j| item.* = @atomicLoad(u64, &row[group * 8 + j], .monotonic);
+            log.writeProfileFmt("pcsample cpu={} base={} bins={x},{x},{x},{x},{x},{x},{x},{x}\n", .{cpu, group*8,v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7]});
+        }
+        const c = &smp_perf_counters[cpu];
+        log.writeProfileFmt("pcsample cpu={} user={} other={} kernel_wait={} sched_wait={} tlb_wait={} ack={}\n", .{cpu,
+            @atomicLoad(u64,&row[32],.monotonic), @atomicLoad(u64,&row[33],.monotonic),
+            @atomicLoad(u64,&c[@intFromEnum(Counter.kernel_lock_wait_cycles)],.monotonic),
+            @atomicLoad(u64,&c[@intFromEnum(Counter.scheduler_lock_wait_cycles)],.monotonic),
+            @atomicLoad(u64,&c[@intFromEnum(Counter.tlb_lock_wait_cycles)],.monotonic),
+            @atomicLoad(u64,&c[@intFromEnum(Counter.tlb_ack_wait_cycles)],.monotonic)});
+    }
+}
 // BSP migration runs with interrupts disabled before any AP is published.
 pub fn initCpuStorage(count: usize) !void {
     if (comptime !enabled) return;
+    pc_rows = try storage.grow(PcRow, pc_rows, count, @splat(0));
     smp_perf_counters = try storage.grow([16]u64, smp_perf_counters, count, @splat(0));
     munmap_perf_counters = try storage.grow([16]u64, munmap_perf_counters, count, @splat(0));
     vmo_perf_counters = try storage.grow([16]u64, vmo_perf_counters, count, @splat(0));
@@ -289,7 +331,7 @@ pub fn initCpuStorage(count: usize) !void {
 pub fn staticEnd() usize {
     if (comptime !enabled) return 0;
     var end: usize = @import("lock_profile.zig").staticEnd();
-    inline for (.{ &smp_perf_counters, &smp_perf_layout, &smp_boot, &smp_perf_counters_view, &munmap_perf_counters_view, &vmo_perf_counters_view, &pt_retire_perf_counters_view, &timer_scan_perf_counters_view, &runtime_path_perf_counters_view, &wake_wait_handoff_perf_counters_view, &munmap_perf_counters, &munmap_perf_counters_boot, &vmo_perf_counters, &vmo_perf_counters_boot, &pt_retire_perf_counters, &pt_retire_perf_counters_boot, &timer_scan_perf_counters, &timer_scan_perf_counters_boot, &runtime_path_perf_counters, &runtime_path_perf_counters_boot, &wake_wait_handoff_perf_counters, &wake_wait_handoff_perf_counters_boot }) |ptr| {
+    inline for (.{ &pc_rows, &pc_seed, &smp_perf_counters, &smp_perf_layout, &smp_boot, &smp_perf_counters_view, &munmap_perf_counters_view, &vmo_perf_counters_view, &pt_retire_perf_counters_view, &timer_scan_perf_counters_view, &runtime_path_perf_counters_view, &wake_wait_handoff_perf_counters_view, &munmap_perf_counters, &munmap_perf_counters_boot, &vmo_perf_counters, &vmo_perf_counters_boot, &pt_retire_perf_counters, &pt_retire_perf_counters_boot, &timer_scan_perf_counters, &timer_scan_perf_counters_boot, &runtime_path_perf_counters, &runtime_path_perf_counters_boot, &wake_wait_handoff_perf_counters, &wake_wait_handoff_perf_counters_boot }) |ptr| {
         end = @max(end, @intFromPtr(ptr) + @sizeOf(@TypeOf(ptr.*)));
     }
     return end;

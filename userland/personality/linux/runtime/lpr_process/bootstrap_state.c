@@ -76,7 +76,15 @@ int lpr_load_manifest(void)
             cwd_capability->native_fd < PACHAOS_THREAD_SELF_FD)
             cwd_lease_fd = (pacha_fd_t)cwd_capability->native_fd;
     }
-    const int install_ok = manifest_ok &&
+    /* execve keeps seccomp. Restored first, before any guest syscall is
+     * decided; an image that cannot enforce it does not start. */
+    const int seccomp_ok = manifest_ok &&
+        lpr_seccomp_inherit(mapped_manifest->seccomp_mode,
+            (const uint8_t *)mapped_manifest + mapped_manifest->seccomp_offset,
+            mapped_manifest->seccomp_filter_count, mapped_manifest->seccomp_bytes) == 0;
+    if (manifest_ok && !seccomp_ok)
+        LPR_BOOT_FAILURE("bootstrap-seccomp-invalid", mapped_manifest->seccomp_mode);
+    const int install_ok = seccomp_ok &&
         (mapped_manifest->cwd_handle == 0 || cwd_lease_fd >= 16) &&
         lpr_install_manifest_fds(mapped_manifest);
     if (!install_ok && manifest_ok) {
@@ -111,6 +119,9 @@ int lpr_load_manifest(void)
     lpr_fd_arrays_init();
     /* Import inherited entries and the bootstrap capability first: lowering
      * NOFILE must not reject FDs that were already open before exec. */
+    lpr_linux_rlimits_init();
+    lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur = lpr_process_manifest.memlock_soft;
+    lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].max = lpr_process_manifest.memlock_hard;
     const uint64_t nofile[] = {
         lpr_process_manifest.nofile_soft, lpr_process_manifest.nofile_hard,
     };

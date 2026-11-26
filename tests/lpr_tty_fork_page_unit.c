@@ -10,7 +10,7 @@
 lpr_state_t lpr_state;
 static unsigned next_fd = 100;
 static unsigned closes, unmaps;
-void lpr_state_lock(volatile uint32_t *word) { (void)word; }
+void lpr_state_lock(volatile uint32_t *word) { assert(!*word); *word = 1; }
 void lpr_state_unlock(volatile uint32_t *word) { *word = 0; }
 void lpr_fs_session_after_fork_child(void) {}
 void lpr_netd_page_pool_after_fork_child(void) {}
@@ -36,17 +36,25 @@ int64_t lpr_pacha_syscall6(uint64_t nr,uint64_t fd,uint64_t off,uint64_t size,ui
 int main(void) {
     /* Native fork preserves shared VMO mappings but copies process-local locks.
      * Parent and child requests must never reuse the same RPC envelope. */
+    void *gpu_page;
+    pacha_fd_t gpu_fd = lpr_create_drm_wire_page(&gpu_page);
+    assert(gpu_fd >= 16);
     lpr_tty_wire_page_fd=-1;
     void *page; pacha_fd_t fd=lpr_create_tty_wire_page(&page);
+    assert(fd != gpu_fd && page != gpu_page);
     pacha_service_envelope_t *parent=page;
     parent->request_id=41; parent->result=12;
     lpr_destroy_tty_wire_page(fd,page);
     pid_t child=fork();assert(child>=0);
     if(!child) {
         lpr_reset_fork_child_rpc_state();
-        assert(closes==1 && unmaps==1);
+        assert(closes==2 && unmaps==2);
         lpr_reset_fork_child_rpc_state();
-        assert(closes==1 && unmaps==1);
+        assert(closes==2 && unmaps==2);
+        void *child_gpu_page;
+        pacha_fd_t child_gpu_fd = lpr_create_drm_wire_page(&child_gpu_page);
+        assert(child_gpu_fd != gpu_fd);
+        lpr_destroy_drm_wire_page(child_gpu_fd, child_gpu_page);
         void *copy; pacha_fd_t child_fd=lpr_create_tty_wire_page(&copy);
         pacha_service_envelope_t *header=copy;
         header->request_id=42; header->result=13;
@@ -57,6 +65,7 @@ int main(void) {
     fprintf(stderr,"parent RPC after child: id=%llu result=%llu\n",(unsigned long long)parent->request_id,(unsigned long long)parent->result);
     assert(parent->request_id==41 && parent->result==12);
     assert(!closes && !unmaps);
+    lpr_destroy_drm_wire_page(gpu_fd, gpu_page);
     puts("TTY fork RPC isolation PASS");
     return 0;
 }

@@ -10,6 +10,7 @@ struct gpud_launch_resources {
     uint64_t generation, resource_set_id, sandbox_id;
     uint8_t manifest_digest[KB2_DIGEST_SIZE];
     const struct gpud_launch_request *request;
+    unsigned gpu_hotplug, power_firmware, gpio, gpio_irq;
 };
 
 struct gpud_launch_transaction {
@@ -26,7 +27,8 @@ struct gpud_launch_transaction {
  * owner table; IDs are opaque, not FD casts. The owner must validate native
  * executable identity and pair its startup config with the selected closure.
  * Initially grant only the bootstrap channel and, for inspection, the
- * write-only log endpoint; transfer device resources only AFTER successful
+ * write-only log endpoint. The power owner also supplies immutable firmware
+ * and PCI views and an owner-mediated register channel. Transfer device resources only AFTER successful
  * action completion. This keeps failed-launch rollback from
  * bypassing device revoke/reset. Source channel/config/image remain immutable
  * and borrowed during begin only; the three mutable objects stay borrowed.

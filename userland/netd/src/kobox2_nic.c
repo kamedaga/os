@@ -2,9 +2,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "kobox2_nic.h"
 #include "wifi_control.h"
+#include "boot/wifi_control.h"
 #include "kobox2_frame_client.h"
 #include "kobox2_package.h"
 #include "link.h"
+#include "link_namespace.h"
 #include "netd_internal.h"
 #include "status_file.h"
 #include <kobox2/module_progress.h>
@@ -21,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum { NETD_RESOURCE_SET_ID = 1, NETD_SANDBOX_ID = 1 };
 #ifndef NETD_NET_RX_CONTROL
@@ -30,6 +33,7 @@ enum { NETD_RESOURCE_SET_ID = 1, NETD_SANDBOX_ID = 1 };
 struct nic_generation {
     uint64_t id;
     uint64_t association_sequence;
+    uint64_t last_probe_ns;
     struct pacha_ipc_channel_pair management;
     struct ph_ipc ipc;
     struct gpud_native_launch launch;
@@ -344,6 +348,9 @@ static int start_generation(void)
     nic_progress(NETD_NIC_STEP_LINK_ATTACH, "publish NIC to netd link layer");
     error = netd_link_attach(&link_info, &ops, current);
     if (!error) {
+        int published = netd_link_namespace_publish(status_config->filed_endpoint_fd,
+            nic.package.device.native_device, &link_info, nic.package.wireless);
+        if (published) fprintf(stderr, "[netd] net0 sysfs publication failed status=%d\n", published);
         printf("[netd] nic ready generation=%llu mtu=%u carrier=%u mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
             (unsigned long long)generation, info.mtu, info.carrier,
             info.mac[0], info.mac[1], info.mac[2], info.mac[3], info.mac[4], info.mac[5]);
@@ -356,6 +363,7 @@ static int restart_generation(void)
 {
     struct nic_generation *current = &nic.generation;
     const uint64_t generation = current->id;
+    netd_link_namespace_remove(status_config->filed_endpoint_fd);
     (void)netd_link_detach(generation);
     kb2_status_t observed = gpud_process_observe(&current->watch, generation);
     if (observed == KB2_STATUS_ACTION_PENDING) {
@@ -403,28 +411,23 @@ static int restart_generation(void)
     }
 }
 
-static int sandbox_exited(pacha_fd_t process_fd)
-{
-    struct pacha_pollfd event = {.fd = process_fd,
-        .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
-    /* An immediate liveness probe needs no registered waiter. */
-    long result = pacha_fd_poll(&event, 1);
-    return result > 0 && event.revents;
-}
-
 static void nic_poll(void *context)
 {
     (void)context;
     if (!nic.started || nic.failed) return;
     struct nic_generation *current = &nic.generation;
-    nic.more_rx = 0;
-    struct pacha_pollfd wake = {.fd = current->frames.rx_wake_fd,
-        .events = PACHA_FD_EVENT_READABLE};
-    if (pacha_fd_poll(&wake, 1) > 0 && (wake.revents & PACHA_FD_EVENT_READABLE)) {
+    struct pacha_pollfd probes[2] = {
+        {.fd = current->frames.rx_wake_fd, .events = PACHA_FD_EVENT_READABLE},
+        {.fd = current->launch.process.fd,
+            .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP},
+    };
+    const int polled = pacha_fd_poll(probes, 2) > 0;
+    const int rx_ready = polled && (probes[0].revents & PACHA_FD_EVENT_READABLE);
+    if (rx_ready) {
         uint64_t edges;
-        (void)pacha_fd_read(wake.fd, &edges, sizeof(edges));
+        (void)pacha_fd_read(probes[0].fd, &edges, sizeof(edges));
     }
-    if (sandbox_exited(current->launch.process.fd)) {
+    if (polled && probes[1].revents) {
         int error = restart_generation();
         if (!error) error = start_generation();
         if (error) {
@@ -433,6 +436,23 @@ static void nic_poll(void *context)
         }
         return;
     }
+    /* Socket RPCs also pump this callback. Idle NIC INFO/READ IPC on every
+     * such call adds work unrelated to the socket request. RX notifications
+     * and full-batch continuation still run immediately; the existing 10 ms
+     * main-loop timer bounds quiet link checks and the fallback RX probe.
+     * A failed/backwards clock must never suppress a probe. */
+    struct timespec now;
+    uint64_t now_ns = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0 && now.tv_sec >= 0 &&
+        now.tv_nsec >= 0 && now.tv_nsec < 1000000000L &&
+        (uint64_t)now.tv_sec <= (UINT64_MAX - (uint64_t)now.tv_nsec) / 1000000000u)
+        now_ns = (uint64_t)now.tv_sec * 1000000000u + (uint64_t)now.tv_nsec;
+    if (!NETD_NET_RX_CONTROL && !rx_ready && !nic.more_rx &&
+        now_ns && current->last_probe_ns && now_ns >= current->last_probe_ns &&
+        now_ns - current->last_probe_ns < UINT64_C(10000000))
+        return;
+    current->last_probe_ns = now_ns;
+    nic.more_rx = 0;
     struct kobox_linux_net_info info = {0};
     int error = netd_kobox2_frame_info(&current->frames, &current->ipc,
         current->launch.process.fd, &info);
@@ -494,6 +514,27 @@ int netd_kobox2_wifi_command(const void *command, size_t length,
     struct nic_generation *current = &nic.generation;
     return netd_kobox2_wifi_request(&current->frames, &current->ipc,
         current->launch.process.fd, command, length, reply, capacity, received);
+}
+
+int netd_kobox2_wifi_wiphy(enum netd_wiphy_operation operation, void *reply,
+    size_t capacity, size_t *received)
+{
+    const char *command;
+    switch (operation) {
+    case NETD_WIPHY_START: command = KOBOX_WIFI_WIPHY_START; break;
+    case NETD_INTERFACE_START: command = KOBOX_WIFI_INTERFACE_START; break;
+    case NETD_WIPHY_NEXT: command = KOBOX_WIFI_WIPHY_NEXT; break;
+    case NETD_WIPHY_CLOSE: command = KOBOX_WIFI_WIPHY_CLOSE; break;
+    default: return -EINVAL;
+    }
+    return netd_kobox2_wifi_command(command, strlen(command), reply, capacity, received);
+}
+
+int netd_kobox2_wifi_family(void *reply, size_t capacity, size_t *received)
+{
+    if (!netd_kobox2_wifi_generation()) return -ENOENT;
+    return netd_kobox2_wifi_command(KOBOX_WIFI_NL80211_FAMILY,
+        sizeof(KOBOX_WIFI_NL80211_FAMILY) - 1, reply, capacity, received);
 }
 
 int netd_kobox2_wifi_configuration(const void *configuration, size_t length)

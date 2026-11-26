@@ -315,7 +315,8 @@ int64_t lpr_linux_epoll_ctl(uint64_t epfd_raw, uint64_t op, uint64_t fd_raw, uin
         lpr_fd_table_unlock(&lpr_control_fd_table);
         return -LPR_LINUX_EBADF;
     }
-    if (lpr_ofd_ops_id(target) != LPR_FD_OPS_FILED &&
+    if (lpr_ofd_ops_id(target) != LPR_FD_OPS_CGROUP &&
+        lpr_ofd_ops_id(target) != LPR_FD_OPS_FILED &&
         lpr_ofd_ops_id(target) != LPR_FD_OPS_PIPE &&
         lpr_ofd_ops_id(target) != LPR_FD_OPS_SOCKET &&
         lpr_ofd_ops_id(target) != LPR_FD_OPS_UNIX &&
@@ -944,6 +945,8 @@ int64_t lpr_linux_epoll_wait(
             lpr_glycin_diag_event("follow.arm", epfd_raw, ready, 96u, 0);
         }
 #endif
+        if (ready < 0 && lpr_epoll_wait_should_retry((uint32_t)epfd_raw, &epoch, ready))
+            continue;
         if (ready != 0 || timeout == 0) {
             return ready;
         }

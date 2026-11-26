@@ -155,22 +155,29 @@ int main(void)
     assert(strstr(find("/sys/devices/virtual/input/input300/event300/uevent")->data,
         "MINOR=364\nDEVNAME=input/event300\nID_INPUT=1\nID_INPUT_KEYBOARD=1\n"));
     assert(!strcmp(find("/sys/class/input/event300")->data,
-        "/sys/devices/virtual/input/input300/event300"));
+        "../../devices/virtual/input/input300/event300"));
+    assert(!strcmp(find("/sys/devices/virtual/input/input300/subsystem")->data, "../../../../class/input"));
+    assert(!strcmp(find("/sys/devices/virtual/input/input300/event300/subsystem")->data, "../../../../../class/input"));
+    assert(!strcmp(find("/sys/devices/virtual/input/input300/event300/device")->data, ".."));
+    assert(!find("/sys/bus/input"));
     assert(find("/dev/input/event300")->dev == ((13u << 8) | 108u | (256ull << 12)));
     assert(!strcmp(find("/run/udev/data/c13:364")->data,
         "E:ID_INPUT=1\nE:ID_INPUT_KEYBOARD=1\n"));
     assert(!find("/run/udev/data/.c13:364"));
+    assert(!strcmp(find("/run/udev/data/+input:input300")->data, "G:seat\nQ:seat\n"));
+    assert(!find("/run/udev/data/.+input:input300"));
     assert(inputd_namespace_publish(240, &d, &s) == 0);
     assert(inputd_namespace_remove(240, 300) == 0);
     assert(!find("/dev/input/event300") && !find("/sys/class/input/event300"));
     assert(!find("/sys/devices/virtual/input/input300"));
     assert(!find("/run/udev/data/c13:364"));
+    assert(!find("/run/udev/data/+input:input300"));
     assert(find("/sys/class/input") && find("/sys/devices/virtual/input"));
     assert(find("/sys/dev/block"));
     assert(inputd_namespace_remove(240, 300) == 0);
     /* Reset the mock namespace for allocation/failure coverage. */
     memset(entries, 0, sizeof(entries)); entry_count = 0;
-    d.event_index = 0; d.capabilities = INPUTD_INPUT_CAP_RELATIVE;
+    d.event_index = 0; d.capabilities = INPUTD_INPUT_CAP_ABSOLUTE;
     inject_write_error = 1;
     assert(inputd_namespace_publish(240, &d, &s) == -EIO);
     assert(!find("/sys/devices/virtual/input/input0"));

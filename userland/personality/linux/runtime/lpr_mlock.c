@@ -1,3 +1,4 @@
+#include <personality/lpr_image_abi.h>
 #include "lpr_mlock.h"
 #include "lpr_filed_internal.h"
 
@@ -6,6 +7,7 @@ static struct {
     volatile uint32_t lock;
     locked_range_t *ranges;
     uint64_t count,capacity,bytes;
+    unsigned future_flags;
 } locked;
 
 static int range(uint64_t address,uint64_t length,locked_range_t *out)
@@ -84,7 +86,7 @@ void lpr_mlock_after_fork_child(void)
 {
     /* Fork snapshots while this lock is held. Memory locks are not inherited;
      * the child owns its copied metadata mapping and can reclaim it directly. */
-    locked.count=0;release_empty();locked.lock=0;
+    locked.future_flags=0;locked.count=0;release_empty();locked.lock=0;
 }
 
 int lpr_mlock_overlaps(uint64_t address,uint64_t length)
@@ -120,6 +122,22 @@ void lpr_mlock_forget(uint64_t address,uint64_t length)
     release_empty();
 }
 
+static void add_interval(locked_range_t target)
+{
+    uint64_t i=0;
+    while (i<locked.count && locked.ranges[i].end<target.first) ++i;
+    uint64_t end=i;
+    while (end<locked.count && locked.ranges[end].first<=target.end) {
+        if (locked.ranges[end].first<target.first) target.first=locked.ranges[end].first;
+        if (locked.ranges[end].end>target.end) target.end=locked.ranges[end].end;
+        ++end;
+    }
+    lpr_memmove(&locked.ranges[i+1],&locked.ranges[end],
+        (locked.count-end)*sizeof(target));
+    locked.ranges[i]=target;
+    locked.count=locked.count-(end-i)+1;
+}
+
 int64_t lpr_linux_mlock(uint64_t address,uint64_t length,uint64_t limit)
 {
     locked_range_t target;
@@ -149,18 +167,7 @@ int64_t lpr_linux_mlock(uint64_t address,uint64_t length,uint64_t limit)
         if (status) status=-LPR_LINUX_ENOMEM;
     }
     if (!status) {
-        uint64_t i=0;
-        while (i<locked.count && locked.ranges[i].end<target.first) ++i;
-        uint64_t end=i;
-        while (end<locked.count && locked.ranges[end].first<=target.end) {
-            if (locked.ranges[end].first<target.first) target.first=locked.ranges[end].first;
-            if (locked.ranges[end].end>target.end) target.end=locked.ranges[end].end;
-            ++end;
-        }
-        lpr_memmove(&locked.ranges[i+1],&locked.ranges[end],
-            (locked.count-end)*sizeof(target));
-        locked.ranges[i]=target;
-        locked.count=locked.count-(end-i)+1;
+        add_interval(target);
     }
     release_empty();lpr_state_unlock(&locked.lock);
     return status;
@@ -178,4 +185,126 @@ int64_t lpr_linux_munlock(uint64_t address,uint64_t length)
     if (!status) lpr_mlock_forget(address,length);
     lpr_mlock_vm_end();
     return status ? -LPR_LINUX_ENOMEM : 0;
+}
+
+enum { MCL_CURRENT = 1, MCL_FUTURE = 2, MCL_ONFAULT = 4 };
+
+static int64_t populate(uint64_t first, uint64_t size, uint64_t prot)
+{
+    /* Inaccessible pages can become resident only after mprotect and a
+     * fault. The interval still prevents explicit content withdrawal. */
+    if (!prot) return 0;
+    uint64_t advice = prot & PACHAOS_PROT_WRITE ?
+        PACHA_VM_MADV_POPULATE_WRITE : PACHA_VM_MADV_POPULATE_READ;
+    return lpr_pacha_syscall3(PACHA_VM_SYSCALL_MADVISE, first, size, advice)
+        ? -LPR_LINUX_ENOMEM : 0;
+}
+
+/* Walk twice under the mapping lock. Only publish replacement intervals
+ * after the budget check and all requested prefaults complete. Native VMA
+ * queries return the containing or next mapping, including across holes. */
+static int64_t walk_current(unsigned flags, uint64_t limit, uint64_t *count,
+    locked_range_t *snapshot, uint64_t capacity, uint64_t heap_end,
+    uint64_t heap_reserve_end)
+{
+    uint64_t used = 0;
+    uint64_t cursor = LPR_LOW_USER_MIN_VA;
+    *count = 0;
+    for (;;) {
+        pacha_vm_mapping_info_t vm;
+        int64_t rc = lpr_pacha_syscall3(PACHA_VM_SYSCALL_QUERY,
+            cursor, (uintptr_t)&vm, sizeof(vm));
+        if (rc == PACHA_SYSCALL_ERR_EMPTY || rc == -PACHA_SYSCALL_ERR_EMPTY) return 0;
+        if (rc || vm.size > UINT64_MAX - vm.start || vm.start + vm.size <= cursor)
+            return -LPR_LINUX_EIO;
+        uint64_t start = vm.start < cursor ? cursor : vm.start;
+        cursor = vm.start + vm.size;
+        uint64_t end = cursor;
+        if (start == (uintptr_t)locked.ranges) continue;
+        if (start < heap_reserve_end && end > heap_end && end <= heap_reserve_end)
+            end = heap_end;
+        if (start >= end) continue;
+        if (end - start > limit - used) return -LPR_LINUX_ENOMEM;
+        used += end - start;
+        if (snapshot) {
+            if (*count >= capacity) return -LPR_LINUX_EAGAIN;
+            if (!(flags & MCL_ONFAULT)) {
+                rc = populate(start, end - start, vm.prot);
+                if (rc) return rc;
+            }
+            snapshot[*count] = (locked_range_t){start, end};
+        }
+        ++*count;
+    }
+}
+
+int64_t lpr_linux_mlockall(uint64_t flags, uint64_t limit, uint64_t heap_end,
+    uint64_t heap_reserve_end)
+{
+    if (!(flags & (MCL_CURRENT | MCL_FUTURE)) || (flags & ~7ull))
+        return -LPR_LINUX_EINVAL;
+    if (!limit) return -LPR_LINUX_EPERM;
+    lpr_state_lock(&locked.lock);
+    int64_t rc = 0;
+    if (flags & MCL_CURRENT) {
+        uint64_t count = 0;
+        rc = walk_current(flags, limit, &count, 0, 0, heap_end, heap_reserve_end);
+        if (!rc) rc = reserve(locked.count + count + 1);
+        if (!rc) {
+            locked_range_t *snapshot = locked.ranges + locked.count;
+            rc = walk_current(flags, limit, &count, snapshot,
+                locked.capacity - locked.count, heap_end, heap_reserve_end);
+            if (!rc) {
+                lpr_memmove(locked.ranges, snapshot, count * sizeof(*snapshot));
+                locked.count = count;
+            }
+        }
+    }
+    if (!rc) locked.future_flags = flags & MCL_FUTURE ? flags : 0;
+    lpr_state_unlock(&locked.lock);
+    return rc;
+}
+
+int64_t lpr_linux_munlockall(void)
+{
+    lpr_state_lock(&locked.lock);
+    locked.future_flags = 0;
+    locked.count = 0;
+    release_empty();
+    lpr_state_unlock(&locked.lock);
+    return 0;
+}
+
+/* Caller holds the mapping lock. Check admission before destructive
+ * MAP_FIXED replacement. Count only bytes not already locked at the target. */
+int64_t lpr_mlock_admit_mapping(uint64_t address, uint64_t length, uint64_t limit)
+{
+    if (!locked.future_flags) return 0;
+    locked_range_t target;
+    if (!range(address, length, &target)) return -LPR_LINUX_ENOMEM;
+    uint64_t used = 0;
+    for (uint64_t i = 0; i < locked.count; ++i) {
+        const locked_range_t old = locked.ranges[i];
+        uint64_t first = old.first > target.first ? old.first : target.first;
+        uint64_t end = old.end < target.end ? old.end : target.end;
+        used += old.end - old.first;
+        if (address && first < end) used -= end - first;
+    }
+    if (used > limit || target.end - target.first > limit - used) return -LPR_LINUX_EAGAIN;
+    return reserve(locked.count + 2);
+}
+
+int64_t lpr_mlock_finish_mapping(uint64_t address, uint64_t length, uint64_t prot)
+{
+    if (!locked.future_flags) return 0;
+    locked_range_t target;
+    if (!range(address, length, &target)) return -LPR_LINUX_ENOMEM;
+    if (!(locked.future_flags & MCL_ONFAULT)) {
+        int64_t status = populate(address, target.end - target.first, prot);
+        if (status) return status;
+    }
+    /* A full MAP_FIXED replacement can release the old interval array. */
+    int64_t status = reserve(locked.count + 1);
+    if (!status) add_interval(target);
+    return status;
 }

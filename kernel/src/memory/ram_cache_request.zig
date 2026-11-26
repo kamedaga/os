@@ -80,13 +80,19 @@ pub fn prepare(state: *kernel.KernelState, ref: kernel.NativeVmoRef, first_page:
 
 fn prepareWithProof(state: anytype, ref: kernel.NativeVmoRef, first_page: usize, scratch: []u64, mode: Mode, comptime prove: anytype) !Prepared {
     const owner = try state.nativeRamCachePages(ref, first_page, scratch);
+    @import("ram_cache_diag.zig").note("request-resident", owner, first_page, scratch.len);
     std.mem.sort(u64, scratch, {}, std.sort.asc(u64));
+    @import("ram_cache_diag.zig").note("request-sorted", owner, scratch.len, 0);
     // Reject duplicate backing rather than shrinking the requested logical
     // range and accidentally validating fewer VMA/DMA aliases.
     try paging.validatePages(scratch, @as(u64, 1) << 52);
+    @import("ram_cache_diag.zig").note("request-pages-valid", owner, scratch.len, 0);
     try state.validateRamCacheMappings(ref, first_page, scratch);
+    @import("ram_cache_diag.zig").note("request-mappings-valid", owner, scratch.len, 0);
     try validateDmaQuarantine(scratch);
+    @import("ram_cache_diag.zig").note("request-quarantine-valid", owner, scratch.len, 0);
     const pat = try prove(scratch, mode);
+    @import("ram_cache_diag.zig").note("request-pat-valid", owner, scratch.len, pat);
     return .{ .owner = owner, .pages = scratch, .mode = mode, .pat = pat };
 }
 

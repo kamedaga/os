@@ -25,3 +25,6 @@ pachaos_native_executable(seed0boot
     "${REPO_ROOT}/userland/libipc/include"
     "${REPO_ROOT}/userland/libcapsule/include"
     "${REPO_ROOT}/userland/libpacha/include")
+
+add_subdirectory(../powerd/evaluator evaluator)
+target_link_options(seed0boot PRIVATE -Wl,--gc-sections)

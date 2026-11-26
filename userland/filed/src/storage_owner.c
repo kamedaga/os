@@ -42,7 +42,7 @@ struct owner_client_queue {
     struct owner_client_queue *next;
     struct ph_fs_channel_config config;
     uint64_t client, charge;
-    int bound;
+    int bound, release_sent, released;
 };
 
 struct filed_storage_owner {
@@ -79,6 +79,23 @@ static int receive_shared(struct filed_storage_owner *owner, struct ph_ipc_packe
         return -EPROTO;
     owner->shared_attachment = *packet;
     memset(packet, 0, sizeof(*packet));
+    return 0;
+}
+
+/* RELEASED is deferred by storage until every accepted job of that queue has
+ * been collected, so it can arrive while any other management wait owns the
+ * receive side: a later data call, a BOUND wait or a shared VMO wait. Record
+ * it against the exact queue whose RELEASE was sent. Any other RELEASED is
+ * not ours to interpret. */
+static int take_release_ack(struct filed_storage_owner *owner, const struct ph_ipc_packet *packet)
+{
+    if (packet->operation != PH_FS_CLIENT_RELEASED || packet->value || packet->fd_count) return 0;
+    for (struct owner_client_queue *queue = owner->clients; queue; queue = queue->next)
+        if (queue->config.channel_id == packet->correlation) {
+            if (!queue->release_sent || queue->released) return 0;
+            queue->released = 1;
+            return 1;
+        }
     return 0;
 }
 
@@ -331,6 +348,16 @@ static int send_packet(struct filed_storage_owner *owner, struct ph_ipc_packet *
     }
 }
 
+int filed_storage_owner_bind_backlight(struct filed_storage_owner *owner, pacha_fd_t fd)
+{
+    if (!owner || !owner->started || owner->failed || fd < 16) return -ENODEV;
+    struct ph_ipc_packet packet = {.operation = PH_FS_BACKLIGHT_BIND,
+        .generation = owner->identity.generation, .fd_count = 1,
+        .fds = {{.fd = fd, .rights = PH_FS_BACKLIGHT_RIGHTS,
+                 .flags = PACHA_FD_FLAG_CLOEXEC}}};
+    return send_packet(owner, &packet);
+}
+
 int filed_storage_owner_client_config(struct filed_storage_owner *owner, uint64_t client, uint64_t minimum,
     struct ph_fs_channel_config *config)
 {
@@ -396,7 +423,8 @@ static int client_ack(struct filed_storage_owner *owner, uint64_t id, uint64_t o
          * Drain only known base-lane hints, never swallow a different ACK. */
         int stale = (packet.operation == PH_FS_QUEUE_NOTIFY || packet.operation == PH_FS_OWNER_NOTIFY) &&
             !packet.correlation && packet.value == 2 && !packet.fd_count;
-        if (!error && !acknowledged && !stale) error = -EPROTO;
+        int released = !error && !acknowledged && take_release_ack(owner, &packet);
+        if (!error && !acknowledged && !stale && !released) error = -EPROTO;
         int closed = ph_ipc_packet_release(&packet);
         if (closed) {
             owner->ipc.rejected = packet;
@@ -405,6 +433,26 @@ static int client_ack(struct filed_storage_owner *owner, uint64_t id, uint64_t o
         if (error || closed) return error ? error : closed;
         if (acknowledged) return 0;
     }
+}
+
+/* Consumes one queued management packet that no call is waiting for.
+ * 1: consumed, 0: none queued. */
+static int receive_idle(struct filed_storage_owner *owner)
+{
+    struct ph_ipc_packet packet = {0};
+    int error = ph_ipc_receive(&owner->ipc, owner->identity.generation, &packet);
+    if (error == -EAGAIN) return 0;
+    int stale = (packet.operation == PH_FS_QUEUE_NOTIFY || packet.operation == PH_FS_OWNER_NOTIFY) &&
+        !packet.correlation && packet.value == 2 && !packet.fd_count;
+    if (!error && packet.operation == PH_FS_SHARED_ATTACHMENT) error = receive_shared(owner, &packet);
+    else if (!error && !stale && !take_release_ack(owner, &packet)) error = -EPROTO;
+    int closed = ph_ipc_packet_release(&packet);
+    if (closed) {
+        owner->ipc.rejected = packet;
+        owner->ipc.admitted = 0;
+    }
+    if (error || closed) { owner->failed = 1; return error ? error : closed; }
+    return 1;
 }
 
 int filed_storage_owner_client_bind(struct filed_storage_owner *owner,
@@ -438,26 +486,56 @@ int filed_storage_owner_client_bind(struct filed_storage_owner *owner,
     return error;
 }
 
-int filed_storage_owner_client_release(struct filed_storage_owner *owner, uint64_t id)
+static struct owner_client_queue **client_queue(struct filed_storage_owner *owner, uint64_t id)
+{
+    struct owner_client_queue **cursor = &owner->clients;
+    while (*cursor && (*cursor)->config.channel_id != id) cursor = &(*cursor)->next;
+    return cursor;
+}
+
+int filed_storage_owner_client_release_begin(struct filed_storage_owner *owner, uint64_t id)
 {
     if (!owner || !owner->started || owner->failed) return -EPIPE;
     if (id <= 2 || id > owner->next_exchange) return -EINVAL;
-    struct owner_client_queue **cursor = &owner->clients;
-    while (*cursor && (*cursor)->config.channel_id != id) cursor = &(*cursor)->next;
-    if (!*cursor) return -ENOENT;
+    struct owner_client_queue *queue = *client_queue(owner, id);
+    if (!queue) return -ENOENT;
+    if (queue->release_sent) return 0;
     struct ph_ipc_packet packet = {.operation = PH_FS_CLIENT_RELEASE,
         .generation = owner->identity.generation, .correlation = id};
+    /* A failed send may still have been observed; never resend it. */
+    queue->release_sent = 1;
     int error = send_packet(owner, &packet);
-    if (!error) error = client_ack(owner, id, PH_FS_CLIENT_RELEASED);
     if (error) owner->failed = 1;
-    else {
-        struct owner_client_queue *released = *cursor;
-        *cursor = released->next;
-        owner->client_bytes -= released->charge;
-        --owner->client_count;
-        free(released);
-    }
     return error;
+}
+
+int filed_storage_owner_client_release_poll(struct filed_storage_owner *owner, uint64_t id)
+{
+    if (!owner || !owner->started || owner->failed) return -EPIPE;
+    if (id <= 2 || id > owner->next_exchange) return -EINVAL;
+    struct owner_client_queue **cursor = client_queue(owner, id);
+    if (!*cursor || !(*cursor)->release_sent) return -ENOENT;
+    if (!(*cursor)->released) return 0;
+    struct owner_client_queue *released = *cursor;
+    *cursor = released->next;
+    owner->client_bytes -= released->charge;
+    --owner->client_count;
+    free(released);
+    return 1;
+}
+
+int filed_storage_owner_receive_pending(struct filed_storage_owner *owner)
+{
+    if (!owner || !owner->started || owner->failed) return -EPIPE;
+    for (;;) {
+        int received = receive_idle(owner);
+        if (received <= 0) return received;
+    }
+}
+
+pacha_fd_t filed_storage_owner_event_fd(const struct filed_storage_owner *owner)
+{
+    return owner && owner->started && !owner->failed ? owner->ipc.fd : -1;
 }
 
 static int open_queue(struct filed_storage_owner *owner, struct owner_queue *queue,
@@ -547,6 +625,7 @@ static int queue_wait(void *context, uint32_t notification)
             error = receive_shared(queue->owner, &packet);
             if (!error) continue;
         }
+        if (!error && take_release_ack(queue->owner, &packet)) continue;
         int temporary_lane = packet.operation == PH_FS_EXCHANGE_NOTIFY &&
             packet.correlation == queue->channel.config.channel_id &&
             queue->notify_operation == PH_FS_EXCHANGE_NOTIFY;
@@ -747,7 +826,8 @@ static int release_exchange(struct owner_queue *queue)
             (((packet.operation == PH_FS_QUEUE_NOTIFY || packet.operation == PH_FS_OWNER_NOTIFY) &&
                 !packet.correlation) || (packet.operation == PH_FS_EXCHANGE_NOTIFY &&
                 packet.correlation == id));
-        if (!error && !acknowledgement && !stale_wake) error = -EPROTO;
+        int released = !error && !acknowledgement && take_release_ack(owner, &packet);
+        if (!error && !acknowledgement && !stale_wake && !released) error = -EPROTO;
         int closed = ph_ipc_packet_release(&packet);
         if (!error) error = closed;
         if (!error && acknowledgement) {
@@ -816,6 +896,7 @@ int filed_storage_owner_take_shared(struct filed_storage_owner *owner,
             &packet, PACHA_FD_WAIT_FOREVER);
         if (!error && packet.operation == PH_FS_SHARED_ATTACHMENT)
             error = receive_shared(owner, &packet);
+        else if (!error && take_release_ack(owner, &packet)) {}
         else if (!error && (packet.fd_count || packet.correlation ||
             (packet.operation != PH_FS_OWNER_NOTIFY && packet.operation != PH_FS_QUEUE_NOTIFY)))
             error = -EPROTO;

@@ -29,8 +29,8 @@ static uint64_t hint_seen_address[10], hint_seen_flags[10];
 #if defined(LPR_UNMAP_PROFILE) && LPR_UNMAP_PROFILE
 static unsigned profile_logs;
 #endif
-pacha_fd_t lpr_create_tty_wire_page(void **out) { *out = wire_page; return 91; }
-void lpr_destroy_tty_wire_page(pacha_fd_t fd, void *page)
+pacha_fd_t lpr_create_drm_wire_page(void **out) { *out = wire_page; return 91; }
+void lpr_destroy_drm_wire_page(pacha_fd_t fd, void *page)
 { assert(fd == 91 && page == wire_page); }
 uint64_t lpr_next_request_id(volatile uint64_t *counter) { return ++*counter; }
 static int64_t fixture_prepare_request(uint64_t nr, uint64_t fd, uint64_t message)

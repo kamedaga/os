@@ -25,6 +25,8 @@ enum {
     INPUT_REL_Y = 1,
     INPUT_ABS_X = 0,
     INPUT_ABS_Y = 1,
+    INPUT_BTN_TOOL_FINGER = 0x145,
+    INPUT_PROP_DIRECT = 1,
     INPUT_BTN_TOOL_PEN = 0x140,
     INPUT_BTN_STYLUS = 0x14b,
 };
@@ -34,6 +36,7 @@ typedef struct input_roles {
     int relative;
     int absolute;
     int tablet_tool;
+    int touchpad;
 } input_roles_t;
 
 static int bit_is_set(const uint8_t *bits, size_t bytes, unsigned bit)
@@ -75,6 +78,12 @@ static int classify_event_device(int fd, input_roles_t *roles)
         if (read_bits(fd, INPUT_EV_ABS, absolute, sizeof(absolute)) != 0) return -1;
         roles->absolute = bit_is_set(absolute, sizeof(absolute), INPUT_ABS_X) &&
             bit_is_set(absolute, sizeof(absolute), INPUT_ABS_Y);
+    }
+    if (roles->absolute && have_keys &&
+        bit_is_set(keys, sizeof(keys), INPUT_BTN_TOOL_FINGER)) {
+        uint8_t properties[8] = {0};
+        if (ioctl(fd, _IOC(_IOC_READ, 'E', 0x09, sizeof(properties)), properties) >= 0)
+            roles->touchpad = !bit_is_set(properties, sizeof(properties), INPUT_PROP_DIRECT);
     }
     if (roles->absolute && have_keys &&
         bit_is_set(keys, sizeof(keys), INPUT_BTN_TOOL_PEN) &&
@@ -167,7 +176,9 @@ static int publish_roles(unsigned event, const input_roles_t *roles)
     if (append_line(updated, sizeof(updated), &used, "ID_INPUT=1") != 0 ||
         (roles->keyboard && append_line(updated, sizeof(updated), &used,
             "ID_INPUT_KEYBOARD=1") != 0) ||
-        ((roles->relative || (roles->absolute && !roles->tablet_tool)) &&
+        (roles->touchpad && append_line(updated, sizeof(updated), &used,
+            "ID_INPUT_TOUCHPAD=1") != 0) ||
+        (!roles->touchpad && (roles->relative || (roles->absolute && !roles->tablet_tool)) &&
             append_line(updated, sizeof(updated), &used,
             "ID_INPUT_MOUSE=1") != 0) ||
         (roles->tablet_tool && append_line(updated, sizeof(updated), &used,

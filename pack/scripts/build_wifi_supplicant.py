@@ -71,6 +71,29 @@ def build_openssl(cc):
     return prefix
 
 
+def build_dbus(cc):
+    """Build only the upstream client library for the hosted Linux process."""
+    third = ROOT / '.artifacts/third_party/dbus'
+    archive = third / 'dbus-1.16.2.tar.xz'
+    fetch('https://dbus.freedesktop.org/releases/dbus/' + archive.name, archive,
+        '0ba2a1a4b16afe7bceb2c07e9ce99a8c2c3508e5dec290dbb643384bd6beb7e2')
+    source = third / 'dbus-1.16.2'
+    if not source.exists():
+        with tarfile.open(archive) as package:
+            package.extractall(third, filter='data')
+    build = WORK / 'dbus-build'
+    prefix = WORK / 'dbus-prefix'
+    env = dict(os.environ, CC=cc, PKG_CONFIG_LIBDIR=str(WORK / 'sysroot/usr/lib/pkgconfig'),
+        PKG_CONFIG_SYSROOT_DIR=str(WORK / 'sysroot'))
+    run('meson', 'setup', *(('--reconfigure',) if (build / 'build.ninja').exists() else ()),
+        str(build), str(source), '--prefix=' + str(prefix), '--libdir=lib',
+        '--default-library=static', '--buildtype=release', '-Dauto_features=disabled',
+        '-Dmessage_bus=false', '-Dtools=false', env=env)
+    run('meson', 'compile', '-C', str(build), 'dbus-1', env=env)
+    run('meson', 'install', '-C', str(build), '--no-rebuild', env=env)
+    return prefix, source / 'COPYING'
+
+
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
     archive = THIRD / f'wpa_supplicant-{VERSION}.tar.gz'
@@ -95,6 +118,7 @@ def main():
     cc = f'{compiler} -nostdinc -isystem {sysroot}/usr/include -isystem {builtin_headers}'
     openssl = build_openssl(cc)
     cc += f' -I{openssl}/include -march=x86-64 -mtune=generic -mno-avx -mno-avx2 -mno-avx512f'
+    dbus, dbus_license = build_dbus(cc)
     env = dict(os.environ, PKG_CONFIG_SYSROOT_DIR=str(sysroot),
         PKG_CONFIG_LIBDIR=str(sysroot / 'usr/lib/pkgconfig'))
     # Make does not track compiler/flag changes. Never reuse objects built
@@ -110,12 +134,16 @@ def main():
         '-C', str(source / 'wpa_supplicant'),
         'CONFIG_FILE=' + str(ROOT / 'pack/wifi/wpa_supplicant.config'),
         'BUILDDIR=' + str(WORK / 'obj'), 'CC=' + cc,
+        'DBUS_INCLUDE=-I' + str(dbus / 'include/dbus-1.0') +
+        ' -I' + str(dbus / 'lib/dbus-1.0/include'),
+        'DBUS_LIBS=' + str(dbus / 'lib/libdbus-1.a'),
         f'LDFLAGS=-static -L{openssl}/lib -L{sysroot}/usr/lib -pthread',
         'wpa_supplicant', 'wpa_cli', env=env)
     output = ROOT / '.artifacts/kobox2-wifi-production/userspace'
     output.mkdir(parents=True, exist_ok=True)
     licenses = output / 'licenses'
     licenses.mkdir(exist_ok=True)
+    shutil.copyfile(dbus_license, licenses / 'dbus.txt')
     shutil.copyfile(source / 'COPYING', licenses / 'wpa_supplicant.txt')
     shutil.copyfile(ROOT / '.artifacts/third_party/openssl/openssl-3.5.9/LICENSE.txt',
         licenses / 'openssl.txt')

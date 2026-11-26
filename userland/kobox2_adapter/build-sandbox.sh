@@ -25,6 +25,9 @@ i915=0
 block=0
 filesystem=0
 ps2=0
+power=0
+touchpad=0
+vt=0
 fs_profile=0
 fs_owner_publish=0
 cache_preflight=0
@@ -45,7 +48,10 @@ for argument in "$@"; do
     --lazy-arena=storage|--lazy-arena=gpu|--lazy-arena=wifi)
       arena_lazy=1; lazy_profile=${argument#*=} ;;
     --resident-stress) resident_stress=1 ;;
+    --i2c-touchpad) power=1; touchpad=1 ;;
+    --acpi-power) power=1; device=0 ;;
     --ps2) ps2=1; device=0 ;;
+    --vt) vt=1; device=0 ;;
     --fs-profile) fs_profile=1 ;;
     --fs-owner-publish) fs_owner_publish=1 ;;
     --virtio-net|--net) net=1 ;;
@@ -79,6 +85,10 @@ sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/entry.S"
   "$sandbox/boot/package.c" "$sandbox/boot/fixed_image.c" "$sandbox/arch/x86_64/elf.c"
   "$sandbox/machine/domain.c" "$sandbox/boot/core.c"
   "$protocol/src/closure_manifest.c" "$protocol/src/resource_grant.c" "$protocol/src/sha256.c")
+if (( vt )); then
+  (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !gates )) || exit 2
+  sources[0]="$sandbox/boot/vt_native.c"
+fi
 if (( arena_lazy )); then
   sources+=("$repo_root/userland/libipc/src/ipc.c")
 fi
@@ -104,8 +114,13 @@ flags=(-DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DP
   -DPH_SANDBOX_WIFI="$wifi" -DPH_SANDBOX_I915="$i915"
   -DPH_SANDBOX_BLOCK="$block"
   -DPH_SANDBOX_FS="$filesystem"
+  -DPH_SANDBOX_POWER="$power" -DPH_SANDBOX_TOUCHPAD="$touchpad"
   -DPH_SANDBOX_PS2="$ps2"
   -DPH_CACHE_PREFLIGHT="$cache_preflight")
+if (( power )); then
+  (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !vt && !gates )) || exit 2
+  sources+=("$repo_root/userland/libpacha/src/log.c" "$adapter/power_native.c" "$repo_root/userland/libcapsule/src/capsule.c")
+fi
 if (( ps2 )); then
   if (( usb_hid + net + amdgpu + i915 + audio + block + filesystem )); then
     echo 'PS/2 selects its own platform controller profile' >&2; exit 2
@@ -147,8 +162,8 @@ fi
 if [[ "$device" == 1 ]]; then
   sources+=("$adapter/device_grant.c" "$adapter/device.c" "$adapter/device_pci.c"
     "$adapter/device_dma.c" "$adapter/device_irq.c" "$adapter/device_irq_queue.c")
-  if [[ "$usb_hid" == 1 ]]; then
-    sources+=("$repo_root/userland/libpacha/src/log.c")
+  if (( usb_hid || touchpad )); then
+    if (( !power )); then sources+=("$repo_root/userland/libpacha/src/log.c"); fi
     sources+=("$adapter/usb_input_service.c")
     if [[ "$block" == 1 ]]; then
       sources+=("$adapter/usb_storage_service.c")

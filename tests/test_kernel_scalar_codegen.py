@@ -1,5 +1,6 @@
 import unittest
-from check_kernel_scalar_codegen import audit
+from unittest.mock import patch
+from check_kernel_scalar_codegen import audit, INLINE_BOUNDARIES, read_inline_chains
 
 class ScalarGate(unittest.TestCase):
     def check(self, opcode, args='', name='indirect.callback'):
@@ -19,4 +20,24 @@ class ScalarGate(unittest.TestCase):
         self.assertTrue(self.check('xsave64','(%rax)'))
     def test_missing_roots(self):
         self.assertTrue(audit({}, {})[0])
+    def test_inlined_boundary_requires_exact_owner_opcode_and_chain(self):
+        for (owner, opcode), chain in INLINE_BOUNDARIES.items():
+            with self.subTest(owner=owner):
+                bodies = {16: [(16, opcode, '(%rsi)')]}
+                names = {owner: 16}
+                self.assertFalse(audit(bodies, names, roots=(), inline_chains={16: chain})[0])
+                for bad in ({}, {16: chain[:-1]}, {16: ('??',)},
+                            {16: tuple(reversed(chain))}, {20: chain}):
+                    self.assertTrue(audit(bodies, names, roots=(), inline_chains=bad)[0])
+                self.assertTrue(audit(bodies, {'unreviewed.owner': 16}, roots=(),
+                                      inline_chains={16: chain})[0])
+                self.assertTrue(audit({16: [(16, 'fxrstor64', '(%rsi)')]}, names,
+                                      roots=(), inline_chains={16: chain})[0])
+                bodies[16].append((20, 'pxor', '%xmm0,%xmm0'))
+                self.assertTrue(audit(bodies, names, roots=(), inline_chains={16: chain})[0])
+    def test_inline_metadata_preserves_address_and_complete_call_order(self):
+        text = '0x0000000000000010\ninner\na.zig:1\nouter\nb.zig:2\n0x0000000000000020\n??\n??:0\n'
+        with patch('check_kernel_scalar_codegen.subprocess.check_output', return_value=text):
+            self.assertEqual(read_inline_chains('fixture.elf', {16, 32}),
+                             {16: ('inner', 'outer'), 32: ('??',)})
 if __name__ == '__main__': unittest.main()

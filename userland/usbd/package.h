@@ -11,7 +11,7 @@
 #include <kobox2/closure_manifest.h>
 #include <stdint.h>
 
-enum { USBD_PACKAGE_MAX_ARTIFACTS = 64, USBD_PACKAGE_ITEMS = 67 };
+enum { USBD_PACKAGE_MAX_ARTIFACTS = 64, USBD_PACKAGE_ITEMS = USBD_PACKAGE_MAX_ARTIFACTS + 4 };
 
 struct usbd_package {
     const unsigned char *sandbox;
@@ -26,7 +26,7 @@ struct usbd_package {
     struct ph_device_authority device;
     struct ph_platform_authority platform;
     uint32_t kind;
-    pacha_fd_t device_fd;
+    pacha_fd_t device_fd, i2c_fd;
 };
 
 /* The fixed closure is checked against its immutable manifest before any
@@ -36,6 +36,8 @@ int usbd_package_open(struct usbd_package *package, pacha_fd_t filed_fd, pacha_f
 /* Trusted owners may reuse the verified PCI package loader for another role. */
 int usbd_package_open_root(struct usbd_package *package, pacha_fd_t filed_fd,
     pacha_fd_t device_fd, const char *root);
+int usbd_package_open_power(struct usbd_package *package, pacha_fd_t filed_fd, pacha_fd_t device_fd);
+int usbd_package_open_touchpad(struct usbd_package *, pacha_fd_t filed, pacha_fd_t ec, pacha_fd_t i2c);
 int usbd_package_bind(struct usbd_package *package, uint64_t generation);
 int usbd_package_unbind(struct usbd_package *package, uint64_t generation);
 int usbd_package_configure_controller(

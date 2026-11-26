@@ -71,6 +71,8 @@ pub const Error = error{
     InvalidRecursion,
     DepthOverflow,
     DepthUnderflow,
+    StaleHold,
+    HoldSerialExhausted,
 };
 
 // Intrusive records have the lock's lifetime: no heap operation under a lock
@@ -82,6 +84,9 @@ pub const Record = struct {
     key: Key = .{ .class = .thread_table },
     context: usize = 0,
     linked: bool = false,
+    // Diagnostic acquisition identity, unrelated to VM contents. Never wrap:
+    // an old hold token must not become valid after unlock/relock.
+    hold_serial: u64 = 0,
     mode: Mode = .blocking,
 };
 
@@ -136,6 +141,8 @@ pub const Cpu = struct {
             if (bound != record) return error.CopiedRecord;
         }
         if (record.linked) return error.RecordStillLinked;
+        if (record.hold_serial == std.math.maxInt(u64)) return error.HoldSerialExhausted;
+        record.hold_serial += 1;
         record.bound_address = record;
         record.key = key;
         record.mode = mode;
@@ -153,6 +160,11 @@ pub const Cpu = struct {
             return;
         }
         return error.NotHeld;
+    }
+
+    pub fn validateHold(self: *const Cpu, record: *const Record, serial: u64) Error!void {
+        try self.assertOwned(record);
+        if (record.hold_serial != serial) return error.StaleHold;
     }
 
     pub fn recursive(self: *const Cpu, record: *const Record) Error!bool {
@@ -519,4 +531,22 @@ test "IPC terminal inversion is rejected even by successful nonwaiting try" {
         try std.testing.expectError(error.ReverseOrder, cpu.acquiredMode(&lower, .{ .class = class }, .try_once));
         try cpu.releasing(&endpoint);
     }
+}
+
+
+test "fault plan diagnostic hold rejects an address-space unlock and reacquire" {
+    var cpu: Cpu = .{};
+    var record: Record = .{};
+    const key: Key = .{ .class = .address_space, .order = 1 };
+    try cpu.acquired(&record, key);
+    const first = record.hold_serial;
+    try cpu.validateHold(&record, first);
+    try cpu.releasing(&record);
+    try std.testing.expectError(error.NotHeld, cpu.validateHold(&record, first));
+    try cpu.acquired(&record, key);
+    try std.testing.expectError(error.StaleHold, cpu.validateHold(&record, first));
+    try cpu.validateHold(&record, record.hold_serial);
+    try cpu.releasing(&record);
+    record.hold_serial = std.math.maxInt(u64);
+    try std.testing.expectError(error.HoldSerialExhausted, cpu.acquired(&record, key));
 }

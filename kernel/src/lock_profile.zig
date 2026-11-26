@@ -1,6 +1,6 @@
 //! Only observations: never changes exclusion, ownership, or scheduler policy.
 const root = @import("root");
-pub const enabled = if (@hasDecl(root, "smp_profile_enabled")) root.smp_profile_enabled else false;
+pub const enabled = if (@hasDecl(root, "smp_lock_detail_enabled")) root.smp_lock_detail_enabled else if (@hasDecl(root, "smp_profile_enabled")) root.smp_profile_enabled else false;
 const smp = @import("smp.zig");
 const platform = @import("arch/x86_64/platform.zig");
 const hist = @import("smp_histogram.zig");
@@ -382,6 +382,9 @@ pub fn release() void {
         }
         if (s.hold.epoch == epoch()) {
             for (&s.pending, 0..) |*row, stage| for (row, 0..) |v, col| {
+                // Empty stages carry no timing data. A locked add of zero
+                // would extend every measured K hold for each untouched stage.
+                if (v == 0) continue;
                 _ = @atomicRmw(u64, &stage_totals[s.hold.cpu][@intFromEnum(s.kind)][stage][col], .Add, v, .monotonic);
             };
         }
@@ -857,6 +860,51 @@ pub fn dumpDmaStages() void {
         };
         log.writeProfileFmt("net12-dma stage={s} count={} inclusive={} exclusive={}\n", .{ @tagName(stage), total[0], total[1], total[2] });
     }
+    // Only committed observations: the current reader holds K, and its own
+    // unfinished interval is excluded. Keep reads bounded on large machines.
+    log.writeProfileFmt("pc-lock reported_cpus={}\n", .{@min(distributions.len, 8)});
+    for (0..@typeInfo(Kind).@"enum".fields.len) |index| {
+        var wait: u64 = 0;
+        var hold: u64 = 0;
+        for (distributions[0..@min(distributions.len, 8)]) |*row| {
+            wait +|= @atomicLoad(u64, &row[2 * index].cycles, .monotonic);
+            hold +|= @atomicLoad(u64, &row[2 * index + 1].cycles, .monotonic);
+        }
+        if (wait != 0 or hold != 0)
+            log.writeProfileFmt("pc-lock kind={} wait={} hold={}\n", .{ index, wait, hold });
+    }
+    const wait_cpu_count = @min(stage_totals.len, 8);
+    for (0..stages) |stage| {
+        var total: [3]u64 = @splat(0);
+        for (stage_totals[0..wait_cpu_count]) |*cpu| {
+            const values = &cpu[@intFromEnum(Kind.fd_wait_many)][stage];
+            for (&total, values) |*out, *value| out.* +|= @atomicLoad(u64, value, .monotonic);
+        }
+        if (total[0] != 0)
+            log.writeProfileFmt("wait-stage id={} count={} inclusive={} exclusive={}\n", .{ stage, total[0], total[1], total[2] });
+    }
+    var reported: usize = 0;
+    var omitted: usize = 0;
+    for (&wait_caller_rows) |*row| {
+        if (row.principal_plus_one == 0) continue;
+        if (reported == 64) {
+            omitted += 1;
+            continue;
+        }
+        reported += 1;
+        var label = row.label;
+        for (&label) |*c| {
+            if (c.* == 0) break;
+            if (c.* <= 32 or c.* >= 127) c.* = '_';
+        }
+        log.writeProfileFmt("wait-caller id={} label={s} calls={},{} items={},{} hold={},{}\n", .{
+            row.principal_plus_one - 1, @import("std").mem.sliceTo(&label, 0), row.calls[0], row.calls[1],
+            row.items[0], row.items[1], row.hold_cycles[0], row.hold_cycles[1],
+        });
+    }
+    log.writeProfileFmt("wait-summary cpus={} reported={} omitted={} overflow={},{}\n", .{
+        wait_cpu_count, reported, omitted, wait_caller_overflow[0], wait_caller_overflow[1],
+    });
     log.writeProfileFmt("net12-dma END id={} epoch={} capture_cycles={}\n", .{ started, generation, now() -% started });
 }
 

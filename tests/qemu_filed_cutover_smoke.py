@@ -303,7 +303,7 @@ def main():
     destinations = [destination for destination, _ in installs]
     if len(set(destinations)) != len(destinations):
         parser.error("duplicate install destination")
-    if not args.stage_only and not args.sandbox_bench_only and "/lib/pacha/lpr-linux-x86_64.so" not in destinations:
+    if not args.stage_only and not args.sandbox_bench_only and "/lib/pacha/lpr/default.so" not in destinations:
         parser.error("a new LPR runtime must be explicitly installed")
     if args.native_smoke and "/sbin/filed_smoke.elf" not in destinations:
         parser.error("native-smoke requires an explicitly installed filed_smoke ELF")

@@ -1,6 +1,7 @@
 #include "../lpr_input/wire.h"
 #include "../lpr_filed_internal.h"
 #include "../lpr_fd/emfile_diag.h"
+#include "../lpr_fd/allocate.h"
 #include "../lpr_gui_detail.h"
 #include "../lpr_unix/cache.h"
 #include "../lpr_vfs/control_cache.h"
@@ -8,6 +9,7 @@
 #include "../lpr_clock.h"
 #include "../lpr_entry_stack.h"
 #include "../lpr_thread_page.h"
+#include <personality/lpr_prctl.h>
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
 #include "../lpr_common/boot_diagnostic.h"
 #endif
@@ -193,6 +195,7 @@ const struct lpr_linux_user_frame *lpr_fork_child_bootstrap(void)
     lpr_state.filed_rpc.lock_word = 0;
     lpr_state.filed_rpc.readv_lock_word = 0;
     lpr_state.termd_rpc.lock_word = 0;
+    lpr_state.drm_rpc.lock_word = 0;
     lpr_state.netd_rpc.lock_word = 0;
     lpr_unmapself_lock = 0;
     lpr_backend_state_after_fork_child();
@@ -303,7 +306,7 @@ static int lpr_thread_find_or_create_current(lpr_thread_record_t **out)
         }
         lpr_memset(record, 0, sizeof(*record));
         record->signal_fd = signal_fd;
-        record->tid = tid;
+        __atomic_store_n(&record->tid, tid, __ATOMIC_RELEASE);
         record->started = 1;
         record->parent_ready = 1;
         record->next = lpr_state.threads.head;
@@ -376,6 +379,31 @@ int64_t lpr_linux_gettid(void)
     return lpr_pacha_syscall0(PACHAOS_SYSCALL_GETTID);
 }
 
+/* The supervisor assigns process IDs independently of native thread IDs.
+ * Swap the leader's two names at the Linux ABI boundary. This also leaves
+ * a distinct name for a worker whose native ID equals the supervisor PID.
+ * The first clone registers the leader before any worker can start. */
+static int64_t lpr_translate_tid(int64_t tid)
+{
+    if (tid <= 0) return tid;
+    const int64_t pid = lpr_linux_getpid();
+    const uint32_t registered = __atomic_load_n(&lpr_state.threads.main_thread.tid, __ATOMIC_ACQUIRE);
+    const int64_t leader = registered ? (int64_t)registered : lpr_linux_gettid();
+    if (tid == leader) return pid;
+    if (tid == pid) return leader;
+    return tid;
+}
+
+int64_t lpr_linux_guest_tid_of(uint32_t native_tid)
+{
+    return lpr_translate_tid(native_tid);
+}
+
+int64_t lpr_linux_guest_tid(void)
+{
+    return lpr_translate_tid(lpr_linux_gettid());
+}
+
 int lpr_linux_thread_exists(uint64_t tid)
 {
     if (tid == 0) return 1;
@@ -385,6 +413,7 @@ int lpr_linux_thread_exists(uint64_t tid)
      * makes sched_getaffinity(getpid()) incorrectly return ESRCH. */
     const int64_t process_pid=lpr_linux_getpid();
     if (process_pid>0 && tid==(uint64_t)process_pid) return 1;
+    tid = (uint64_t)lpr_translate_tid((int64_t)tid);
     const int64_t current = lpr_linux_gettid();
     if (current >= 0 && tid == (uint64_t)current) return 1;
     lpr_state_lock(&lpr_state.threads.lock_word);
@@ -412,11 +441,14 @@ int64_t lpr_linux_set_tid_address(uint64_t tid_address)
     }
     record->child_tid = (volatile uint32_t *)(uintptr_t)tid_address;
     lpr_state_unlock(&lpr_state.threads.lock_word);
-    return raw_tid;
+    return lpr_translate_tid(raw_tid);
 }
 
-void lpr_linux_exit_thread(uint64_t code)
+/* SIG != 0: the thread ends as do_exit(SIG) would end it. The last thread
+ * takes the process with it, by SIG. */
+static _Noreturn void lpr_linux_exit_thread_common(uint64_t code, uint32_t sig)
 {
+    lpr_seccomp_thread_exiting();
     lpr_state_lock(&lpr_process_fork_lock);
     const int64_t raw_tid = lpr_linux_gettid();
     volatile uint32_t *clear_tid = 0;
@@ -433,6 +465,17 @@ void lpr_linux_exit_thread(uint64_t code)
     lpr_state_unlock(&lpr_state.threads.lock_word);
 
     if (record != NULL) { lpr_wait_thread_release(record); lpr_unix_context_destroy(&record->unix_context); }
+    if (last_thread && sig != 0) {
+        /* No sibling remains to observe clear_tid; the process ends here. */
+        lpr_state_unlock(&lpr_process_fork_lock);
+        if (sig == LPR_LINUX_SIGKILL) {
+            /* The native self-kill reports a SIGKILL death to the parent. */
+            lpr_linux_prepare_process_exit(128u + sig);
+            (void)lpr_pacha_syscall2(PACHAOS_SYSCALL_PROCESS_SIGNAL,
+                PACHA_PROCESS_SELF_FD, LPR_LINUX_SIGKILL);
+        }
+        lpr_linux_exit_for_signal(sig);
+    }
     if (last_thread) {
         lpr_linux_prepare_process_exit(code);
     }
@@ -449,8 +492,19 @@ void lpr_linux_exit_thread(uint64_t code)
     }
 }
 
+void lpr_linux_exit_thread(uint64_t code)
+{
+    lpr_linux_exit_thread_common(code, 0);
+}
+
+void lpr_linux_exit_thread_signaled(uint32_t sig)
+{
+    lpr_linux_exit_thread_common(128u + sig, sig);
+}
+
 int64_t lpr_linux_unmapself_exit(uint64_t base, uint64_t size)
 {
+    lpr_seccomp_thread_exiting();
     lpr_state_lock(&lpr_unmapself_lock);
     lpr_state_lock(&lpr_process_fork_lock);
     lpr_mlock_fork_lock();
@@ -594,6 +648,8 @@ const struct lpr_linux_user_frame *lpr_clone_thread_bootstrap(lpr_thread_record_
     }
     const uint32_t tid = (uint32_t)raw_tid;
     lpr_signal_thread_state_t *signal_state = lpr_signal_thread_state_current();
+    /* Before anything the guest can observe: the creator's seccomp state. */
+    lpr_seccomp_clone_adopt(&record->seccomp);
     const int64_t registration_status = lpr_linux_register_thread_signal_runtime(signal_state, 0);
     if (registration_status != 0)
         lpr_clone_thread_bootstrap_abort("signal-scratch", registration_status);
@@ -614,11 +670,12 @@ const struct lpr_linux_user_frame *lpr_clone_thread_bootstrap(lpr_thread_record_
     record->signal_fd = signal_fd;
     record->tid = tid;
     lpr_state_unlock(&lpr_state.threads.lock_word);
+    const uint32_t guest_tid = (uint32_t)lpr_translate_tid(tid);
     if ((record->clone_flags & LPR_CLONE_PARENT_SETTID) != 0) {
-        __atomic_store_n(record->parent_tid, tid, __ATOMIC_RELEASE);
+        __atomic_store_n(record->parent_tid, guest_tid, __ATOMIC_RELEASE);
     }
     if ((record->clone_flags & LPR_CLONE_CHILD_SETTID) != 0) {
-        __atomic_store_n(record->child_tid, tid, __ATOMIC_RELEASE);
+        __atomic_store_n(record->child_tid, guest_tid, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&record->started, 1u, __ATOMIC_RELEASE);
     (void)lpr_pacha_syscall2(
@@ -716,6 +773,7 @@ static int64_t lpr_linux_clone_thread(
         return lpr_pacha_status_to_errno(thread_fd);
     }
 
+    lpr_seccomp_clone_begin(&record->seccomp);
     lpr_thread_record_add(record);
     lpr_thread_count_start();
     const int64_t start_status = lpr_pacha_syscall1(
@@ -731,6 +789,7 @@ static int64_t lpr_linux_clone_thread(
         (void)lpr_thread_record_remove(record);
         lpr_state_unlock(&lpr_state.threads.lock_word);
         lpr_thread_count_start_failed();
+        lpr_seccomp_clone_abort(&record->seccomp);
         lpr_signal_thread_release_start_reservation();
         (void)lpr_pacha_syscall1(
             PACHAOS_SYSCALL_FD_CLOSE,
@@ -755,7 +814,7 @@ static int64_t lpr_linux_clone_thread(
         PACHAOS_SYSCALL_FUTEX_WAKE,
         (uint64_t)(uintptr_t)&record->parent_ready,
         1u);
-    return tid;
+    return lpr_translate_tid(tid);
 }
 
 int64_t lpr_linux_clone(uint64_t flags, uint64_t child_stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls)
@@ -900,11 +959,14 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
     // Last userland lock before native VM snapshot: stack allocation and
     // withdrawal cannot leave a copied raw VA referring to reused memory.
     lpr_state_lock(&lpr_state.signal.fault_registry_lock);
+    lpr_signal_thread_state_fork_prepare();
+    lpr_seccomp_fork_lock();
     const int64_t ret = lpr_pacha_syscall3(
         PACHAOS_SYSCALL_PROCESS_CLONE,
         child_process_rights,
         PACHA_PROCESS_CLONE_CURRENT_THREAD | PACHA_PROCESS_CLONE_USER_FRAME,
         (uint64_t)(uintptr_t)&native_child_frame);
+    lpr_seccomp_fork_unlock();
     lpr_state_unlock(&lpr_state.signal.fault_registry_lock);
     lpr_fd_table_unlock(&lpr_control_fd_table);
     lpr_drm_mapping_fork_unlock();
@@ -1174,21 +1236,32 @@ int64_t lpr_linux_getsid(uint64_t pid_raw)
     return entry != 0 ? entry->linux_sid : -LPR_LINUX_ESRCH;
 }
 
+static int64_t lpr_linux_exec(uint64_t path_raw, uint64_t argv_raw,
+                              uint64_t envp_raw, uint64_t variant_raw);
+
 int64_t lpr_linux_prctl(uint64_t option,
                         uint64_t arg2,
                         uint64_t arg3,
                         uint64_t arg4,
                         uint64_t arg5)
 {
+    if (option == PACHA_PR_EXEC_LPR) {
+        return lpr_linux_exec(arg2, arg3, arg4, arg5);
+    }
+#if LPR_ISOLATION_ENABLED
+    /* PR_GET_SECCOMP, PR_SET_SECCOMP. Without isolation these stay EINVAL
+     * (lpr_linux_prctl_compat), as on a kernel without CONFIG_SECCOMP. */
+    if (option == 21u) return lpr_seccomp_prctl_get();
+    if (option == 22u) return lpr_seccomp_prctl_set(arg2, arg3);
+#endif
     if (option == LPR_PR_SET_PDEATHSIG) {
         lpr_signal_source_diag("prctl-pdeathsig", (uint32_t)arg2, 0, 0);
     }
     if (option != LPR_PR_SET_PDEATHSIG && option != LPR_PR_GET_PDEATHSIG) {
         return lpr_linux_prctl_compat(option, arg2, arg3, arg4, arg5);
     }
-    if (arg3 != 0 || arg4 != 0 || arg5 != 0) {
-        return -LPR_LINUX_EINVAL;
-    }
+    /* These prctl operations consume arg2 only; variadic callers may leave
+     * the remaining argument registers unspecified. */
     if (option == LPR_PR_SET_PDEATHSIG && arg2 > LPR_LINUX_SIGNAL_MAX) {
         return -LPR_LINUX_EINVAL;
     }
@@ -1304,7 +1377,7 @@ int64_t lpr_linux_kill(uint64_t pid_raw, uint64_t sig_raw)
 
 int64_t lpr_linux_tkill(uint64_t tid_raw, uint64_t sig_raw)
 {
-    const int64_t tid = (int64_t)tid_raw;
+    const int64_t tid = lpr_translate_tid((int64_t)tid_raw);
     const uint32_t sig = (uint32_t)sig_raw;
     const struct lpr_linux_user_frame *frame = lpr_current_linux_user_frame();
     lpr_signal_source_diag(
@@ -1532,6 +1605,37 @@ int64_t lpr_linux_wait4(uint64_t pid, uint64_t status_raw, uint64_t options, uin
     return lpr_linux_wait4_impl(pid, status_raw, options, rusage, wait_not_ready, 0, 0);
 }
 
+int64_t lpr_linux_pidfd_open(uint64_t pid_raw, uint64_t flags)
+{
+    const int32_t pid = (int32_t)pid_raw;
+    if (pid <= 0 || (flags & ~LPR_LINUX_O_NONBLOCK)) return -LPR_LINUX_EINVAL;
+    if (!lpr_supervisor_enabled) return -LPR_LINUX_ENOSYS;
+    void *page = 0;
+    pacha_fd_t page_fd = lpr_create_standalone_wire_page(&page);
+    if (page_fd < 0) return page_fd;
+    lprs_process_lifetime_request_t *request = lpr_supervisor_payload(page);
+    *request = (lprs_process_lifetime_request_t){ .token = lpr_supervisor_token, .pid = pid };
+    uint64_t observed_pid = 0;
+    pacha_fd_t observer = -1;
+    int64_t status = lpr_process_client_call_with_reply_fd(&lpr_request_id,
+        lpr_pacha_status_to_errno, LPRS_OP_PROCESS_LIFETIME, page_fd, page,
+        sizeof(*request), -1, &observed_pid, &observer);
+    lpr_destroy_standalone_wire_page(page_fd, page);
+    if (status != 0) return status;
+    if (observer < 16 || observed_pid != (uint64_t)pid) {
+        if (observer >= 16) (void)lpr_close_native_fd_if_open(observer);
+        return -LPR_LINUX_EIO;
+    }
+    const lpr_event_backend_t record = {
+        .active = 1, .subtype = LPR_EVENT_BACKEND_PIDFD, .counter = observed_pid,
+        .flags = flags, .wait_fd.raw = observer, .notify_fd.raw = -1,
+    };
+    int fd = lpr_fd_alloc_state(LPR_FD_OPS_EVENT, flags | LPR_LINUX_O_CLOEXEC,
+        observed_pid, &record, sizeof(record));
+    if (fd < 0) (void)lpr_close_native_fd_if_open(observer);
+    return fd;
+}
+
 int64_t lpr_linux_waitid(uint64_t which, uint64_t id, uint64_t info_raw, uint64_t options, uint64_t rusage, unsigned *wait_not_ready)
 {
     enum { WEXITED = 4u, WNOWAIT = 0x01000000u };
@@ -1539,6 +1643,7 @@ int64_t lpr_linux_waitid(uint64_t which, uint64_t id, uint64_t info_raw, uint64_
         (options & WEXITED) == 0)
         return -LPR_LINUX_EINVAL;
     int64_t requested;
+    int nonblocking_pidfd = 0;
     switch ((uint32_t)which) {
     case 0: requested = -1; break; /* P_ALL */
     case 1: /* P_PID */
@@ -1549,16 +1654,33 @@ int64_t lpr_linux_waitid(uint64_t which, uint64_t id, uint64_t info_raw, uint64_
         if (id > INT32_MAX) return -LPR_LINUX_EINVAL;
         requested = -(int64_t)id;
         break;
-    default: return -LPR_LINUX_EINVAL; /* No pidfd support. */
+    case 3: { /* P_PIDFD */
+        lpr_fd_pin_t pin;
+        if (id > LPR_LINUX_FD_MAX || lpr_fd_table_pin(&lpr_control_fd_table, id, &pin))
+            return -LPR_LINUX_EBADF;
+        const lpr_event_backend_t *event = pin.state;
+        if (pin.ops_id != LPR_FD_OPS_EVENT || !event || event->subtype != LPR_EVENT_BACKEND_PIDFD) {
+            lpr_fd_unpin(&pin);
+            return -LPR_LINUX_EBADF;
+        }
+        requested = event->counter;
+        nonblocking_pidfd = (event->flags & LPR_LINUX_O_NONBLOCK) != 0;
+        lpr_fd_unpin(&pin);
+        break;
+    }
+    default: return -LPR_LINUX_EINVAL;
     }
     if (info_raw == 0 || !lpr_user_range_plausible(info_raw, 128u))
         return -LPR_LINUX_EFAULT;
     int status = 0;
     uint32_t uid = 0;
     const int64_t result = lpr_linux_wait4_impl((uint64_t)requested,
-        (uint64_t)(uintptr_t)&status, options & LPR_LINUX_WNOHANG,
+        (uint64_t)(uintptr_t)&status, (options & LPR_LINUX_WNOHANG) |
+            (nonblocking_pidfd ? LPR_LINUX_WNOHANG : 0),
         rusage, wait_not_ready, (options & WNOWAIT) != 0, &uid);
     if (result < 0) return result;
+    if (result == 0 && nonblocking_pidfd && !(options & LPR_LINUX_WNOHANG))
+        return -LPR_LINUX_EAGAIN;
     int32_t *info = (int32_t *)(uintptr_t)info_raw;
     lpr_memset(info, 0, 128u);
     if (result != 0) {
@@ -1573,6 +1695,12 @@ int64_t lpr_linux_waitid(uint64_t which, uint64_t id, uint64_t info_raw, uint64_
 
 int64_t lpr_linux_execve(uint64_t path_raw, uint64_t argv_raw, uint64_t envp_raw)
 {
+    return lpr_linux_exec(path_raw, argv_raw, envp_raw, 0);
+}
+
+static int64_t lpr_linux_exec(uint64_t path_raw, uint64_t argv_raw,
+                              uint64_t envp_raw, uint64_t variant_raw)
+{
     const char *path = (const char *)(uintptr_t)path_raw;
     if (path == 0) {
         return -LPR_LINUX_EFAULT;
@@ -1585,8 +1713,25 @@ int64_t lpr_linux_execve(uint64_t path_raw, uint64_t argv_raw, uint64_t envp_raw
     filed_exec_path_t exec;
     lpr_memset(&exec, 0, sizeof(exec));
     exec.flags = FILED_EXEC_LINUX_LPR | FILED_EXEC_SELF;
-    int status = lpr_exec_values_prepare(&exec, path, argv_raw, envp_raw);
+    int status = lpr_exec_values_prepare(&exec, path, argv_raw, envp_raw, variant_raw);
     if (status) return status;
+#if LPR_ISOLATION_ENABLED
+    /* Only an isolated runtime enforces seccomp ("isolated" or
+     * "isolated-<profile>", as the build names them). Refuse before the old
+     * image gives anything up; the manifest check in the new image (which
+     * an unisolated or older runtime fails) is the second line. */
+    if (lpr_seccomp_prctl_get() != 0 && !filed_exec_string_ref_empty(exec.lpr_variant)) {
+        const char *variant = filed_exec_string(&exec, exec.lpr_variant);
+        const uint64_t length = exec.lpr_variant.length - 1u;
+        const int isolated = variant && length >= 8u &&
+            lpr_memcmp(variant, "isolated", 8u) == 0 &&
+            (length == 8u || variant[8] == '-');
+        if (!isolated) {
+            lpr_exec_values_destroy(&exec);
+            return -LPR_LINUX_EPERM;
+        }
+    }
+#endif
     lpr_linux_process_state_init();
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
     lpr_boot_diagnostic_emit("exec-request", path_len, exec.argc, exec.envc, 0, 0);
@@ -1661,20 +1806,19 @@ int64_t lpr_linux_execve(uint64_t path_raw, uint64_t argv_raw, uint64_t envp_raw
          * here only costs a name, so it must not abort the exec. */
         (void)lpr_supervisor_set_comm(exec.path);
     }
-    /* SET_COMM reads the copied path, so release its allocation only after
-     * publication; later commit RPCs no longer consume exec arguments. */
-    lpr_exec_values_destroy(&exec);
     if (lpr_supervisor_enabled) {
-        const int64_t supervisor_status = lpr_supervisor_call_token(
+        int64_t supervisor_status = lpr_supervisor_call_token(
             LPRS_OP_PROCESS_EXEC_COMMIT_BEGIN,
             lpr_supervisor_token,
             process_fd,
             0);
+        if (!supervisor_status) supervisor_status = lpr_supervisor_set_environ(&exec);
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
         lpr_boot_diagnostic_emit("exec-commit-begin", process_fd, thread_fd, 0,
             supervisor_status, supervisor_status);
 #endif
         if (supervisor_status != 0) {
+            lpr_exec_values_destroy(&exec);
             lpr_destroy_exec_transaction(&transaction);
             if (bootstrap_fd >= 16) {
                 (void)lpr_pacha_syscall1(
@@ -1694,6 +1838,8 @@ int64_t lpr_linux_execve(uint64_t path_raw, uint64_t argv_raw, uint64_t envp_raw
             return supervisor_status;
         }
     }
+    /* Both identity and the pending environment have now been copied. */
+    lpr_exec_values_destroy(&exec);
     const int64_t cleanup_status = lpr_close_local_state_before_self_exec(&transaction);
     if (cleanup_status) {
         /* Linux descriptors and cwd are already gone. Returning an exec errno

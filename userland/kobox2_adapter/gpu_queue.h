@@ -26,6 +26,8 @@ struct ph_gpu_queue {
     uint64_t channel_id;
     uint64_t release_mapping_id;
     uint64_t release_correlation;
+    uint64_t backlight_correlation, backlight_request;
+    int backlight_result;
     struct kobox_linux_drm_event_host event_host;
     atomic_uint event_admitted;
     atomic_uint fence_pending;
@@ -38,6 +40,7 @@ struct ph_gpu_queue {
     unsigned char event_message[PH_GPU_DRM_EVENT_MESSAGE_BYTES];
     unsigned int active_lane;
     unsigned int next_lane;
+    unsigned int armed_lanes;
     pacha_fd_t event_fd;
     int bound, event_active, event_fences;
 };

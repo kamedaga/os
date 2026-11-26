@@ -37,7 +37,9 @@ struct ph_owner_boot_config {
     size_t artifact_count, resource_count;
     const struct gpud_launch_blob *extra_blobs;
     size_t extra_blob_count;
+    unsigned gpio_irq;
     pacha_fd_t log_endpoint_fd;
+    pacha_fd_t gpu_hotplug_fd, acpi_tables_fd, acpi_pci_fd, acpi_register_fd, gpio_fd;
 };
 
 struct ph_owner_boot {

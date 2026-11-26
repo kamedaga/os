@@ -23,6 +23,7 @@
 #include "termd/ipc_protocol.h"
 #include "gpud/boot_config.h"
 #include "../../audiod/include/audiod/boot_config.h"
+#include "../../powerd/boot_config.h"
 #include "inputd/boot_config.h"
 #include "usbd/boot_config.h"
 #include "../../kobox2_adapter/platform_authority.h"
@@ -36,6 +37,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
@@ -749,26 +751,6 @@ static int seed0root_write_filed_text(pacha_fd_t endpoint, const char *path,
     return status ? status : closed;
 }
 
-static int seed0root_filed_sync_all(pacha_fd_t endpoint)
-{
-    kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_OPENAT2, .flags = 00200000};
-    kb2_fs_response_t response;
-    size_t count = 0;
-    int error = filedfs_call(endpoint, &request, "/", NULL, NULL, 0,
-        NULL, 0, &response, NULL, 0, NULL, &count);
-    if (error) return error;
-    if (response.result < 0) return (int)response.result;
-    uint64_t handle = response.handle;
-    request = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_SYNCFS, .handle = handle};
-    error = filedfs_call(endpoint, &request, NULL, NULL, NULL, 0,
-        NULL, 0, &response, NULL, 0, NULL, &count);
-    if (!error && response.result < 0) error = (int)response.result;
-    request = (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_CLOSE, .handle = handle};
-    int closed = filedfs_call(endpoint, &request, NULL, NULL, NULL, 0,
-        NULL, 0, &response, NULL, 0, NULL, &count);
-    if (!closed && response.result < 0) closed = (int)response.result;
-    return error ? error : closed;
-}
 
 static int seed0root_profile_has_token(const char *profile, const char *token)
 {
@@ -2118,7 +2100,7 @@ static int seed0root_run_storage_services(pacha_fd_t filed_endpoint_fd)
                         SEED0ROOT_BOOT_PROFILE_HTTPS);
     if (sync_profile != 0 && status == 0) {
         const uint64_t sync_start_ns = seed0root_now_ns();
-        status = seed0root_filed_sync_all(filed_endpoint_fd);
+        status = filed_client_sync_root(filed_endpoint_fd);
         const uint64_t sync_end_ns = seed0root_now_ns();
         const uint64_t sync_elapsed_ns =
             (sync_start_ns != 0 && sync_end_ns >= sync_start_ns) ? sync_end_ns - sync_start_ns : 0;
@@ -2159,7 +2141,7 @@ static int load_elf_process(
         PACHA_FD_RIGHT_SPAWN |
         PACHA_FD_RIGHT_MAP_INTO |
         PACHA_FD_RIGHT_SET_CONTEXT;
-    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count);
+    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count, NULL);
     if (process_fd < 16) {
         fprintf(stderr, "[seed0root] exec: process_create failed status=%ld\n", process_fd);
         return -7;
@@ -2350,7 +2332,15 @@ static int prepare_filed_storage_bootstrap(
     return 0;
 }
 
+#include <pacha/acpi_pci.h>
+
 struct seed0root_root_devices {
+    pacha_fd_t gpu_netd_endpoint;
+    struct pacha_ipc_channel_pair display_ready;
+    pacha_fd_t acpi_pci_fd;
+    size_t acpi_pci_bytes;
+    pacha_fd_t acpi_tables_fd;
+    size_t acpi_tables_bytes;
     struct {
         uint64_t device_count;
         struct pacha_root_device_record *devices;
@@ -2531,6 +2521,11 @@ static void seed0root_poll_live_usb_ready(void *context)
 static void seed0root_close_root_devices(struct seed0root_root_devices *devices)
 {
     if (devices == NULL) return;
+    if (devices->gpu_netd_endpoint >= 16) (void)pacha_fd_close(devices->gpu_netd_endpoint);
+    if (devices->display_ready.a >= 16) (void)pacha_fd_close(devices->display_ready.a);
+    if (devices->display_ready.b >= 16) (void)pacha_fd_close(devices->display_ready.b);
+    if (devices->acpi_pci_fd >= 16) (void)pacha_fd_close(devices->acpi_pci_fd);
+    if (devices->acpi_tables_fd >= 16) (void)pacha_fd_close(devices->acpi_tables_fd);
     for (uint64_t i = 0; i < devices->metadata.device_count; i++)
         if (devices->fds[i] >= 16) (void)pacha_fd_close(devices->fds[i]);
     free(devices->fds);
@@ -2590,6 +2585,25 @@ static int seed0root_receive_root_handoff(
         msg.fds = fds;
         msg.fd_capacity = 1 + PACHA_ROOT_HANDOFF_BATCH_DEVICES;
         status = recv_ipc_wait(channel_fd, &msg);
+        if (!status && (msg.word0 == PACHA_ROOT_ACPI_TABLES || msg.word0 == PACHA_ROOT_ACPI_PCI)) {
+            int pci = msg.word0 == PACHA_ROOT_ACPI_PCI;
+            pacha_fd_t *slot = pci ? &out->acpi_pci_fd : &out->acpi_tables_fd;
+            size_t *bytes = pci ? &out->acpi_pci_bytes : &out->acpi_tables_bytes;
+            struct pacha_fd_info tables;
+            const uint64_t rights = PACHA_FD_RIGHT_INSPECT | (pci ? 0 : PACHA_FD_RIGHT_READ) |
+                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_TRANSFER;
+            if (*slot || (pci && msg.word1 % sizeof(struct pacha_acpi_pci_record)) || !msg.word1 || msg.word2 || msg.word3 ||
+                msg.fd_count != 1 || fds[0].fd < 16 ||
+                pacha_fd_get_info((pacha_fd_t)fds[0].fd, &tables) ||
+                tables.kind != PACHA_FD_KIND_VMO || tables.rights != rights ||
+                msg.word1 > tables.size || tables.size - msg.word1 >= 4096) {
+                status = -22;
+                goto fail_batch;
+            }
+            *slot = (pacha_fd_t)fds[0].fd;
+            *bytes = msg.word1;
+            continue;
+        }
         if (status != 0 || msg.word0 != PACHA_ROOT_HANDOFF_MAGIC ||
             msg.word1 != sizeof(struct pacha_root_handoff) ||
             msg.word2 > PACHA_ROOT_HANDOFF_BATCH_DEVICES ||
@@ -3145,7 +3159,7 @@ static int seed0root_gpu_pci_metadata(const struct seed0root_root_devices *devic
 }
 
 static int seed0root_start_optional_gpu_probe(pacha_fd_t filed_fd,
-    const struct seed0root_root_devices *devices, pacha_fd_t log_fd,
+    struct seed0root_root_devices *devices, pacha_fd_t log_fd,
     int network_started,
     pacha_fd_t *out_control_fd, pacha_fd_t *out_ready_fd)
 {
@@ -3205,14 +3219,18 @@ static int seed0root_start_optional_gpu_probe(pacha_fd_t filed_fd,
     struct pacha_ipc_channel_pair ready = {.a = -1, .b = -1};
     pacha_fd_t drm_endpoint = -1;
     status = pacha_ipc_channel_create(&control, seed0root_channel_rights, 0);
-    if (!status)
+    if (!status && devices->display_ready.b >= 16) {
+        ready = devices->display_ready;
+        devices->display_ready = (struct pacha_ipc_channel_pair){.a = -1, .b = -1};
+    } else if (!status) {
         status = pacha_ipc_channel_create(&ready, seed0root_channel_rights, 0);
+    }
     if (status)
         goto fail;
     drm_endpoint = pacha_ipc_endpoint_create(seed0root_channel_rights, 0);
     if (drm_endpoint < 16) { status = -5; goto fail; }
     config.drm_endpoint_fd = SEED0ROOT_SERVICE_ENDPOINT_FD;
-    struct pacha_process_fd_grant grants[] = {
+    struct pacha_process_fd_grant grants[8] = {
         {.source_fd=pressure_manager_export,.target_fd=PACHA_PRESSURE_EXPORT_FD,
             .rights=PACHA_FD_RIGHT_INSPECT|PACHA_FD_RIGHT_CLOSE|PACHA_FD_RIGHT_SEND|PACHA_FD_RIGHT_TRANSFER,
             .flags=PACHA_FD_FLAG_PRIVATE|PACHA_FD_FLAG_CLOEXEC},
@@ -3228,8 +3246,14 @@ static int seed0root_start_optional_gpu_probe(pacha_fd_t filed_fd,
         PACHA_LAUNCH_GRANT(log_fd, SEED0ROOT_SERVICE_LOG_FD,
             PACHA_LAUNCH_SIGNAL | PACHA_FD_RIGHT_TRANSFER),
     };
+    size_t grant_count = 7;
+    if (devices->gpu_netd_endpoint >= 16) {
+        config.netd_endpoint_fd = SEED0ROOT_SERVICE_INPUT_SOURCE_FD;
+        grants[grant_count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(
+            devices->gpu_netd_endpoint, config.netd_endpoint_fd, PACHA_LAUNCH_SIGNAL);
+    }
     status = seed0root_exec_native_service(filed_fd, "/srv/gpud.elf",
-        &config, sizeof(config), grants, log_fd >= 16 ? 7 : 6,
+        &config, sizeof(config), grants, grant_count,
         0x5eed2012u);
     if (status)
         goto fail;
@@ -3287,6 +3311,77 @@ static int seed0root_launch_audio(pacha_fd_t filed, struct seed0root_root_device
         FILED_SERVICE_AUDIOD_PCM, endpoint, 0x5eed2015u);
     (void)pacha_fd_close(endpoint);
     return status;
+}
+
+static int seed0root_launch_power(pacha_fd_t filed, struct seed0root_root_devices *devices,
+    pacha_fd_t log_fd, pacha_fd_t netd, pacha_fd_t input_source)
+{
+    for (size_t i = 0; i < devices->metadata.device_count; i++) {
+        const struct pacha_root_device_record *record = &devices->metadata.devices[i];
+        if (record->resource_kind != PACHA_ROOT_DEVICE_PLATFORM ||
+            record->platform_kind != PACHA_PLATFORM_DEVICE_ACPI_EC) continue;
+        if (devices->acpi_tables_fd < 16 || !devices->acpi_tables_bytes || devices->acpi_pci_fd < 16) return -22;
+        struct powerd_boot_config config = {.size = sizeof(config),
+            .device_fd = SEED0ROOT_SERVICE_DEVICE_FD, .filed_fd = 240,
+            .netd_fd = netd >= 16 ? SEED0ROOT_SERVICE_NETD_FD : 0,
+            .pci_fd = SEED0ROOT_SERVICE_DEVICE_FD + 2, .pci_bytes = devices->acpi_pci_bytes,
+            .tables_fd = SEED0ROOT_SERVICE_DEVICE_FD + 1, .tables_bytes = devices->acpi_tables_bytes,
+            .log_fd = log_fd >= 16 ? SEED0ROOT_SERVICE_LOG_FD : 0};
+        struct pacha_process_fd_grant grants[9 + POWERD_I2C_CANDIDATES] = {
+            PACHA_LAUNCH_GRANT(devices->fds[i], config.device_fd,
+                PH_PLATFORM_CONTROLLER_RIGHTS | PACHA_FD_RIGHT_CONFIG_READ | PACHA_FD_RIGHT_CONFIG_WRITE | PACHA_FD_RIGHT_TRANSFER),
+            PACHA_LAUNCH_GRANT(devices->acpi_tables_fd, config.tables_fd,
+                PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_TRANSFER),
+            PACHA_LAUNCH_GRANT(devices->acpi_pci_fd, config.pci_fd,
+                PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_TRANSFER),
+            PACHA_LAUNCH_GRANT(filed, config.filed_fd, PACHA_LAUNCH_CLIENT),
+        };
+        size_t count = 4;
+        size_t candidate = 0;
+        for (size_t j = 0; j < devices->metadata.device_count && candidate < POWERD_I2C_CANDIDATES; ++j) {
+            const struct pacha_root_device_record *pci = &devices->metadata.devices[j];
+            if (pci->resource_kind != PACHA_ROOT_DEVICE_PCI || pci->vendor_id != 0x8086 ||
+                pci->device_id < 0xa0e8 || pci->device_id > 0xa0eb || (pci->class_code >> 8) != 0x0c80)
+                continue;
+            unsigned fd = SEED0ROOT_SERVICE_DEVICE_FD + 3 + candidate;
+            config.i2c[candidate++] = (struct powerd_i2c_candidate){
+                .fd = fd, .segment = pci->pci_segment, .bus = pci->pci_bus,
+                .devfn = pci->pci_device << 3 | pci->pci_function};
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(devices->fds[j],
+                fd, PACHA_LAUNCH_DEVICE_DRIVER | PACHA_FD_RIGHT_TRANSFER);
+        }
+        for (size_t j = 0; candidate && j < devices->metadata.device_count; ++j) {
+            const struct pacha_root_device_record *gpio = &devices->metadata.devices[j];
+            if (gpio->resource_kind != PACHA_ROOT_DEVICE_PLATFORM ||
+                gpio->platform_kind != PACHA_PLATFORM_DEVICE_GPIO) continue;
+            struct pacha_fd_info info;
+            if (pacha_fd_get_info(devices->fds[j], &info)) return -EIO;
+            config.gpio_irq = (info.rights & PH_GPIO_IRQ_RIGHTS) == PH_GPIO_IRQ_RIGHTS;
+            config.gpio_fd = SEED0ROOT_SERVICE_DEVICE_FD + 3 + POWERD_I2C_CANDIDATES;
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(devices->fds[j],
+                config.gpio_fd, PH_GPIO_MMIO_RIGHTS | (config.gpio_irq ? PH_GPIO_IRQ_RIGHTS : 0) | PACHA_FD_RIGHT_TRANSFER);
+            break;
+        }
+        if (candidate && input_source >= 16) {
+            config.input_source_fd = SEED0ROOT_SERVICE_INPUT_SOURCE_FD;
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(
+                input_source, config.input_source_fd, PACHA_LAUNCH_CLIENT);
+        }
+        if (config.log_fd)
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(
+                log_fd, config.log_fd, PACHA_LAUNCH_SIGNAL | PACHA_FD_RIGHT_TRANSFER);
+        if (config.netd_fd)
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(
+                netd, config.netd_fd, PACHA_LAUNCH_SIGNAL);
+        if (!pacha_ipc_channel_create(&devices->display_ready, seed0root_channel_rights, 0)) {
+            config.display_ready_fd = SEED0ROOT_SERVICE_READY_FD;
+            grants[count++] = (struct pacha_process_fd_grant)PACHA_LAUNCH_GRANT(
+                devices->display_ready.a, config.display_ready_fd, PACHA_LAUNCH_SERVER);
+        }
+        return seed0root_exec_native_service(filed, "/srv/powerd.elf", &config, sizeof(config),
+            grants, count, 0x5eed2016u);
+    }
+    return -ENODEV;
 }
 
 static int seed0root_launch_root_services(
@@ -3522,6 +3617,17 @@ static int seed0root_launch_root_services(
     { const pacha_fd_t ready_fd = ready.a; ready.a = -1;
       status = seed0root_wait_service_ready(ready_fd, INPUTD_BOOT_READY_MAGIC, "inputd"); }
     if (status != 0) goto out;
+    const int power_status = seed0root_launch_power(filed_endpoint_fd, devices, log_endpoint_fd, netd_endpoint, input_source_endpoint);
+    if (log_endpoint_fd >= 16) {
+        char message[120];
+        int length = snprintf(message, sizeof(message),
+            "EC handoff: tables=%llu PCI=%llu launch=%d",
+            (unsigned long long)devices->acpi_tables_bytes,
+            (unsigned long long)devices->acpi_pci_bytes, power_status);
+        if (length > 0 && (size_t)length < sizeof(message))
+            (void)pacha_log_emit(log_endpoint_fd, PACHA_LOG_SOURCE_KOBOX2_POWER, message, (size_t)length);
+    }
+    if (power_status) printf("[seed0root] ACPI power service launch failed status=%d\n", power_status);
     status = seed0root_launch_audio(filed_endpoint_fd, devices);
     if (status != 0) goto out;
     if (out_linux_clients != NULL)
@@ -3842,6 +3948,10 @@ out:
     if (gpud_control.b >= 16) (void)pacha_fd_close(gpud_control.b);
     if (inputd_endpoint >= 16) (void)pacha_fd_close(inputd_endpoint);
     if (input_source_endpoint >= 16) (void)pacha_fd_close(input_source_endpoint);
+    if (!status && live_mode && netd_endpoint >= 16) {
+        devices->gpu_netd_endpoint = netd_endpoint;
+        netd_endpoint = -1;
+    }
     if (gpud_drm_endpoint >= 16) (void)pacha_fd_close(gpud_drm_endpoint);
     if (netd_endpoint >= 16) (void)pacha_fd_close(netd_endpoint);
     if (termd_endpoint >= 16) (void)pacha_fd_close(termd_endpoint);
@@ -4137,7 +4247,7 @@ static int seed0root_spawn_registered_lpr_service(
 
     lpr_manifest_layout_t manifest_layout;
     memset(&manifest_layout, 0, sizeof(manifest_layout));
-    status = lpr_manifest_layout(0, 0, 0, 0, &manifest_layout);
+    status = lpr_manifest_layout(0, 0, 0, 0, 0, &manifest_layout);
     if (status != 0) {
         seed0root_cancel_lpr_exec(
             supervisor_endpoint_fd, init_state.token);
@@ -4179,6 +4289,8 @@ static int seed0root_spawn_registered_lpr_service(
         manifest,
         manifest_map_bytes,
         &manifest_layout,
+        0,
+        0,
         0,
         0,
         0,
@@ -4383,15 +4495,40 @@ static int seed0root_spawn_registered_lpr_service(
 }
 
 static int seed0root_spawn_lpr_services(pacha_fd_t filed_endpoint_fd,
-    pacha_fd_t supervisor_endpoint_fd, int installed_base_mode,
+    pacha_fd_t supervisor_endpoint_fd, int installed_base_mode, int start_niri, int console_login,
     const char *console_ctty, uint64_t available_clients)
 {
-    const unsigned service_count = installed_base_mode ? 1u :
+    const unsigned service_count = installed_base_mode ? (start_niri ? 3u : 1u) :
         (unsigned)(sizeof(seed0root_linux_services) /
             sizeof(seed0root_linux_services[0]));
     for (unsigned i = 0; i < service_count; i++) {
-        seed0root_linux_service_t selected = seed0root_linux_services[i];
-        if (installed_base_mode) {
+        seed0root_linux_service_t selected;
+        const int installed_polkit = installed_base_mode && i == 2;
+        if (installed_base_mode && i == 1 && console_login) {
+            /* login and the graphical greeter authenticate before changing
+             * identity. Keep credential delegation off general-purpose init. */
+            selected = (seed0root_linux_service_t){
+                .account = "root", .filed_rights = SEED0ROOT_FILE_NAMESPACE,
+                .credential_rights = LPRS_CREDENTIAL_SETUID | LPRS_CREDENTIAL_SETGID,
+                .argc = 2, .argv = {"/bin/sh", "/usr/local/libexec/pacha-console-service"},
+            };
+        } else if (installed_base_mode && i == 1) {
+            selected = (seed0root_linux_service_t){
+                .account = "user", .filed_rights = SEED0ROOT_FILE_NAMESPACE,
+                .manifest_flags = LPR_MANIFEST_FLAG_STDIO_NOCTTY,
+                .argc = 2, .argv = {"/bin/sh", "/opt/pacha/niri/boot-user"},
+            };
+        } else if (installed_polkit) {
+            /* Installed init has no credential-changing authority. Launch
+             * polkit under its own identity while init brings up the bus. */
+            selected = seed0root_linux_services[SEED0ROOT_SERVICE_POLKIT];
+        } else {
+            selected = seed0root_linux_services[i];
+        }
+        if (installed_polkit) {
+            /* Keep only the declared service endpoints for polkitd. */
+            selected.clients &= available_clients;
+        } else if (installed_base_mode) {
             /* A base installation is valid without Ethernet.  Request only
              * endpoints that root-service startup actually registered;
              * filed deliberately rejects a missing capability with
@@ -4414,7 +4551,12 @@ static int seed0root_spawn_lpr_services(pacha_fd_t filed_endpoint_fd,
             bootstrap_fd, NULL);
         else if (state.token) seed0root_cancel_lpr_exec(supervisor_endpoint_fd, state.token);
         if (bootstrap_fd >= 16) (void)pacha_fd_close(bootstrap_fd);
-        if (status) return status;
+        if (status) {
+            /* A missing power-service package must not prevent desktop login
+             * or the later SSH bootstrap on the installed image. */
+            if (!installed_polkit) return status;
+            fprintf(stderr, "[seed0root] installed polkit launch failed status=%d\n", status);
+        }
     }
     return 0;
 }
@@ -4979,6 +5121,9 @@ static int launch_filed_with_path(const storage_seed0root_bootstrap_t *bootstrap
             root_devices.metadata.device_count, termd_fd, inputd_fd,
             &console);
     }
+    if (console)
+        live_console_set_japanese_keymap(console, installed_base_mode &&
+            seed0root_profile_has_token(installed_profile, "keymap-jp"));
     if (installed_console_mode)
         seed0root_close_root_devices(&root_devices);
     if (status != 0) {
@@ -5011,6 +5156,8 @@ static int launch_filed_with_path(const storage_seed0root_bootstrap_t *bootstrap
         filed_client_fd,
         lpr_supervisor_endpoint_fd,
         installed_base_mode,
+        physical_desktop_mode && seed0root_profile_has_token(installed_profile, "niri"),
+        seed0root_profile_has_token(installed_profile, "console-login"),
         console != NULL ? live_console_ctty(console) : NULL,
         installed_linux_clients);
 #if defined(SEED0ROOT_GPUD_RESTART_TEST) && SEED0ROOT_GPUD_RESTART_TEST

@@ -50,8 +50,7 @@ static struct netd_page_attachment *g_netd_page_attachments;
 static uint64_t g_netd_page_attachment_next = 1;
 static uint64_t g_netd_page_attachment_count;
 
-/* The current native descriptor window is 16..255 (also used by bootstrap).
- * Check only requests that can retain received capabilities, not every data
+/* Check only requests that can retain received capabilities, not every data
  * RPC. Leave room for a whole native message, including malformed requests,
  * so resource pressure can never block CLOSE behind an unreceivable head.
  * Most backends retain received FDs. Readiness export additionally allocates
@@ -61,12 +60,17 @@ static int netd_socket_admit_fds_alloc(uint64_t received, uint64_t retained, uin
 {
     if (retained == 0 && allocated == 0) return 0;
     if (retained > received) return -22;
-    uint64_t available = received - retained;
-    for (pacha_fd_t fd = 16; fd < 256 && available < PACHA_IPC_MAX_TRANSFER_FDS + allocated; ++fd) {
-        struct pacha_fd_info info;
-        if (pacha_fd_get_info(fd, &info) != 0) ++available;
-    }
-    return available >= PACHA_IPC_MAX_TRANSFER_FDS + allocated ? 0 : -24;
+    if (allocated > UINT64_MAX - PACHA_IPC_MAX_TRANSFER_FDS) return -22;
+    const uint64_t required = PACHA_IPC_MAX_TRANSFER_FDS + allocated;
+    const uint64_t released = received - retained;
+    if (released >= required) return 0;
+    struct pacha_fd_table_info table;
+    const int status = pacha_fd_table(0, &table);
+    if (status != 0) return status;
+    /* Query the current table once, including slots above the bootstrap
+     * window. This is the same observational headroom check as the old scan,
+     * not a reservation; native receive/allocation still enforces capacity. */
+    return table.free_slots >= required - released ? 0 : -24;
 }
 
 static int netd_socket_admit_fds(uint64_t received, uint64_t retained)
@@ -398,7 +402,8 @@ static int netd_socket_dispatch(
         netd_poll_t *req = (netd_poll_t *)page;
         if (req->reserved[0] == PACHA_READINESS_ARM) {
             if (transferred_count != 1) return -22;
-            return netd_netlink_socket_arm(req->handle,transferred_fds[0]);
+            return netd_netlink_socket_arm(req->handle, transferred_fds[0],
+                req->reserved[1] == NETD_POLL_RETAIN_WATCH, out_result);
         }
         if (req->reserved[0] == PACHA_READINESS_EXPORT) {
             if (!netd_netlink_socket_is_handle(req->handle)) return -95;
@@ -458,11 +463,9 @@ static int netd_socket_dispatch(
             &req->local.addr_be, &req->local.port_be);
     }
     case NETD_OP_UEVENT_PUBLISH:
-        {
-            const uint64_t device = *out_result;
-            *out_result = 0;
-            return netd_netlink_publish_device(device);
-        }
+        /* Only the boot-granted SEND capability may publish a device event.
+         * Linux socket clients have CALL access to this endpoint. */
+        return -13;
     default:
         return -38;
     }
@@ -492,6 +495,9 @@ static int netd_socket_dispatch_notification(
         (void)pacha_ipc_reply(PACHA_IPC_REPLY_IMPLICIT, &rejected);
     } else if (request->word0 == PACHA_SERVICE_REQUEST_MAGIC && request->fd_count == 0)
         status = netd_netlink_publish_device(request->word2);
+    else if (request->word0 == PACHA_SERVICE_REQUEST_MAGIC && request->fd_count == 1 &&
+             request->word2 == NETD_UEVENT_POWER_SUPPLY)
+        status = netd_netlink_publish_supply(fds[0].fd);
     for (uint64_t i = 0; i < request->fd_count; ++i)
         if (fds[i].fd >= 16) (void)pacha_fd_close((pacha_fd_t)fds[i].fd);
     if (status) {
@@ -716,7 +722,7 @@ void netd_socket_service_reap_hangups(
         struct netd_page_attachment *attachment = *cursor;
         const uint64_t index = attachment->wait_index;
         if (wait_set == NULL || index >= wait_set->count ||
-            wait_set->fds[index].fd != attachment->lease_fd ||
+            wait_set->fds[index].fd != (uint64_t)attachment->lease_fd ||
             (wait_set->fds[index].revents & PACHA_FD_EVENT_HANGUP) == 0)
         {
             cursor = &attachment->next;

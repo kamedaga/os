@@ -244,6 +244,8 @@ int64_t lpr_linux_syncfs(uint64_t fd)
 int64_t lpr_linux_mkdirat(uint64_t dirfd, uint64_t path_raw, uint64_t mode)
 {
     const char *path = (const char *)(uintptr_t)path_raw;
+    int64_t cg_status;
+    if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_MKDIR, mode, &cg_status)) return cg_status;
     uint64_t handle;
     const int64_t status = lpr_dir_handle_for(dirfd, path, &handle);
     if (status) return status;
@@ -256,6 +258,8 @@ int64_t lpr_linux_mkdirat(uint64_t dirfd, uint64_t path_raw, uint64_t mode)
 int64_t lpr_linux_unlinkat(uint64_t dirfd, uint64_t path_raw, uint64_t flags)
 {
     const char *path = (const char *)(uintptr_t)path_raw;
+    int64_t cg_status;
+    if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_UNLINK, flags, &cg_status)) return cg_status;
     uint64_t handle;
     const int64_t status = lpr_dir_handle_for(dirfd, path, &handle);
     if (status) return status;
@@ -283,13 +287,35 @@ int64_t lpr_linux_renameat(uint64_t old_dirfd, uint64_t old_path_raw,
 
 int64_t lpr_linux_fchownat(uint64_t dirfd, uint64_t path_raw, uint64_t owner, uint64_t group, uint64_t flags)
 {
-    const char *path = (const char *)(uintptr_t)path_raw;
-    uint64_t handle;
-    const int64_t status = lpr_dir_handle_for(dirfd, path, &handle);
-    if (status) return status;
-    kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_FCHOWNAT, .handle = handle, .uid = (uint32_t)owner, .gid = (uint32_t)group, .flags = flags};
+    const char *path=(const char *)(uintptr_t)path_raw;
+    uint64_t handle,source_fd;
+    if (!flags && lpr_linux_proc_self_fd_number(path,&source_fd)) {
+        int64_t status=lpr_linux_fchownat(source_fd,(uint64_t)(uintptr_t)"",owner,group,LPR_LINUX_AT_EMPTY_PATH);
+        return status==-LPR_LINUX_EBADF ? -LPR_LINUX_ENOENT : status;
+    }
+    lpr_fd_pin_t pin={0};
+    int pinned=0;
+    int64_t status;
+    if (path && !path[0] && (flags&LPR_LINUX_AT_EMPTY_PATH)) {
+        status=lpr_filed_endpoint_ready();
+        if (status) return status;
+        if (dirfd>LPR_LINUX_FD_MAX || lpr_fd_table_pin(&lpr_control_fd_table,(uint32_t)dirfd,&pin))
+            return -LPR_LINUX_EBADF;
+        pinned=1;
+        const lpr_filed_backend_t *file=pin.ops_id==LPR_FD_OPS_FILED ? pin.state :
+            pin.ops_id==LPR_FD_OPS_TTY ? &((lpr_tty_backend_t*)pin.state)->metadata : NULL;
+        if (!file || !file->active) { lpr_fd_unpin(&pin); return -LPR_LINUX_EOPNOTSUPP; }
+        handle=file->handle;
+    } else {
+        status=lpr_dir_handle_for(dirfd,path,&handle);
+        if (status) return status;
+    }
+    kb2_fs_request_t request={.opcode=KB2_FILESYSTEM_OP_FCHOWNAT,.handle=handle,
+        .uid=(uint32_t)owner,.gid=(uint32_t)group,.flags=flags};
     kb2_fs_response_t response;
-    return lpr_fs_call(&request, path, 0, 0, 0, 0, 0, &response, -1, 0);
+    status=lpr_fs_call(&request,path,0,0,0,0,0,&response,-1,0);
+    if (pinned) lpr_fd_unpin(&pin);
+    return status;
 }
 
 
@@ -307,7 +333,7 @@ int64_t lpr_linux_mknodat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, uint
 
 int64_t lpr_linux_readlinkat_to_buffer(uint64_t dirfd, uint64_t path_raw, char *target, uint64_t capacity);
 int lpr_resolve_final_symlink_path(const char *path, const char *target, char *out, uint64_t capacity);
-static int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd);
+int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd);
 
 int64_t lpr_linux_symlinkat(uint64_t target_raw, uint64_t dirfd, uint64_t path_raw)
 {
@@ -459,7 +485,7 @@ int64_t lpr_filed_device_open_route(uint32_t service, const uint8_t *statx, uint
 }
 
 
-static int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd)
+int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd)
 {
     static const char prefix[] = "/proc/self/fd/";
     if (path == 0 || out_fd == 0) return 0;
@@ -556,6 +582,25 @@ int64_t lpr_linux_openat_once(
         *out_kind = 0;
     }
     const char *path = (const char *)(uintptr_t)path_raw;
+    if (path && path[0] != '/') {
+        const int64_t relative_proc = lpr_linux_proc_openat(dirfd, path, flags, wait_not_ready);
+        if (relative_proc != -LPR_LINUX_ENOENT) return relative_proc;
+    }
+    int64_t root_status = 0;
+    if (lpr_linux_proc_root_path(path, &root_status)) {
+        if (root_status) return root_status;
+        if (flags & LPR_LINUX_O_NOFOLLOW)
+            return flags & LPR_LINUX_O_DIRECTORY ? -LPR_LINUX_ENOTDIR : -LPR_LINUX_ELOOP;
+        if ((flags & (LPR_LINUX_O_CREAT | LPR_LINUX_O_EXCL)) ==
+            (LPR_LINUX_O_CREAT | LPR_LINUX_O_EXCL)) return -LPR_LINUX_EEXIST;
+        /* Linux namespaces/chroot are not implemented: registered processes
+         * share this filesystem root. Return a real directory description,
+         * so subsequent openat(rootfd, ...) retains FileD's path/rights rules. */
+        path = "/";
+        dirfd = (uint64_t)-100ll;
+    }
+    int64_t cg_status;
+    if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_OPEN, flags, &cg_status)) return cg_status;
     const int64_t proc_snapshot_fd = lpr_linux_proc_snapshot_open(path, flags, wait_not_ready);
     if (proc_snapshot_fd != -LPR_LINUX_ENOENT) {
         return proc_snapshot_fd;

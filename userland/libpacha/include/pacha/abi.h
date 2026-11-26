@@ -110,6 +110,14 @@ struct pacha_signal_registration {
 #define PACHA_PROCESS_SIGNAL_XSTATE_FEATURE_MASK 0x7ull
 #define PACHA_PROCESS_SIGNAL_FRAME_SIZE 1024ull
 #define PACHA_PROCESS_FAULT_FRAME_SIZE 1048ull
+/* Header offsets: magic u64, size u32, signo u32, pkru u64, xstate_features u64. */
+#define PACHA_PROCESS_SIGNAL_FRAME_SIZE_OFFSET 8ull
+#define PACHA_PROCESS_SIGNAL_FRAME_SIGNO_OFFSET 12ull
+#define PACHA_PROCESS_SIGNAL_FRAME_PKRU_OFFSET 16ull
+#define PACHA_PROCESS_SIGNAL_FRAME_XSTATE_FEATURES_OFFSET 24ull
+/* PROCESS_CREATE rdi flag; r9 = mask | (uint64_t)value << 32. A SYSCALL the
+ * gate refuses never runs and returns SYSCALL_ERR_INVALID. */
+#define PACHA_PROCESS_FLAG_SYSCALL_PKRU_GATE (1ull << 0)
 /* Native fault error_code: CPU bits | report-only software reasons. */
 #define PACHA_FAULT_ERROR_BACKING_UNAVAILABLE (1ull << 63)
 #define PACHA_FAULT_ERROR_SOFTWARE_MASK PACHA_FAULT_ERROR_BACKING_UNAVAILABLE
@@ -142,6 +150,9 @@ struct pacha_signal_registration {
 #define PACHA_PROCESS_MAP_ANONYMOUS (1ull << 2)
 /* Explicit address only; not supported by PROCESS_MAP_BATCH. */
 #define PACHA_PROCESS_MAP_REPLACE (1ull << 3)
+/* Bits 8..11: pkey of the new mapping, as for PACHA_MMAP flags. */
+#define PACHA_PROCESS_MAP_PKEY_SHIFT 8u
+#define PACHA_PROCESS_MAP_PKEY_MASK (0xfull << PACHA_PROCESS_MAP_PKEY_SHIFT)
 #define PACHA_PROCESS_MAP_BATCH_MAX_ENTRIES 32ull
 #define PACHA_PROCESS_EXEC_FROM_NONE 0ull
 #define PACHA_PROCESS_DEFAULT_STACK_SIZE 0x20000ull
@@ -298,6 +309,39 @@ static_assert(sizeof(pacha_vm_mapping_info_t) == 40, "native mapping metadata la
 #else
 _Static_assert(sizeof(pacha_vm_mapping_info_t) == 40, "native mapping metadata layout");
 #endif
+
+/* Bootstrap-only: high word PCI INT_PIN, low word exclusive firmware GSI. */
+#define PACHA_IOCTL_INTEL_OPREGION_SNAPSHOT UINT64_C(0x50410301)
+#define PACHA_IOCTL_INTEL_OPREGION_OUTPUTS UINT64_C(0x50410302)
+struct pacha_intel_opregion_outputs {
+    uint32_t didl[8], did2[7], cadl[8], ready;
+};
+#define PACHA_INTEL_OPREGION_BYTES 8192u
+#define PACHA_IOCTL_PCI_BIND_INTX UINT64_C(0x50410300)
+#define PACHA_IOCTL_GPIO_BIND_IRQ UINT64_C(0x50410205)
+#define PACHA_IOCTL_GPIO_WINDOWS UINT64_C(0x50410204)
+#define PACHA_IOCTL_ACPI_RESERVE_GPIO UINT64_C(0x50410203)
+struct pacha_gpio_windows {
+    uint64_t count;
+    struct { uint64_t start, bytes; } windows[5];
+};
+#define PACHA_IOCTL_ACPI_MMIO_READ UINT64_C(0x50410201)
+#define PACHA_IOCTL_ACPI_MMIO_WRITE UINT64_C(0x50410202)
+struct pacha_acpi_mmio_access { uint64_t region, length, reservation, reserved_length, address, width, value, mask; };
+#define PACHA_IOCTL_ACPI_NVS_READ UINT64_C(0x50410200)
+struct pacha_acpi_nvs_read { uint64_t region, length, address, width, value; };
+#define PACHA_IOCTL_TASK_USAGE UINT64_C(0x50410001)
+#define PACHA_TASK_USAGE_CPU_VALID (1ull << 0)
+#define PACHA_TASK_USAGE_MEMORY_VALID (1ull << 1)
+#define PACHA_TASK_USAGE_THREADS_VALID (1ull << 2)
+#define PACHA_TASK_USAGE_STARTED_VALID (1ull << 3)
+#define PACHA_CLOCK_PROCESS_EXECUTION 2ull
+#define PACHA_CLOCK_THREAD_EXECUTION 3ull
+#define PACHA_CLOCK_CPU_EXECUTION_BASE (1ull << 32)
+typedef struct pacha_task_usage {
+    uint64_t execution_ns, virtual_bytes, resident_ram_bytes, resident_device_bytes;
+    uint64_t thread_count, started_monotonic_ns, valid;
+} pacha_task_usage_t;
 
 typedef struct pacha_system_info {
     uint64_t total_usable_memory_bytes;

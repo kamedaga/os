@@ -1,6 +1,6 @@
 import unittest
 
-from check_kernel_cpu_identity_codegen import audit, parse_disassembly
+from check_kernel_cpu_identity_codegen import audit, parse_disassembly, ROOTS
 
 
 class IdentityCodegenTest(unittest.TestCase):
@@ -36,6 +36,20 @@ class IdentityCodegenTest(unittest.TestCase):
         for instruction in ('call *%rax', 'jmp *%rax', 'call 900 <missing>'):
             with self.subTest(instruction=instruction):
                 self.assertTrue(self.check('100 <entry>:\n100: ' + instruction + '\n104: ret\n'))
+
+    def test_exported_cpu_accessors_remain_mandatory_when_helper_is_inlined(self):
+        names = {name: 16 * (i + 1) for i, name in enumerate(ROOTS)}
+        bodies = {pc: [(pc, 'ret', '')] for pc in names.values()}
+        self.assertFalse(audit(bodies, names)[0])
+        for name in ROOTS:
+            with self.subTest(missing=name):
+                reduced = {key: value for key, value in names.items() if key != name}
+                self.assertTrue(audit(bodies, reduced)[0])
+            with self.subTest(simd=name):
+                changed = dict(bodies)
+                pc = names[name]
+                changed[pc] = [(pc, 'movups', '(%rax),%xmm0')]
+                self.assertTrue(audit(changed, names)[0])
 
 
 if __name__ == '__main__':

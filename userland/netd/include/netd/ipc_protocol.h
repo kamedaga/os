@@ -32,12 +32,15 @@ enum {
     NETD_IPPROTO_TCP = 6,
     NETD_IPPROTO_UDP = 17,
     NETD_NETLINK_KOBJECT_UEVENT = 15,
+    NETD_NETLINK_GENERIC = 16,
 
     NETD_UEVENT_DRM_CARD0 = 1,
+    NETD_UEVENT_POWER_SUPPLY = 2,
 
     NETD_INPUT_CAP_KEYBOARD = 1u << 0,
     NETD_INPUT_CAP_RELATIVE = 1u << 1,
     NETD_INPUT_CAP_ABSOLUTE = 1u << 2,
+    NETD_INPUT_CAP_TOUCHPAD = 1u << 3,
 
     NETD_PAGE_BYTES = 65536,
     NETD_IO_BYTES = NETD_PAGE_BYTES - 1024,
@@ -48,6 +51,14 @@ enum {
     NETD_POLLHUP = 0x0010,
 
 };
+
+/* Physical DRM card change. Low 32 bits carry segment:bus:devfn. */
+#define NETD_UEVENT_DRM_PCI_TAG (UINT64_C(1) << 62)
+static inline uint64_t netd_drm_hotplug_event(uint16_t segment, uint8_t bus, uint8_t devfn)
+{
+    return NETD_UEVENT_DRM_PCI_TAG | ((uint64_t)segment << 16) |
+        ((uint64_t)bus << 8) | devfn;
+}
 
 #define NETD_UEVENT_INPUT_TAG (UINT64_C(1) << 63)
 /* Action uses formerly reserved bits so the existing publish operation can
@@ -140,10 +151,18 @@ typedef struct netd_connect {
 
 
 
+enum netd_netlink_binding_operation {
+    NETD_NETLINK_BIND_ADDRESS,
+    NETD_NETLINK_JOIN_GROUP,
+    NETD_NETLINK_LEAVE_GROUP,
+};
+
 typedef struct netd_netlink_bind {
     uint64_t handle;
     uint32_t pid;
     uint32_t groups;
+    uint32_t operation;
+    uint32_t group_number;
 } netd_netlink_bind_t;
 
 /* AF_INET server operations use the same socket handle as outbound TCP.
@@ -176,6 +195,13 @@ typedef struct netd_io {
     netd_sockaddr_in_t addr;
     uint8_t data[NETD_IO_BYTES];
 } netd_io_t;
+
+/* NetD sets this receive-only bit on locally generated netlink replies and
+ * device events from boot-authorized publishers. Never copied from send flags. */
+#define NETD_NETLINK_RX_KERNEL (UINT64_C(1) << 63)
+
+/* ARM may request one reusable doorbell. A result of one grants reuse. */
+#define NETD_POLL_RETAIN_WATCH UINT64_C(1)
 
 typedef struct netd_poll {
     uint64_t handle;

@@ -12,6 +12,12 @@ int netd_netlink_publish_device(uint64_t device)
     ++published;
     return publish_status;
 }
+int netd_netlink_publish_supply(pacha_fd_t fd)
+{
+    assert(fd == 40);
+    ++published;
+    return 0;
+}
 int pacha_fd_close(pacha_fd_t fd)
 {
     assert(fd == 40 || fd == 41 || fd == 42);
@@ -70,6 +76,11 @@ int main(void)
     extracted_reply = PACHA_ERR_ALLOC;
     assert(netd_socket_dispatch_notification(&request, NULL, &handled) == -22);
     assert(handled && published == 2 && replies == 1);
+    extracted_reply = PACHA_ERR_INVALID;
+    request.word2 = NETD_UEVENT_POWER_SUPPLY;
+    request.fd_count = 1;
+    assert(netd_socket_dispatch_notification(&request, fds, &handled) == 0);
+    assert(handled && published == 3 && closed == 4);
     (void)traces;
     puts("netd notifications: one-way-only dispatch, correlated RPC exclusion and rejected FD cleanup PASS");
     return 0;

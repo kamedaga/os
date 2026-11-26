@@ -33,7 +33,10 @@ int lpr_unix_rights_parse(struct lpr_unix_ancillary *state)
         struct linux_cmsg header;
         lpr_memcpy(&header, (void *)(uintptr_t)(state->control + offset), sizeof(header));
         if (header.length < sizeof(header) || header.length > state->capacity - offset) return -EINVAL;
-        if (header.level != 1 || (header.type != 1 && header.type != 2)) return -EOPNOTSUPP;
+        if (header.level != 1 || (header.type != 1 && header.type != 2)) {
+            lpr_unix_diag('E', header.level, -EOPNOTSUPP, 107, header.type);
+            return -EOPNOTSUPP;
+        }
         const uint64_t bytes = header.length - sizeof(header);
         if (header.type == 2) {
             struct { int32_t pid; uint32_t uid, gid; } credentials;
@@ -134,7 +137,10 @@ int lpr_unix_rights_prepare(struct lpr_unix_context *context, uint64_t socket,
             status = !(pin->effective_rights & LPR_FD_RIGHT_DUP) ? -EBADF :
                 lpr_fd_transfer_prepare(pin, item, fds + cap_count,
                     PACHA_IPC_MAX_TRANSFER_FDS - 2 - cap_count, &exported);
-            if (status) break;
+            if (status) {
+                lpr_unix_diag('E', fd, status, 104, pin->ops_id);
+                break;
+            }
             item->capability_first = cap_count;
             cap_count += exported;
             request.rights.count++;

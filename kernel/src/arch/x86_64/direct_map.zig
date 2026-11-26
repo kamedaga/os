@@ -15,7 +15,7 @@ const nx: u64 = @as(u64, 1) << 63;
 const leaf_flags: u64 = nx | 3;
 const address_mask: u64 = 0x000f_ffff_ffff_f000;
 
-pub const Region = struct { base: u64, bytes: u64, usable: bool, prepare_only: bool = false, firmware_reserved: bool = false };
+pub const Region = struct { base: u64, bytes: u64, usable: bool, prepare_only: bool = false, firmware_reserved: bool = false, acpi_nvs: bool = false };
 pub const Extent = struct { start: u64, end: u64 };
 pub const Error = error{ InvalidMap, PhysicalLimit, InvalidExclusion, InvalidImage, NoSpace, InvalidTable, OccupiedRoot };
 
@@ -63,6 +63,26 @@ pub const Layout = struct {
             previous_end = extent.end;
         }
         return .{ .regions = regions, .excluded = excluded, .limit = limit, .huge_pages = huge_pages };
+    }
+
+    pub fn nvsAccessPage(self: Layout, region: u64, length: u64, addr: u64, width: u64) ?u64 {
+        if (width != 1 and width != 2 and width != 4 and width != 8) return null;
+        if (width > length or addr < region or addr - region > length - width) return null;
+        const end = std.math.add(u64, region, length) catch return null;
+        if (end > self.limit or (addr & 4095) + width > 4096) return null;
+        const page = addr & ~@as(u64, 4095);
+        const first = @min(page, region);
+        const stop = @max(page + 4096, end);
+        if (first < self.returned.end and self.returned.start < stop) return null;
+        for (self.excluded) |extent| if (first < extent.end and extent.start < stop) return null;
+        // Layout.init checked disjoint, sorted extents and validated all sums.
+        // Partially reserved pages must never enter the CPU's copy window.
+        for (self.regions) |r| {
+            if (r.base > first) break;
+            if (r.acpi_nvs and r.firmware_reserved and !r.usable and !r.prepare_only and
+                r.base + r.bytes >= stop) return page;
+        }
+        return null;
     }
 
     pub fn iterator(self: Layout) Iterator {
@@ -452,4 +472,19 @@ extern var __kernel_data_start: u8;
 extern var __kernel_image_end: u8;
 pub fn linkedImageSections() ImageSections {
     return .{ .text = @intFromPtr(&__kernel_text_start), .rodata = @intFromPtr(&__kernel_rodata_start), .data = @intFromPtr(&__kernel_data_start), .end = @intFromPtr(&__kernel_image_end) };
+}
+
+
+test "NVS reads require the full AML region and CPU page with precise width" {
+    const regions = [_]Region{.{ .base = 0x2000, .bytes = 0x2001, .usable = false, .firmware_reserved = true, .acpi_nvs = true }};
+    var layout = try Layout.init(&regions, &.{}, 48, true);
+    try std.testing.expectEqual(@as(?u64, 0x2000), layout.nvsAccessPage(0x2001, 24, 0x2003, 4));
+    try std.testing.expect(layout.nvsAccessPage(0x2001, 24, 0x2000, 1) == null);
+    try std.testing.expect(layout.nvsAccessPage(0x2001, 24, 0x2018, 2) == null);
+    try std.testing.expect(layout.nvsAccessPage(0x2001, 24, 0x2001, 3) == null);
+    try std.testing.expect(layout.nvsAccessPage(0x2000, 4098, 0x2fff, 2) == null);
+    try std.testing.expect(layout.nvsAccessPage(0x4000, 1, 0x4000, 1) == null);
+    try std.testing.expect(layout.nvsAccessPage(0x2000, std.math.maxInt(u64), 0x2000, 1) == null);
+    layout.returned = .{ .start = 0x2000, .end = 0x3000 };
+    try std.testing.expect(layout.nvsAccessPage(0x2001, 24, 0x2003, 4) == null);
 }

@@ -110,6 +110,13 @@ int lpr_exec_rewrite_script_request(filed_exec_path_t *r,
             bytes += (size_t)refs[i].length;
         }
     }
+    /* The variant reference indexes strings too, so it moves with them. */
+    const int has_variant = !filed_exec_string_ref_empty(r->lpr_variant);
+    if (has_variant) {
+        if (!filed_exec_string_ref_valid(r,r->lpr_variant)) return -22;
+        if (r->lpr_variant.length > SIZE_MAX-bytes) return -7;
+        bytes += (size_t)r->lpr_variant.length;
+    }
     size_t array_bytes = (size_t)(argc+r->envc)*sizeof(filed_exec_string_ref_t);
     if (bytes > SIZE_MAX-array_bytes) return -7;
     void *owned = malloc(array_bytes+bytes);
@@ -124,6 +131,9 @@ int lpr_exec_rewrite_script_request(filed_exec_path_t *r,
         status=append_string(strings,bytes,&used,&argv[index++],filed_exec_string(r,r->argv[i]));
     for (uint64_t i=0; !status && i<r->envc; ++i)
         status=append_string(strings,bytes,&used,&envp[i],filed_exec_string(r,r->envp[i]));
+    filed_exec_string_ref_t variant={0,0};
+    if (!status && has_variant)
+        status=append_string(strings,bytes,&used,&variant,filed_exec_string(r,r->lpr_variant));
     if (status) { free(owned); return status; }
     /* resolved_request borrows launch grants from the immutable request.
      * Its allocation owns only the rewritten argv/env strings. */
@@ -132,6 +142,7 @@ int lpr_exec_rewrite_script_request(filed_exec_path_t *r,
     r->argv=argv;
     r->envp=envp;
     r->strings=strings;
+    r->lpr_variant=variant;
     r->argc=argc;
     r->string_bytes=used;
     return 0;

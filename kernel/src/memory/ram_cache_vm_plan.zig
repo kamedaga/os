@@ -17,11 +17,13 @@ fn visitSources(pages: []const u64, context: anytype, comptime visit: anytype) !
 
 /// Counts are upper bounds when sources share a directory/leaf; preparation
 /// deduplicates pointer identity. Callers reserve all scratch before commit.
-pub fn measure(pages: []const u64) !Requirements {
+pub fn measure(pages: []const u64, buffer: []paging.AliasSource) !Requirements {
     const Counter = struct {
         pages: []const u64,
         result: Requirements = .{},
+        storage: []paging.AliasSource,
         fn visit(self: *@This(), source: paging.AliasSource) !void {
+            if (self.result.sources < self.storage.len) self.storage[self.result.sources] = source;
             self.result.sources = try std.math.add(usize, self.result.sources, 1);
             const count: usize = switch (source) {
                 .leaf => 1,
@@ -43,7 +45,7 @@ pub fn measure(pages: []const u64) !Requirements {
             self.result.leaves = try std.math.add(usize, self.result.leaves, count);
         }
     };
-    var counter: Counter = .{ .pages = pages };
+    var counter: Counter = .{ .pages = pages, .storage = buffer };
     try visitSources(pages, &counter, Counter.visit);
     return counter.result;
 }

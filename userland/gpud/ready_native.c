@@ -52,10 +52,7 @@ int gpud_ready_os_ack(void *context, pacha_fd_t ack) {
         return 0;
     return -EIO;
 }
-int gpud_ready_os_start(struct gpud_ready_worker *w, void (*entry)(struct gpud_ready_worker *),
-                        void **out) {
-    if (entry != gpud_ready_worker_run)
-        return -EINVAL;
+int gpud_native_worker_start(void *context, void (*entry)(void *), void **out) {
     struct native_worker *n = calloc(1, sizeof(*n));
     if (!n)
         return -ENOMEM;
@@ -69,8 +66,9 @@ int gpud_ready_os_start(struct gpud_ready_worker *w, void (*entry)(struct gpud_r
      * never calls malloc/stdio or GPU code; syscall and atomics only. */
     for (unsigned i = 0; i < STACK_BYTES; i += 4096)
         ((volatile unsigned char *)n->stack)[i] = 0;
-    uintptr_t *sp = (void *)((uintptr_t)n->stack + STACK_BYTES - 8);
-    *sp = (uintptr_t)w;
+    uintptr_t *sp = (void *)((uintptr_t)n->stack + STACK_BYTES - 2 * sizeof(uintptr_t));
+    sp[0] = (uintptr_t)context;
+    sp[1] = (uintptr_t)entry;
     n->fd = pacha_thread_create(PACHA_PROCESS_SELF_FD, (uintptr_t)gpud_ready_native_entry,
                                 (uintptr_t)sp, 0, 0,
                                 PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL |
@@ -89,6 +87,14 @@ int gpud_ready_os_start(struct gpud_ready_worker *w, void (*entry)(struct gpud_r
     }
     *out = n;
     return 0;
+}
+static void ready_entry(void *context) {
+    gpud_ready_worker_run(context);
+}
+int gpud_ready_os_start(struct gpud_ready_worker *w, void (*entry)(struct gpud_ready_worker *),
+                        void **out) {
+    if (entry != gpud_ready_worker_run) return -EINVAL;
+    return gpud_native_worker_start(w, ready_entry, out);
 }
 int gpud_ready_os_join(void *context) {
     struct native_worker *n = context;

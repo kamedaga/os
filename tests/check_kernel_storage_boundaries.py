@@ -123,7 +123,7 @@ def thread_body_boundary(source):
             'retireAllocation(scheduler_runqueue.Node, entities.ptr)',
             'retryUnpublished()', 'reclaimRetiredAfterBorrowExclusion()'),
         'retryPendingThreadMaintenance': ('reclaimThreadBodies()',),
-        'releaseThreadLocked': ('setWakeTickLocked(ctx, 0);', 'removeCompletionRetryLocked(ctx);'),
+        'releaseThreadLocked': ('setWakeDeadlineLocked(ctx, no_deadline);', 'removeCompletionRetryLocked(ctx);'),
     }
     for name, tokens in required.items():
         body = function_body(source, name)

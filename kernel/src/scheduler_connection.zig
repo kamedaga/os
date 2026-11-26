@@ -132,6 +132,12 @@ const SchedulerSpinLock = struct {
     }
 
     fn unlock(self: *SchedulerSpinLock) void {
+        if (self.unlockKeepingInterruptsDisabled()) enableInterruptsForSchedulerLock();
+    }
+
+    // T needs a lock-free notification before restoring IF. Keep diagnostic
+    // ownership rejection before touching this holder's saved interrupt state.
+    fn unlockKeepingInterruptsDisabled(self: *SchedulerSpinLock) bool {
         // Drop the record before another CPU can acquire and overwrite it.
         if (comptime lock_diagnostics.enabled)
             lock_diagnostics.releasing(&self.diagnostic_record);
@@ -139,7 +145,7 @@ const SchedulerSpinLock = struct {
         // mutable IF snapshot: a wrong-CPU unlock owns neither field.
         const restore_interrupts = self.interrupts_were_enabled;
         @atomicStore(u8, &self.value, 0, .release);
-        if (restore_interrupts) enableInterruptsForSchedulerLock();
+        return restore_interrupts;
     }
 };
 
@@ -160,6 +166,7 @@ const CpuSchedulerState = struct {
     idle_thread: usize = idleThreadMarker,
     // Service checkpoints are independent of the CPU's preemption cadence.
     runtime_accounting: @import("scheduler_runtime_accounting.zig").Accounting = .{},
+    cumulative_runtime_ns: u64 = 0,
     // Release-published CPU hint, never a retained thread authority. Clear
     // before inspecting the queue: a concurrent publisher then remains set.
     wake_reschedule: u8 = 0,
@@ -193,6 +200,9 @@ pub const ThreadContext = struct {
     id: u32 = 0,
     generation: u32 = 1,
     allocated: bool = false,
+    // T closes token admission before dropping T for synchronous F drain.
+    // The allocated body and generation stay reserved until drain completes.
+    futex_retiring: bool = false,
     scheduler_entity: ?*scheduler_runqueue.Node = null,
     owner_process: kernel.PrincipalId = default_process_principal,
     // The live thread/CPU pin retains the AS body just as it retains its CR3.
@@ -254,6 +264,7 @@ pub const ThreadContext = struct {
     wait_ipc_fd_count: u8 = 0,
     stopped: bool = false,
     resume_after_stop: bool = false,
+    stopped_for_exec: bool = false,
     pending_signal_mask: u64 = 0,
     signal_entry: u64 = 0,
     signal_scratch_base: u64 = 0,
@@ -276,7 +287,7 @@ pub const ThreadContext = struct {
     deadline_node: deadline_index.Node = .{},
     retry_link: std.DoublyLinkedList.Node = .{},
     retry_queue: ?u1 = null,
-    wake_tick: u64 = 0,
+    wake_deadline_ns: u64 = no_deadline,
     frame: TrapFrame = std.mem.zeroes(TrapFrame),
     x_state: [xstate_bytes]u8 align(x86_platform.xstate_alignment) = [_]u8{0} ** xstate_bytes,
 };
@@ -296,7 +307,7 @@ const ThreadHotState = extern struct {
     wait_completion_claimed: u8 = 0,
     owner_process: kernel.PrincipalId = default_process_principal,
     pending_signal_mask: u64 = 0,
-    wake_tick: u64 = 0,
+    wake_deadline_ns: u64 = no_deadline,
     cr3: u64 = 0,
 };
 
@@ -334,6 +345,8 @@ pub var initial_x_state: [xstate_bytes]u8 align(x86_platform.xstate_alignment) =
 var principal_lifecycle_gate: usize = 0;
 var principal_lifecycle_record: lock_diagnostics.Record = .{};
 var principal_lifecycle_pending_action: u8 = 0;
+// Accessed under K. Exec cannot acknowledge a deferred stop/kill as completed.
+var principal_lifecycle_exec = false;
 var principal_lifecycle_pending_code: u32 = 0;
 // First word covers boot principals without allocating. Further words use the
 // shared SlotTable, prepared under K before admitting a principal's thread.
@@ -401,8 +414,12 @@ const initial_thread_directory: ThreadDirectory = .{
 };
 
 const ThreadTableState = struct {
+    // Deterministic host interleaving at the actual release/notify boundary;
+    // no callback or storage survives compilation into the kernel.
+    var test_after_release: ?*const fn () void = null;
     lock_state: SchedulerSpinLock = .{},
     deadlines: deadline_index.Index = .{},
+    published_first: u64 = 0,
     retries: [2]std.DoublyLinkedList = .{ .{}, .{} },
     retry_enqueue: u1 = 0,
     reclaim_head: ?usize = null,
@@ -417,7 +434,32 @@ const ThreadTableState = struct {
 
     fn unlock(self: *ThreadTableState) void {
         if (builtin.is_test) _ = @atomicRmw(u64, &WaitAdmissionTest.unlocks, .Add, 1, .monotonic);
-        self.lock_state.unlock();
+        const clockevent = @import("clockevent.zig");
+        const first = if (self.deadlines.first) |node| node.key.deadline else 0;
+        const earlier = clockevent.deadlineBecameEarlier(self.published_first, first);
+        // T serializes the index and its release publication. Publishing after
+        // unlock could overwrite another CPU's newer, earlier minimum.
+        if (first != self.published_first) {
+            clockevent.publishThread(first);
+            self.published_first = first;
+        }
+        std.debug.assert(clockevent.publishedThreadDeadline() == first);
+        // Keep IF=0 past T release: BSP rearm is CPU-local, and restoring IF
+        // first could migrate this continuation or interrupt its timer cache.
+        const restore_interrupts = self.lock_state.unlockKeepingInterruptsDisabled();
+        // No T -> K/S/R acquisition or remote handler acknowledgement here.
+        // xAPIC's ICR-idle wait is the existing wake-IPI transport contract.
+        // Preserve the earlier obligation in this local bool: a CPU publishing
+        // a later value after our unlock cannot cancel our edge. The handler
+        // loads the latest slot, so reversed notifications cannot lose a wait.
+        if (builtin.is_test) {
+            if (test_after_release) |hook| {
+                test_after_release = null;
+                hook();
+            }
+        }
+        if (earlier) clockevent.notifyThreadEarlier();
+        if (restore_interrupts) enableInterruptsForSchedulerLock();
     }
 };
 
@@ -609,11 +651,96 @@ fn prepareRuntimeChargeAtFloor(state: *CpuSchedulerState, node: *scheduler_runqu
     if (interval.runtime_ns != 0 and verified_sched.pacha_eevdf_entity_charge(&node.entity, @intCast(interval.runtime_ns), floor, &charged) != .ok) return null;
     return .{ .entity = charged, .interval = interval };
 }
+// Rq protects the CPU and node counters. The generation-owned process record
+// is retained by this node, so a charge never needs K or a directory lookup.
+fn commitRuntime(state: *CpuSchedulerState, owner: *scheduler_runqueue.Node,
+    interval: @import("scheduler_runtime_accounting.zig").Accounting.Prepared) void {
+    state.cumulative_runtime_ns +|= interval.runtime_ns;
+    owner.runtime_total_ns +|= interval.runtime_ns;
+    if (owner.process_accounting) |account| account.charge(interval.runtime_ns);
+    state.runtime_accounting.commit(interval);
+}
+
 fn chargeRunningTransition(state: *CpuSchedulerState, node: *scheduler_runqueue.Node) bool {
     const prepared = prepareRuntimeCharge(state, node, 0) orelse return false;
     node.entity = prepared.entity;
-    state.runtime_accounting.commit(prepared.interval);
+    commitRuntime(state, node, prepared.interval);
     return true;
+}
+
+fn pendingRuntimeNs(state: *const CpuSchedulerState, now: u64) u64 {
+    const owner = state.current_entity orelse return 0;
+    if (owner.ownership != .running) return 0;
+    const checkpoint = state.runtime_accounting.checkpoint_ns orelse return 0;
+    return now -| checkpoint;
+}
+
+// The read never commits a checkpoint. S -> Rq pins the ownership interval;
+// copyout is performed by callers only after these locks have been released.
+pub fn cpuExecutionNs(cpu_slot: usize) ?u64 {
+    const state = schedulerStateForSlot(cpu_slot) orelse return null;
+    state.lock.lock();
+    defer state.lock.unlock();
+    if (!state.enabled) return null;
+    state.runqueue_lock.lock();
+    defer state.runqueue_lock.unlock();
+    // Tick-only machines still charge measured service at timer transitions.
+    // Lack of a high-resolution sample hides only the pending interval, not
+    // the committed counter; NOT_READY here would make callers retry forever.
+    const pending = if (runtimeAccountingNow()) |now| pendingRuntimeNs(state, now) else 0;
+    return state.cumulative_runtime_ns +| pending;
+}
+
+fn processExecutionNsLocked(account: *const @import("resource_accounting.zig").Process) ?u64 {
+    // Without a fine-grained source, the atomic committed total is already a
+    // complete observation at the existing timer accounting resolution.
+    if (runtimeAccountingNow() == null) return account.read();
+    // A timer may commit on a different CPU while the per-CPU locks are visited.
+    // Retry if that changes the shared total; otherwise every pending interval
+    // belongs to the same uncommitted epoch and cannot be counted twice.
+    for (0..8) |_| {
+        const before = account.read();
+        if (before == std.math.maxInt(u64)) return before;
+        const now = runtimeAccountingNow() orelse return null;
+        var pending: u64 = 0;
+        for (scheduler_state.cpus) |*cpu| {
+            cpu.lock.lock();
+            cpu.runqueue_lock.lock();
+            if (cpu.current_entity) |node| {
+                if (node.process_accounting == account)
+                    pending +|= pendingRuntimeNs(cpu, now);
+            }
+            cpu.runqueue_lock.unlock();
+            cpu.lock.unlock();
+        }
+        if (account.read() == before) return before +| pending;
+    }
+    return null;
+}
+
+pub fn processExecutionNs(account: *const @import("resource_accounting.zig").Process) ?u64 {
+    scheduler_state.thread_table.lock();
+    defer scheduler_state.thread_table.unlock();
+    return processExecutionNsLocked(account);
+}
+
+pub fn selfExecutionNs(whole_process: bool) ?u64 {
+    scheduler_state.thread_table.lock();
+    defer scheduler_state.thread_table.unlock();
+    const index = currentThread();
+    const ctx = threadContextLocked(index) orelse return null;
+    if (!ctx.allocated) return null;
+    const node = ctx.scheduler_entity orelse return null;
+    if (whole_process)
+        return processExecutionNsLocked(node.process_accounting orelse return null);
+    const cpu = schedulerStateForSlot(node.cpu_slot) orelse return null;
+    cpu.lock.lock();
+    defer cpu.lock.unlock();
+    cpu.runqueue_lock.lock();
+    defer cpu.runqueue_lock.unlock();
+    const pending = if (runtimeAccountingNow()) |now|
+        (if (cpu.current_entity == node) pendingRuntimeNs(cpu, now) else 0) else 0;
+    return node.runtime_total_ns +| pending;
 }
 
 fn scalarIssue(comptime op: []const u8, rc: verified_sched.EevdfRc, thread_index: usize) bool {
@@ -653,7 +780,10 @@ fn verifiedAddThreadLocked(thread_index: usize, generation: u32, ready: bool) bo
     const cpu_id = verifiedThreadCpu(thread_index);
     const state = schedulerStateForSlot(cpu_id) orelse return false;
     const node = schedulerEntityLocked(thread_index) orelse return false;
+    const process_account: ?*@import("resource_accounting.zig").Process = if (builtin.is_test) null else
+        kernel_runtime.kernel_state_global.processCpuAccounting((threadContextLocked(thread_index) orelse return false).owner_process) orelse return false;
     state.runqueue_lock.lock();
+    if (node.process_accounting != null) @panic("scheduler admission retained previous process accounting");
     node.reset(thread_index, generation);
     node.cpu_slot = cpu_id;
     var entity: verified_sched.Entity = undefined;
@@ -691,6 +821,10 @@ fn verifiedAddThreadLocked(thread_index: usize, generation: u32, ready: bool) bo
         }
         node.entity = blocked;
         node.ownership = .blocked;
+    }
+    if (process_account) |account| {
+        account.retain();
+        node.process_accounting = account;
     }
     state.runqueue_lock.unlock();
     if (ready and cpu_id != currentCpu() and !notifyPublishedWake(cpu_id)) {
@@ -1042,7 +1176,7 @@ fn verifiedExpireSlice(cpu_id: usize, thread_index: usize, generation: u32, runt
         return .invalid;
     };
     const charged = prepared.entity;
-    state.runtime_accounting.commit(prepared.interval);
+    commitRuntime(state, node, prepared.interval);
     var minimum = charged.vruntime;
     if (state.runqueue.minimumVruntime()) |queued_minimum| minimum = @min(minimum, queued_minimum);
     if (minimum > state.virtual_time) setCpuVirtualTime(state, minimum);
@@ -1799,6 +1933,8 @@ fn nextThreadGeneration(current: u32) u32 {
 }
 
 pub fn initializeStaticStorage() void {
+    @import("state/vm_reset.zig").registerPi(piEmptyForVmoReset);
+    timer_cursor = null;
     lock_diagnostics.assertAllQuiescent();
     if (builtin.is_test) {
         // Fixtures replace contexts in place. Drain the previous graph before
@@ -1809,7 +1945,9 @@ pub fn initializeStaticStorage() void {
         pi_manager = .{};
         scheduler_state.thread_table.unlock();
     } else std.debug.assert(pi_records.live == 0);
+    scheduler_state.thread_table.lock();
     scheduler_state.thread_table.deadlines = .{};
+    scheduler_state.thread_table.unlock();
     scheduler_state.thread_table.retries = .{ .{}, .{} };
     scheduler_state.thread_table.retry_enqueue = 0;
     scheduler_state.thread_table.reclaim_head = null;
@@ -1819,7 +1957,7 @@ pub fn initializeStaticStorage() void {
         ctx.retry_queue = null;
         // Fresh boot has no waits. Host fixtures rebuild registrations when
         // publishing their replacement contexts, never from saved old values.
-        if (!builtin.is_test) std.debug.assert(ctx.wake_tick == 0 and !ctx.wait_completion_publish_pending);
+        if (!builtin.is_test) std.debug.assert(ctx.wake_deadline_ns == no_deadline and !ctx.wait_completion_publish_pending);
     }
     @atomicStore(usize, &scheduler_state.cpu_count, 1, .release);
     @memset(principal_self_exit_reservations[0..], 0);
@@ -2020,7 +2158,7 @@ pub fn tryIpcCompletedWait(frame: *TrapFrame, token: u64) bool {
         ctx.wait_ipc_words = null;
     }
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     ctx.wait_completion_publish_pending = false;
     ctx.wait_completion_rax = 0;
     return true;
@@ -2030,7 +2168,7 @@ pub fn tryIpcCompletedWait(frame: *TrapFrame, token: u64) bool {
 /// a completion/STOP/exit in the delivery-to-switch interval is a harmless
 /// refusal here and remains the responsibility of the ordinary block path.
 /// No lock drop is permitted between saving the source and installing target.
-pub fn tryIpcDirectSwitch(frame: *TrapFrame, uninterruptible: bool, token: u64, timeout: u64, target: kernel.ThreadWakeTarget, before_leave: ?BeforeCurrentThreadLeaveCallback) bool {
+pub fn tryIpcDirectSwitch(frame: *TrapFrame, uninterruptible: bool, token: u64, timeout: WaitDeadline, target: kernel.ThreadWakeTarget, before_leave: ?BeforeCurrentThreadLeaveCallback) bool {
     const direct_start = b3.now();
     defer b3.end(505, direct_start);
     const switched = blk: {
@@ -2044,8 +2182,8 @@ pub fn tryIpcDirectSwitch(frame: *TrapFrame, uninterruptible: bool, token: u64, 
     return true;
 }
 
-fn tryIpcDirectSwitchLocked(comptime Registers: type, frame: *TrapFrame, uninterruptible: bool, token: u64, timeout: u64, hint: kernel.ThreadWakeTarget) bool {
-    if (!verifiedCoreReady() or token == 0 or timeout != 0 or
+fn tryIpcDirectSwitchLocked(comptime Registers: type, frame: *TrapFrame, uninterruptible: bool, token: u64, timeout: WaitDeadline, hint: kernel.ThreadWakeTarget) bool {
+    if (!verifiedCoreReady() or token == 0 or timeout != .forever or
         (!builtin.is_test and !isBootstrapSchedulerCpu() and !apUserDispatchReady())) return false;
     const cpu = currentCpu();
     const state = schedulerStateForSlot(cpu) orelse return false;
@@ -2056,7 +2194,7 @@ fn tryIpcDirectSwitchLocked(comptime Registers: type, frame: *TrapFrame, uninter
     const peer = threadContextLocked(hint.thread_index) orelse return false;
     if (source == peer or !source.allocated or !source.ready or source.stopped or
         source.cpu_slot != cpu or source.active_wait_token != token or !source.wait_mailbox or
-        source.wait_completion_claimed or source.wait_completion_publish_pending or source.wake_tick != 0 or
+        source.wait_completion_claimed or source.wait_completion_publish_pending or source.wake_deadline_ns != no_deadline or
         principalLifecycleBlocksAdmission(source.owner_process) or
         (!uninterruptible and firstUnblockedPendingSignal(source) != 0 and source.signal_entry != 0 and source.signal_delivery_ready)) return false;
     if (!peer.allocated or peer.generation != hint.thread_generation or peer.owner_process != hint.owner or
@@ -2105,10 +2243,10 @@ fn tryIpcDirectSwitchLocked(comptime Registers: type, frame: *TrapFrame, uninter
         b3.end(104, save_start);
         source.wait_uninterruptible = uninterruptible;
         commitThreadBlockedLocked(source);
-        setWakeTickLocked(source, 0);
-        setThreadHotWaitState(source.id, true, 0, false);
+        setWakeDeadlineLocked(source, no_deadline);
+        setThreadHotWaitState(source.id, true, no_deadline, false);
         setThreadHotCompletionClaimed(source.id, false);
-        state.runtime_accounting.commit(accounting.interval);
+        commitRuntime(state, current, accounting.interval);
         current.entity = blocked;
         current.ownership = .blocked;
         if (!state.runqueue.remove(target)) @panic("IPC direct switch lost admitted target");
@@ -2149,11 +2287,11 @@ pub fn parkApThreadForBlock(
     wait_mailbox: bool,
     wait_uninterruptible: bool,
     wait_token: u64,
-    timeout_ticks: u64,
+    deadline: WaitDeadline,
     resume_rax: u64,
     before_block: ?BeforeCurrentThreadLeaveCallback,
 ) bool {
-    return parkApThreadForBlockPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, timeout_ticks, resume_rax, before_block, null);
+    return parkApThreadForBlockPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, deadline, resume_rax, before_block, null);
 }
 
 pub fn parkApThreadForBlockPreferred(
@@ -2161,7 +2299,7 @@ pub fn parkApThreadForBlockPreferred(
     wait_mailbox: bool,
     wait_uninterruptible: bool,
     wait_token: u64,
-    timeout_ticks: u64,
+    deadline: WaitDeadline,
     resume_rax: u64,
     before_block: ?BeforeCurrentThreadLeaveCallback,
     preferred: ?kernel.ThreadWakeTarget,
@@ -2193,7 +2331,7 @@ pub fn parkApThreadForBlockPreferred(
                     ctx.wait_ipc_words = null;
                 }
                 ctx.active_wait_token = 0;
-                setWakeTickLocked(ctx, 0);
+                setWakeDeadlineLocked(ctx, no_deadline);
                 ctx.wait_completion_publish_pending = false;
                 ctx.wait_completion_rax = 0;
                 scheduler_state.thread_table.unlock();
@@ -2238,11 +2376,11 @@ pub fn parkApThreadForBlockPreferred(
         ctx.wait_completion_claimed = false;
         ctx.wait_completion_publish_pending = false;
         ctx.wait_completion_rax = 0;
-        setWakeTickLocked(ctx, wakeTickAfterTicks(timeout_ticks));
+        setWakeDeadlineLocked(ctx, deadline.encoded());
         ctx.wait_uninterruptible = wait_uninterruptible;
         commitThreadBlockedLocked(ctx);
         setThreadHotCr3(current_thread, ctx.cr3);
-        setThreadHotWaitState(current_thread, wait_mailbox, ctx.wake_tick, false);
+        setThreadHotWaitState(current_thread, wait_mailbox, ctx.wake_deadline_ns, false);
         setThreadHotCompletionClaimed(current_thread, false);
         verifiedBlockThread(current_thread);
         if (builtin.is_test) {
@@ -2907,6 +3045,7 @@ pub fn staticStorageEndAddr() usize {
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(bootstrap_cpu_states), &bootstrap_cpu_states));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(bootstrap_base_shadow), &bootstrap_base_shadow));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(lapic_tick_count), &lapic_tick_count));
+    end = maxStaticEnd(end, staticStorageEnd(@TypeOf(timer_cursor), &timer_cursor));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(scheduler_tick_accum), &scheduler_tick_accum));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(scheduler_switch_count), &scheduler_switch_count));
     end = maxStaticEnd(end, staticStorageEnd(@TypeOf(initial_x_state), &initial_x_state));
@@ -2964,6 +3103,18 @@ pub noinline fn currentContextForXState() ?*ThreadContext {
     }
     const cpu = if (builtin.is_test) bootstrap_cpu_slot else smp.currentCpuSlotOrInvalid();
     return pinnedContextForCpu(cpu);
+}
+
+/// SYSCALL entry only: IF is clear (FMASK) and this CPU's pin keeps both the
+/// context and its identity_space body alive for the read. Null means the pin
+/// or its address space is missing; callers must deny, never admit, because a
+/// missing gate is indistinguishable from a removed one.
+pub fn currentSyscallPkruGate() ?@import("syscall_pkru_gate.zig").Gate {
+    if (interruptsEnabled()) return null;
+    const cpu = if (builtin.is_test) bootstrap_cpu_slot else smp.currentCpuSlotOrInvalid();
+    const ctx = pinnedContextForCpu(cpu) orelse return null;
+    const space = ctx.identity_space orelse return null;
+    return space.syscall_pkru_gate;
 }
 
 inline fn pinnedContextForCpu(cpu: usize) ?*ThreadContext {
@@ -3089,6 +3240,17 @@ fn tryBeginPrincipalLifecycleGate(target: kernel.PrincipalId) bool {
 pub fn tryBeginPrincipalLifecycle(target: kernel.PrincipalId) bool {
     if (principalSelfExitIsReserved(target)) return false;
     return tryBeginPrincipalLifecycleGate(target);
+}
+
+pub fn tryBeginExecLifecycle(target: kernel.PrincipalId) bool {
+    if (!tryBeginPrincipalLifecycle(target)) return false;
+    principal_lifecycle_exec = true;
+    return true;
+}
+
+pub fn endExecLifecycle() void {
+    principal_lifecycle_exec = false;
+    endPrincipalLifecycle();
 }
 
 pub fn tryBeginReservedPrincipalLifecycle(target: kernel.PrincipalId) bool {
@@ -3297,7 +3459,8 @@ pub fn requestPrincipalLifecycleAction(
     action: PrincipalLifecycleAction,
     code: u32,
 ) bool {
-    if (action == .none or !principalLifecycleTargets(principal)) return false;
+    if (action == .none or !principalLifecycleTargets(principal) or
+        (principal_lifecycle_exec and action != .kill)) return false;
     const current: PrincipalLifecycleAction = @enumFromInt(
         @atomicLoad(u8, &principal_lifecycle_pending_action, .acquire),
     );
@@ -3717,76 +3880,92 @@ fn boolByte(value: bool) u8 {
     return if (value) 1 else 0;
 }
 
-// T owns the index together with wait admission/claim/publication. Nodes
-// live in stable bodies, not the replaceable hot/directory arrays. Removing
-// before mutating the key prevents cancellation from targeting a newer wait.
-const wake_tick_ns: u64 = 1_000_000;
+pub const no_deadline: u64 = std.math.maxInt(u64);
 
-// Converts a relative timeout of whole ticks into the absolute wake tick
-// stored in ThreadContext.wake_tick. Timers fire when floor(now/1ms) reaches
-// wake_tick, so the result must satisfy wake_tick*1ms >= start + timeout.
-// lapic_tick_count is only floor(now/1ms) as of the last BSP timer IRQ: adding
-// to it drops the intra-tick phase (and any AP-observed staleness), which woke
-// sleepers up to one tick early. Round the real start time up instead. Zero
-// stays the "no timeout" sentinel; a caller with timeout 0 never blocks.
-fn wakeTickAfterTicks(timeout_ticks: u64) u64 {
-    if (timeout_ticks == 0) return 0;
-    if (runtimeAccountingNow()) |now_ns| {
-        const start_tick = now_ns / wake_tick_ns + @intFromBool(now_ns % wake_tick_ns != 0);
-        return start_tick +| timeout_ticks;
+// Distinguish ABI durations from absolute park deadlines. Overflow of a finite
+// request must never turn it into an unbounded wait.
+pub const WaitDeadline = union(enum) {
+    forever,
+    at: u64,
+    pub fn encoded(self: WaitDeadline) u64 {
+        return switch (self) {
+            .forever => no_deadline,
+            .at => |ns| blk: {
+                std.debug.assert(ns > 0 and ns < no_deadline);
+                break :blk ns;
+            },
+        };
     }
-    // No monotonic clock yet: the counter may lag the true time by up to one
-    // whole tick, so one extra tick keeps the result from firing early.
-    return lapic_tick_count +| timeout_ticks +| 1;
+};
+
+pub fn waitStartNs() u64 {
+    // The tick counter is a lower bound: its next boundary bounds the start
+    // from above and prevents an early timeout late in a tick.
+    return runtimeAccountingNow() orelse (lapic_tick_count +| 1) *| 1_000_000;
+}
+pub fn waitDeadlineAfterNs(duration_ns: u64) WaitDeadline {
+    return .{ .at = @min(no_deadline - 1, @max(1, waitStartNs() +| duration_ns)) };
+}
+pub fn waitDeadlineAfterTicks(ticks: u64) WaitDeadline {
+    return waitDeadlineAfterNs(ticks *| 1_000_000);
+}
+pub fn waitDeadlineFromPiMs(deadline_ms: u64) WaitDeadline {
+    if (deadline_ms == 0) return .forever;
+    return .{ .at = @min(no_deadline - 1, @max(1, deadline_ms *| 1_000_000)) };
 }
 
-test "deadline wake ticks never fire before the requested timeout" {
+test "wait deadline conversion preserves phase duration saturation and tick upper bound" {
     const saved_tick = lapic_tick_count;
     defer lapic_tick_count = saved_tick;
     defer RuntimeAccountingTest.now_ns = null;
-    lapic_tick_count = 41;
-    RuntimeAccountingTest.now_ns = 41_999_999;
-    // The old lapic_tick_count + 1 = 42 would fire after 1ns, not 1ms.
-    try std.testing.expectEqual(@as(u64, 43), wakeTickAfterTicks(1));
-    RuntimeAccountingTest.now_ns = 42_000_000;
-    try std.testing.expectEqual(@as(u64, 47), wakeTickAfterTicks(5));
-    // AP view of the BSP counter may be stale; the real clock decides.
-    lapic_tick_count = 40;
-    RuntimeAccountingTest.now_ns = 42_500_000;
-    try std.testing.expectEqual(@as(u64, 59), wakeTickAfterTicks(16));
-    try std.testing.expectEqual(@as(u64, 0), wakeTickAfterTicks(0));
-    try std.testing.expectEqual(std.math.maxInt(u64), wakeTickAfterTicks(std.math.maxInt(u64)));
-    RuntimeAccountingTest.now_ns = null;
-    try std.testing.expectEqual(@as(u64, 46), wakeTickAfterTicks(5));
-    // Every result satisfies wake_tick*1ms >= start + timeout.
-    var start: u64 = 0;
-    while (start < 3 * wake_tick_ns) : (start += 333_333) {
+    for ([_]u64{ 4_000_000, 4_000_001, 4_999_999 }) |start| {
         RuntimeAccountingTest.now_ns = start;
-        for ([_]u64{ 1, 5, 16 }) |ticks| {
-            try std.testing.expect(wakeTickAfterTicks(ticks) * wake_tick_ns >= start + ticks * wake_tick_ns);
-        }
+        for ([_]u64{ 1, 5, 16 }) |ticks|
+            try std.testing.expectEqual(start + ticks * 1_000_000, waitDeadlineAfterTicks(ticks).encoded());
+        for ([_]u64{ 50, 50_000, 999_999 }) |duration|
+            try std.testing.expectEqual(duration, waitDeadlineAfterNs(duration).encoded() - start);
+        for ([_]u64{ no_deadline - 1, 1 << 60 }) |ticks|
+            try std.testing.expectEqual(no_deadline - 1, waitDeadlineAfterTicks(ticks).encoded());
     }
+    var phase_start: u64 = 0;
+    while (phase_start < 3_000_000) : (phase_start += 333_333) {
+        RuntimeAccountingTest.now_ns = phase_start;
+        for ([_]u64{ 1, 5, 16 }) |ticks|
+            try std.testing.expectEqual(phase_start + ticks * 1_000_000, waitDeadlineAfterTicks(ticks).encoded());
+    }
+    RuntimeAccountingTest.now_ns = null;
+    lapic_tick_count = 4;
+    for ([_]u64{ 0, 1, 999_999 }) |phase| {
+        for ([_]u64{ 1, 5, 16 }) |ticks|
+            try std.testing.expect(waitDeadlineAfterTicks(ticks).encoded() >= 4_000_000 + phase + ticks * 1_000_000);
+    }
+    try std.testing.expectEqual(no_deadline, waitDeadlineFromPiMs(0).encoded());
+    try std.testing.expectEqual(@as(u64, 7_000_000), waitDeadlineFromPiMs(7).encoded());
+    try std.testing.expectEqual(no_deadline - 1, waitDeadlineFromPiMs(no_deadline).encoded());
 }
 
-fn setWakeTickLocked(ctx: *ThreadContext, tick: u64) void {
+// T owns the index, hot mirror and admission state. Remove the old key before
+// mutating it so cancellation cannot address a newer invocation's deadline.
+fn setWakeDeadlineLocked(ctx: *ThreadContext, deadline_ns: u64) void {
+    std.debug.assert(deadline_ns != 0);
     const tree = &scheduler_state.thread_table.deadlines;
     if (ctx.deadline_node.linked) tree.remove(&ctx.deadline_node);
-    ctx.wake_tick = tick;
-    if (tick != 0) {
+    ctx.wake_deadline_ns = deadline_ns;
+    if (deadline_ns != no_deadline) {
         std.debug.assert(ctx.allocated);
-        tree.insert(&ctx.deadline_node, .{ .deadline = tick, .id = ctx.id, .generation = ctx.generation });
+        tree.insert(&ctx.deadline_node, .{ .deadline = deadline_ns, .id = ctx.id, .generation = ctx.generation });
     }
-    if (getThreadHotState(ctx.id)) |hot| hot.wake_tick = tick;
+    if (getThreadHotState(ctx.id)) |hot| hot.wake_deadline_ns = deadline_ns;
 }
 
 // Readiness can change without changing the retained wait (STOP/CONT and
 // explicit suspend/resume). Index only blocked waits, as the old scan did.
 fn reconcileDeadlineLocked(ctx: *ThreadContext) void {
     const tree = &scheduler_state.thread_table.deadlines;
-    const eligible = ctx.allocated and !ctx.ready and ctx.wake_tick != 0;
+    const eligible = ctx.allocated and !ctx.ready and ctx.wake_deadline_ns != no_deadline;
     if (!eligible and ctx.deadline_node.linked) tree.remove(&ctx.deadline_node);
     if (eligible and !ctx.deadline_node.linked)
-        tree.insert(&ctx.deadline_node, .{ .deadline = ctx.wake_tick, .id = ctx.id, .generation = ctx.generation });
+        tree.insert(&ctx.deadline_node, .{ .deadline = ctx.wake_deadline_ns, .id = ctx.id, .generation = ctx.generation });
 }
 
 fn updateCompletionRetryLocked(ctx: *ThreadContext) void {
@@ -3856,7 +4035,7 @@ fn hotStateFromContext(ctx: *const ThreadContext) ThreadHotState {
         .wait_completion_claimed = boolByte(ctx.wait_completion_publish_pending),
         .owner_process = ctx.owner_process,
         .pending_signal_mask = ctx.pending_signal_mask,
-        .wake_tick = ctx.wake_tick,
+        .wake_deadline_ns = ctx.wake_deadline_ns,
         .cr3 = ctx.cr3,
     };
 }
@@ -3887,28 +4066,28 @@ fn setThreadHotStopped(thread_index: usize, stopped: bool) void {
     if (getThreadHotState(thread_index)) |hot| hot.stopped = boolByte(stopped);
 }
 
-fn setThreadHotWaitState(thread_index: usize, wait_mailbox: bool, wake_tick: u64, ready: bool) void {
+fn setThreadHotWaitState(thread_index: usize, wait_mailbox: bool, wake_deadline_ns: u64, ready: bool) void {
     if (threadContextLocked(thread_index)) |ctx| {
         reconcileDeadlineLocked(ctx);
         updateCompletionRetryLocked(ctx);
     }
     if (getThreadHotState(thread_index)) |hot| {
         hot.wait_mailbox = boolByte(wait_mailbox);
-        hot.wake_tick = wake_tick;
+        hot.wake_deadline_ns = wake_deadline_ns;
         hot.ready = boolByte(ready);
     }
 }
 
 // T owns all hot-state readers and retry/deadline links. Direct admission
-// requires both queues empty and wake_tick=0; publish the final wait fields
+// requires both queues empty and wake_deadline_ns=no_deadline; publish the final wait fields
 // once instead of looking up the body and reconciling empty queues twice.
 fn publishDirectWaitStateLocked(ctx: *ThreadContext) void {
     if (builtin.is_test or lock_diagnostics.enabled) {
-        std.debug.assert(ctx.wake_tick == 0 and !ctx.deadline_node.linked and ctx.retry_queue == null);
+        std.debug.assert(ctx.wake_deadline_ns == no_deadline and !ctx.deadline_node.linked and ctx.retry_queue == null);
     }
     const hot = getThreadHotState(ctx.id) orelse unreachable;
     hot.wait_mailbox = boolByte(ctx.wait_mailbox);
-    hot.wake_tick = 0;
+    hot.wake_deadline_ns = no_deadline;
     hot.ready = boolByte(ctx.ready);
     hot.wait_completion_claimed = boolByte(ctx.wait_completion_claimed);
 }
@@ -3959,15 +4138,15 @@ pub fn debugDumpRunnableState(reason: []const u8) void {
                 if (ctx.ready) @as(u8, 1) else @as(u8, 0),
                 if (ctx.wait_mailbox) @as(u8, 1) else @as(u8, 0),
                 if (ctx.stopped) @as(u8, 1) else @as(u8, 0),
-                ctx.wake_tick,
+                ctx.wake_deadline_ns,
                 hot.ready,
                 hot.wait_mailbox,
                 hot.stopped,
-                hot.wake_tick,
+                hot.wake_deadline_ns,
             };
         };
         kernel_log.writeFmt(
-            "[sched-debug] thread={} gen={} owner={} cpu={} ready={} wait={} stopped={} wake={} hot_ready={} hot_wait={} hot_stopped={} hot_wake={}\n",
+            "[sched-debug] thread={} gen={} owner={} cpu={} ready={} wait={} stopped={} wake_deadline_ns={} hot_ready={} hot_wait={} hot_stopped={} hot_wake_deadline_ns={}\n",
             row,
         );
     }
@@ -4079,7 +4258,7 @@ fn initializeThreadContextLocked(
         ctx.signal_inhibit_secondary_end = source.signal_inhibit_secondary_end;
         break;
     }
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     ctx.frame = initial_frame;
     ctx.entry_state.notify_sysret_continuation = false;
     ctx.x_state = initial_x_state;
@@ -4329,7 +4508,7 @@ fn fastIpcTargetLocked(t: kernel.ThreadWakeTarget) ?*ThreadContext {
     const ctx = matchingThreadLocked(t.thread_index, t.thread_generation, t.owner) orelse return null;
     if (ctx.ready or ctx.stopped or ctx.pending_signal_mask != 0 or !ctx.wait_mailbox or
         ctx.active_wait_token != t.wait_token or t.wait_token == 0 or ctx.wait_completion_claimed or
-        ctx.wake_tick != 0 or ctx.cpu_slot != currentCpu() or principalLifecycleBlocksAdmission(t.owner)) return null;
+        ctx.wake_deadline_ns != no_deadline or ctx.cpu_slot != currentCpu() or principalLifecycleBlocksAdmission(t.owner)) return null;
     const node = ctx.scheduler_entity orelse return null;
     if (!verifiedCoreReady() or !nodeMatches(node, ctx.id, ctx.generation, currentCpu()) or
         node.ownership != .blocked or node.linked_tree != null or !threadAllowsCpu(ctx, currentCpu())) return null;
@@ -4348,7 +4527,7 @@ fn fastIpcPublishLocked(ctx: *ThreadContext, t: kernel.ThreadWakeTarget, words: 
     ctx.wait_completion_claimed = true;
     ctx.wait_ipc_words = words;
     ctx.wait_ipc_fd_count = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     // The read-only EEVDF preflight and this publication share T. The node
     // was blocked/unlinked and cannot migrate or change generation in between.
     std.debug.assert(publishClaimedWaitLocked(t.thread_index, t.thread_generation, t.owner, t.wait_token, 0, currentCpu(), null) == .published);
@@ -4503,7 +4682,7 @@ pub fn prepareDirectHandoff(owner: kernel.PrincipalId, frame: *const TrapFrame, 
     var admitted = false;
     defer if (!admitted) scheduler_state.thread_table.unlock();
     const source = fastIpcSourceLocked(owner) orelse return false;
-    if (source.wake_tick != 0 or source.deadline_node.linked or source.retry_queue != null or
+    if (source.wake_deadline_ns != no_deadline or source.deadline_node.linked or source.retry_queue != null or
         source.wait_completion_publish_pending) return false;
     const owner_node = source.ipc_block orelse return false;
     const owner_body: *kernel.IpcReplySlot = @ptrCast(@alignCast(owner_node.context.?));
@@ -4521,7 +4700,7 @@ pub fn prepareDirectHandoff(owner: kernel.PrincipalId, frame: *const TrapFrame, 
     };
     if (source == target or target.cr3 == 0 or !target.allocated or target.ready or target.stopped or
         target.pending_signal_mask != 0 or !target.wait_mailbox or target.active_wait_token != t.wait_token or t.wait_token == 0 or
-        target.wait_completion_claimed or target.wait_completion_publish_pending or target.wake_tick != 0 or target.deadline_node.linked or target.retry_queue != null or
+        target.wait_completion_claimed or target.wait_completion_publish_pending or target.wake_deadline_ns != no_deadline or target.deadline_node.linked or target.retry_queue != null or
         target.cpu_slot != slot or principalLifecycleBlocksAdmission(t.owner) or !threadAllowsCpu(target, slot) or
         !directSysretFrame(&target.frame)) return false;
     if (call) {
@@ -4659,7 +4838,7 @@ pub fn commitDirectHandoff(plan: *DirectHandoff, frame: *TrapFrame) void {
     target.wait_completion_publish_pending = false;
     target.ready = true;
     publishDirectWaitStateLocked(target);
-    cpu.runtime_accounting.commit(plan.accounting.interval);
+    commitRuntime(cpu, source.scheduler_entity.?, plan.accounting.interval);
     @memcpy(std.mem.asBytes(&source.scheduler_entity.?.entity), std.mem.asBytes(&plan.blocked));
     source.scheduler_entity.?.ownership = .blocked;
     @memcpy(std.mem.asBytes(&target.scheduler_entity.?.entity), std.mem.asBytes(&plan.running));
@@ -4719,7 +4898,7 @@ pub fn prepareDirectNotify(owner: kernel.PrincipalId, frame: *const TrapFrame, c
     var admitted = false;
     defer if (!admitted) scheduler_state.thread_table.unlock();
     const source = fastIpcSourceLocked(owner) orelse return false;
-    if (source.wake_tick != 0 or source.deadline_node.linked or source.retry_queue != null or source.wait_completion_publish_pending) return false;
+    if (source.wake_deadline_ns != no_deadline or source.deadline_node.linked or source.retry_queue != null or source.wait_completion_publish_pending) return false;
     const block_source = wait and !channel.notify_pending[side];
     if (block_source and (frame.rsi != std.math.maxInt(u64) or channel.notify_waiters[side].active)) return false;
     out.* = .{ .source = source, .channel = channel, .side = side, .wait = wait, .send = send, .block_source = block_source, .mode = if (block_source) .block else .immediate };
@@ -4754,7 +4933,7 @@ pub fn prepareDirectNotify(owner: kernel.PrincipalId, frame: *const TrapFrame, c
         if (!target.ready or !target.entry_state.notify_sysret_continuation or target.wait_mailbox or target.active_wait_token != 0) return false;
     } else if (target.ready or !target.wait_mailbox or waiter.wait_token == 0 or target.active_wait_token != waiter.wait_token) return false;
     if (source == target or !target.allocated or target.stopped or target.pending_signal_mask != 0 or
-        target.wait_completion_claimed or target.wait_completion_publish_pending or target.wake_tick != 0 or
+        target.wait_completion_claimed or target.wait_completion_publish_pending or target.wake_deadline_ns != no_deadline or
         target.deadline_node.linked or target.retry_queue != null or target.ipc_receiving != null or
         target.wait_poll_result != null or principalLifecycleBlocksAdmission(target.owner_process) or
         !threadAllowsCpu(target, target.cpu_slot) or target.cr3 == 0 or !directSysretFrame(&target.frame)) return false;
@@ -4933,7 +5112,7 @@ pub fn commitDirectNotify(plan: *DirectNotifyPlan, frame: *TrapFrame) DirectNoti
                 if (!cpu.runqueue.insert(source.scheduler_entity.?)) @panic("direct notify source publication invariant");
             }
             target.scheduler_entity.?.ownership = .running;
-            cpu.runtime_accounting.commit(plan.accounting.interval);
+            commitRuntime(cpu, source.scheduler_entity.?, plan.accounting.interval);
             cpu.current_entity = target.scheduler_entity;
             setCpuVirtualTime(cpu, plan.selected_time);
             installCurrentContextLocked(cpu, target.id, target);
@@ -4965,7 +5144,7 @@ pub fn commitDirectNotify(plan: *DirectNotifyPlan, frame: *TrapFrame) DirectNoti
         if (comptime ipc_metric.enabled) source.notify_stamp.direct_token = source.active_wait_token;
         @memcpy(std.mem.asBytes(&source.scheduler_entity.?.entity), std.mem.asBytes(&plan.source_entity));
         source.scheduler_entity.?.ownership = .blocked;
-        cpu.runtime_accounting.commit(plan.accounting.interval);
+        commitRuntime(cpu, source.scheduler_entity.?, plan.accounting.interval);
         cpu.runtime_accounting.end();
         cpu.current_entity = null;
         refreshCpuVirtualTime(cpu);
@@ -5329,7 +5508,7 @@ pub fn reserveCurrentWaitToken(expected_generation: u32) ?u64 {
 
 fn reserveWaitTokenLocked(ctx: *ThreadContext, expected_generation: u32) ?u64 {
     const thread_index = ctx.id;
-    if (!ctx.allocated or ctx.generation != expected_generation or
+    if (!ctx.allocated or ctx.futex_retiring or ctx.generation != expected_generation or
         !ctx.ready or ctx.active_wait_token != 0 or ctx.wait_completion_claimed)
     {
         return null;
@@ -5368,7 +5547,7 @@ pub fn cancelCurrentWaitToken(expected_generation: u32, token: u64) void {
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     ctx.wait_completion_claimed = false;
     ctx.wait_completion_publish_pending = false;
     ctx.wait_completion_rax = 0;
@@ -5533,9 +5712,15 @@ pub fn releaseThread(thread_index: usize) bool {
     return releaseThreadLocked(thread_index);
 }
 
+// Inherited T admission is separate from the coordinator's T reacquisition;
+// no raw context lookup is authorized by the unlocked drain interval.
+fn admittedThreadReleaseLocked(thread_index: usize) ?*ThreadContext {
+    std.debug.assert(scheduler_state.thread_table.lock_state.value == 1);
+    return threadContextLocked(thread_index);
+}
 fn releaseThreadLocked(thread_index: usize) bool {
-    const ctx = threadContextLocked(thread_index) orelse return false;
-    if (!ctx.allocated) return false;
+    const ctx = admittedThreadReleaseLocked(thread_index) orelse return false;
+    if (!ctx.allocated or ctx.futex_retiring) return false;
     // Never destroy a context which another CPU can still use for interrupt,
     // syscall-return, or user-entry state.  Lifecycle teardown first stops
     // and quiesces remote owners; suspended rollback has no CPU reference.
@@ -5544,13 +5729,27 @@ fn releaseThreadLocked(thread_index: usize) bool {
     if (!verifiedExitThreadGeneration(thread_index, generation)) return false;
     retirePiThreadLocked(ctx);
     detachIpcBindingsLocked(ctx);
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     removeCompletionRetryLocked(ctx);
+    const owner = ctx.owner_process;
+    ctx.futex_retiring = true;
+    ctx.active_wait_token = 0;
+    ctx.wait_mailbox = false;
+    // Every caller enters and leaves with T held. This coordinator explicitly
+    // releases T before F; the allocated retiring body cannot be reused or
+    // reserve a new token while drain runs. No A/runqueue lock survives here.
+    scheduler_state.thread_table.unlock();
+    @import("syscall/runtime.zig").drainFutexThread(owner, thread_index, generation);
+    scheduler_state.thread_table.lock();
+    const retiring = threadContextLocked(thread_index) orelse @panic("retiring thread vanished");
+    if (retiring != ctx or !ctx.futex_retiring or ctx.generation != generation or ctx.owner_process != owner)
+        @panic("retiring thread identity changed");
     const next_generation = advanceThreadSlotGenerationLocked(thread_index);
     const entity = ctx.scheduler_entity orelse return false;
     // Do not publish CPU-idle here.  The caller is still executing on behalf
     // of this generation until the AP idle path or a BSP context switch says
     // otherwise.  Allocation checks CPU references before reusing the slot.
+    entity.releaseAccounting();
     entity.reset(thread_index, next_generation);
     ctx.* = .{ .id = @intCast(thread_index), .generation = next_generation, .scheduler_entity = entity };
     syncHotStateFromContext(thread_index);
@@ -5814,7 +6013,7 @@ pub fn suspendedThreadImage(
         ctx.wait_mailbox or
         ctx.active_wait_token != 0 or
         ctx.wait_completion_claimed or
-        ctx.wake_tick != 0)
+        ctx.wake_deadline_ns != no_deadline)
     {
         return null;
     }
@@ -5833,7 +6032,7 @@ fn controlledThreadAvailableLocked(ctx: *const ThreadContext, thread_index: usiz
     if (!ctx.allocated or ctx.generation != generation or ctx.owner_process != owner or
         ctx.ready or ctx.wait_mailbox or ctx.active_wait_token != 0 or
         ctx.wait_completion_claimed or ctx.wait_completion_publish_pending or
-        ctx.wake_tick != 0 or ctx.active_fault_frame != 0) return false;
+        ctx.wake_deadline_ns != no_deadline or ctx.active_fault_frame != 0) return false;
     for (scheduler_state.cpus) |*cpu| {
         if (cpu.current_context == ctx) return false;
     }
@@ -6006,7 +6205,7 @@ test "controlled thread context timed wait completion ordering" {
         const owner = kernel.processPrincipalFromIndex(0).?;
         const node = &initial_scheduler_entities[tid];
         const ctx = &initial_thread_contexts[tid];
-        ctx.* = .{ .id = tid, .allocated = true, .generation = generation, .owner_process = owner, .scheduler_entity = node, .cpu_affinity = testAffinity(1), .ready = false, .wait_mailbox = true, .active_wait_token = token, .wake_tick = 100 };
+        ctx.* = .{ .id = tid, .allocated = true, .generation = generation, .owner_process = owner, .scheduler_entity = node, .cpu_affinity = testAffinity(1), .ready = false, .wait_mailbox = true, .active_wait_token = token, .wake_deadline_ns = 100 * 1_000_000 };
         defer ctx.* = .{ .id = tid, .scheduler_entity = node };
         defer initial_thread_hot_states[tid] = .{};
         scheduler_state.cpu_count = 1;
@@ -6017,20 +6216,20 @@ test "controlled thread context timed wait completion ordering" {
         ctx.frame.rax = 123; // Timeout return value already saved by block.
         if (winner == 0) {
             try std.testing.expectEqual(.claimed, claimWaitTokenCompletion(tid, generation, owner, token));
-            wakeExpiredTimers(100);
+            _ = wakeExpiredTimers(100 * 1_000_000);
             try std.testing.expect(!ctx.ready and ctx.wait_completion_claimed);
-            try std.testing.expectEqual(@as(u64, 0), ctx.wake_tick);
+            try std.testing.expectEqual(no_deadline, ctx.wake_deadline_ns);
             try std.testing.expectEqual(.published, publishClaimedWaitCompletion(tid, generation, owner, token, 456));
         } else {
             if (winner == 1) {
-                wakeExpiredTimers(100);
+                _ = wakeExpiredTimers(100 * 1_000_000);
             } else {
                 try std.testing.expectEqual(.woke, wakeIfWaitingTokenGenerationWithRax(tid, generation, owner, token, 123));
             }
             try std.testing.expectEqual(.stale, claimWaitTokenCompletion(tid, generation, owner, token));
             try std.testing.expectEqual(.stale, publishClaimedWaitCompletion(tid, generation, owner, token, 456));
         }
-        wakeExpiredTimers(101);
+        _ = wakeExpiredTimers(101 * 1_000_000);
         try std.testing.expect(ctx.ready and !ctx.wait_mailbox);
         try std.testing.expectEqual(@as(u64, 0), ctx.active_wait_token);
         try std.testing.expectEqual(@as(u64, if (winner == 0) 456 else 123), ctx.frame.rax);
@@ -6080,6 +6279,42 @@ test "controlled thread context requires quiescence and keeps wait lifecycle int
     try std.testing.expectEqual(@as(u64, 0x4200_0000), ctx.gs_base);
     try std.testing.expectEqual(@as(u8, 0x7f), ctx.x_state[160]);
     try std.testing.expect(ctx.stopped and ctx.resume_after_stop and !ctx.ready);
+}
+
+test "controlled thread context exec rollback keeps existing stops and caller" {
+    const saved = initial_thread_contexts[4..7].*;
+    const saved_hot = initial_thread_hot_states[4..7].*;
+    defer {
+        initial_thread_contexts[4..7].* = saved;
+        initial_thread_hot_states[4..7].* = saved_hot;
+        initializeStaticStorage();
+    }
+    initializeStaticStorage();
+    const owner = kernel.processPrincipalFromIndex(7).?;
+    for (4..7) |i| {
+        initial_thread_contexts[i] = .{
+            .id = @intCast(i), .allocated = true, .generation = 17,
+            .owner_process = owner, .ready = i != 6, .stopped = i == 6,
+            .cpu_affinity = testAffinity(1), .scheduler_entity = &initial_scheduler_entities[i],
+        };
+        syncHotStateFromContext(i);
+        try std.testing.expect(verifiedAddThread(i, 17, i != 6));
+    }
+    try std.testing.expect(tryBeginExecLifecycle(owner));
+    defer endExecLifecycle();
+    const caller: ThreadAllocation = .{ .index = 4, .generation = 17 };
+    _ = stopExecSiblings(owner, caller);
+    _ = stopExecSiblings(owner, caller);
+    try std.testing.expect(!initial_thread_contexts[4].stopped);
+    try std.testing.expect(initial_thread_contexts[5].stopped_for_exec);
+    try std.testing.expect(!initial_thread_contexts[6].stopped_for_exec);
+    try std.testing.expect(requestPrincipalLifecycleAction(owner, .kill, 13));
+    const pending = takePrincipalLifecycleAction(owner);
+    try std.testing.expectEqual(PrincipalLifecycleAction.kill, pending.action);
+    try std.testing.expectEqual(@as(u32, 13), pending.code);
+    undoExecSiblingStops(owner);
+    try std.testing.expect(initial_thread_contexts[5].ready and !initial_thread_contexts[5].stopped);
+    try std.testing.expect(!initial_thread_contexts[6].ready and initial_thread_contexts[6].stopped);
 }
 
 test "controlled thread context timer STOP preserves the live frame for CONT" {
@@ -6142,6 +6377,16 @@ pub fn singleThreadExecImage(
     staged_thread_index: usize,
     staged_generation: u32,
 ) ?SuspendedThreadImage {
+    return execImage(current_owner, staged_owner, staged_thread_index, staged_generation, false);
+}
+
+pub fn execImage(
+    current_owner: kernel.PrincipalId,
+    staged_owner: kernel.PrincipalId,
+    staged_thread_index: usize,
+    staged_generation: u32,
+    allow_stopped_siblings: bool,
+) ?SuspendedThreadImage {
     if (current_owner == staged_owner) return null;
     scheduler_state.thread_table.lock();
     defer scheduler_state.thread_table.unlock();
@@ -6165,16 +6410,22 @@ pub fn singleThreadExecImage(
         if (!ctx.allocated) continue;
         if (ctx.owner_process == current_owner) {
             current_count += 1;
-            if (thread_index != current_thread_index) return null;
+            if (thread_index != current_thread_index) {
+                if (!allow_stopped_siblings or !ctx.stopped or ctx.ready or ctx.futex_retiring) return null;
+                const node = ctx.scheduler_entity orelse return null;
+                if (!nodeMatches(node, thread_index, ctx.generation, ctx.cpu_slot) or
+                    node.ownership != .blocked or node.linked_tree != null) return null;
+            }
         } else if (ctx.owner_process == staged_owner) {
             staged_count += 1;
             if (thread_index != staged_thread_index) return null;
         }
     }
-    if (current_count != 1 or staged_count != 1) return null;
+    if (current_count == 0 or staged_count != 1) return null;
 
     const current_ctx = threadContextLocked(current_thread_index) orelse return null;
     if (!current_ctx.allocated or current_ctx.owner_process != current_owner or current_ctx.cpu_slot != local_cpu) return null;
+    if (local_state.current_context != current_ctx or local_state.current_generation != current_ctx.generation) return null;
     const current_node = current_ctx.scheduler_entity orelse return null;
     if (!nodeMatches(current_node, current_thread_index, current_ctx.generation, local_cpu) or
         current_node.ownership != .running or local_state.current_entity != current_node)
@@ -6187,14 +6438,14 @@ pub fn singleThreadExecImage(
         staged_ctx.owner_process != staged_owner or staged_ctx.cpu_slot >= scheduler_state.cpus.len or
         staged_ctx.ready or staged_ctx.wait_mailbox or staged_ctx.active_wait_token != 0 or
         staged_ctx.wait_completion_claimed or
-        staged_ctx.wake_tick != 0 or
+        staged_ctx.wake_deadline_ns != no_deadline or
         staged_ctx.stopped or staged_ctx.resume_after_stop)
     {
         return null;
     }
     const staged_hot = getThreadHotStateConst(staged_thread_index) orelse return null;
     if (staged_hot.allocated == 0 or staged_hot.ready != 0 or staged_hot.wait_mailbox != 0 or
-        staged_hot.stopped != 0 or staged_hot.wake_tick != 0 or staged_hot.owner_process != staged_owner)
+        staged_hot.stopped != 0 or staged_hot.wake_deadline_ns != no_deadline or staged_hot.owner_process != staged_owner)
     {
         return null;
     }
@@ -6207,7 +6458,10 @@ pub fn singleThreadExecImage(
     }
 
     for (scheduler_state.cpus, 0..) |*state, cpu_slot| {
-        if (!state.enabled) continue;
+        if (state.current_context) |pinned| {
+            if (pinned.owner_process == staged_owner or
+                (cpu_slot != local_cpu and pinned.owner_process == current_owner)) return null;
+        }
         if (state.current_principal) |owner| {
             if (owner == staged_owner) return null;
             if (owner == current_owner and cpu_slot != local_cpu) return null;
@@ -6229,11 +6483,27 @@ pub fn singleThreadExecImage(
     };
 }
 
+pub fn drainCurrentExecFutex(owner: kernel.PrincipalId) void {
+    scheduler_state.thread_table.lock();
+    const ctx = pinnedContextForCpu(currentCpu()) orelse @panic("exec context missing");
+    if (ctx.owner_process != owner or ctx.futex_retiring) @panic("exec admission changed");
+    ctx.futex_retiring = true;
+    const generation = ctx.generation;
+    const id = ctx.id;
+    retirePiThreadLocked(ctx);
+    ctx.active_wait_token = 0;
+    ctx.wait_mailbox = false;
+    scheduler_state.thread_table.unlock();
+    @import("syscall/runtime.zig").drainFutexThread(owner, id, generation);
+    // Installation reopens admission only after the new image is installed.
+}
+
 pub fn installExecContextForCurrentThread(
     user_spaces: *UserAddressSpaceTable,
     owner_process: kernel.PrincipalId,
     image: SuspendedThreadImage,
 ) bool {
+    const Registers = if (builtin.is_test) ContextTransferTestRegisters else x86_platform;
     const space = getUserSpace(user_spaces, owner_process) orelse return false;
     defer user_spaces.endBorrow(space);
     const cr3 = x86_platform.cr3WithUserPcid(space.cr3, pcidForPrincipal(owner_process));
@@ -6288,13 +6558,14 @@ pub fn installExecContextForCurrentThread(
         // is confined to exec installation, not generic REGISTER.
         ctx.signal_blocked_mask = 0;
         ctx.ready = true;
+        ctx.futex_retiring = false;
         ctx.wait_uninterruptible = false;
         ctx.wait_mailbox = false;
         ctx.active_wait_token = 0;
         ctx.wait_completion_claimed = false;
         ctx.wait_completion_publish_pending = false;
         ctx.wait_completion_rax = 0;
-        setWakeTickLocked(ctx, 0);
+        setWakeDeadlineLocked(ctx, no_deadline);
         ctx.stopped = false;
         ctx.resume_after_stop = false;
         syncHotStateFromContext(current_thread);
@@ -6306,12 +6577,12 @@ pub fn installExecContextForCurrentThread(
         installCurrentContextLocked(state, current_thread, exec_context);
         state.lock.unlock();
     }
-    x86_platform.writeFsBase(image.fs_base);
-    x86_platform.writeGsBase(image.gs_base);
-    x86_platform.writePkru(image.pkru);
+    Registers.writeFsBase(image.fs_base);
+    Registers.writeGsBase(image.gs_base);
+    Registers.writePkru(image.pkru);
     // The new image starts in user mode from here with these values; the
     // shadow must name it before that, like every other install.
-    if (baseShadowSlot(x86_platform, currentCpu())) |slot| slot.* = .{
+    if (baseShadowSlot(Registers, currentCpu())) |slot| slot.* = .{
         .valid = true,
         .thread = @intCast(current_thread),
         .generation = exec_generation,
@@ -6361,7 +6632,7 @@ fn saveCurrentThreadContextFromFrameLocked(comptime Registers: type, frame: *con
     ctx.pkru = live.pkru;
     setThreadHotCr3(current_thread, ctx.cr3);
     const hot = getThreadHotStateConst(current_thread) orelse return live;
-    if (hot.wait_mailbox == 0 and hot.wake_tick == 0) {
+    if (hot.wait_mailbox == 0 and hot.wake_deadline_ns == no_deadline) {
         ctx.ready = true;
         setThreadHotReady(current_thread, true);
     }
@@ -7176,7 +7447,7 @@ fn consumeWakeRescheduleOnce(comptime Registers: type, cpu: usize, state: *CpuSc
     {
         state.runqueue_lock.unlock(); state.lock.unlock(); return .retry;
     }
-    state.runtime_accounting.commit(interval);
+    commitRuntime(state, current, interval);
     var progress = current.entity.vruntime;
     if (state.runqueue.minimumVruntime()) |v| progress = @min(progress, v);
     if (progress > state.virtual_time) setCpuVirtualTime(state, progress);
@@ -7410,7 +7681,7 @@ test "futex local wake keeps token authority and publication rollback" {
     setTestCurrentThread(&scheduler_state.cpus[0], 4);
     scheduler_state.cpus[0].is_idle = false;
     const peer = &initial_thread_contexts[5];
-    peer.* = .{ .id = 5, .allocated = true, .generation = 17, .ready = false, .wait_mailbox = true, .active_wait_token = 11, .wake_tick = 100, .owner_process = owner, .cpu_slot = 1, .scheduler_entity = &initial_scheduler_entities[5], .cpu_affinity = testAffinity(3) };
+    peer.* = .{ .id = 5, .allocated = true, .generation = 17, .ready = false, .wait_mailbox = true, .active_wait_token = 11, .wake_deadline_ns = 100 * 1_000_000, .owner_process = owner, .cpu_slot = 1, .scheduler_entity = &initial_scheduler_entities[5], .cpu_affinity = testAffinity(3) };
     try std.testing.expect(verifiedAddThread(5, 17, false));
     syncHotStateFromContext(5);
     try std.testing.expectEqual(.stale, wakeIfWaitingTokenGenerationWithRaxPreferUncontendedCurrent(5, 18, owner, 11, 0));
@@ -7421,7 +7692,7 @@ test "futex local wake keeps token authority and publication rollback" {
     try std.testing.expectEqual(.publish_failed, wakeIfWaitingTokenGenerationWithRaxPreferUncontendedCurrent(5, 17, owner, 11, 0));
     try std.testing.expect(!peer.ready and peer.wait_mailbox);
     try std.testing.expectEqual(@as(u64, 11), peer.active_wait_token);
-    try std.testing.expectEqual(@as(u64, 100), peer.wake_tick);
+    try std.testing.expectEqual(@as(u64, 100 * 1_000_000), peer.wake_deadline_ns);
     try std.testing.expectEqual(.blocked, initial_scheduler_entities[5].ownership);
     scheduler_state.cpus[0].enabled = true;
     scheduler_state.cpus[1].enabled = true;
@@ -7459,6 +7730,9 @@ test "futex competing local queue falls back to ordinary CPU placement" {
     try std.testing.expectEqual(@as(usize, 1), scheduler_state.cpus[1].runqueue.count);
 }
 
+// Host lifecycle tests replace only the final hardware context switch; the
+// release coordinator and exit publication callback have already completed.
+pub var test_exit_after_publication: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
 pub fn exitCurrentThread(
     frame: *TrapFrame,
     _: u64,
@@ -7476,6 +7750,7 @@ pub fn exitCurrentThread(
     if (!releaseCurrentThread()) return false;
     endBaseShadow(currentCpu());
     if (after_release) |callback| callback.run(callback.context);
+    if (comptime builtin.is_test) if (test_exit_after_publication) return true;
     if (switchToNextReadyOnCurrentCpu(frame, null)) return true;
     // A bootstrap-CPU thread may be the last local runnable entity while work
     // remains queued elsewhere.  Reclaim one runnable generation before
@@ -7499,69 +7774,80 @@ fn wakeIfWaitingLocked(thread_index: usize) bool {
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     if (ctx.stopped) {
         ctx.resume_after_stop = true;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, no_deadline, false);
         return true;
     }
     ctx.ready = true;
-    setThreadHotWaitState(thread_index, false, 0, true);
+    setThreadHotWaitState(thread_index, false, no_deadline, true);
     verifiedWakeThread(thread_index);
     return true;
 }
 
-fn wakeIfTimerExpired(thread_index: usize, now_tick: u64) void {
+fn wakeIfTimerExpired(thread_index: usize, now_ns: u64) void {
     scheduler_state.thread_table.lock();
     defer scheduler_state.thread_table.unlock();
-    wakeIfTimerExpiredLocked(thread_index, now_tick);
+    wakeIfTimerExpiredLocked(thread_index, now_ns);
 }
 
-fn wakeIfTimerExpiredLocked(thread_index: usize, now_tick: u64) void {
+fn wakeIfTimerExpiredLocked(thread_index: usize, now_ns: u64) void {
     const ctx = threadContextLocked(thread_index) orelse return;
     // Candidate selection and completion share T. Keep validation here too:
     // explicit completion callers and host fixtures use the same transition.
-    if (!ctx.allocated or ctx.ready or ctx.wait_completion_claimed or
-        ctx.wake_tick == 0 or now_tick < ctx.wake_tick)
+    if (!ctx.allocated or ctx.ready or
+        ctx.wake_deadline_ns == no_deadline or now_ns < ctx.wake_deadline_ns)
     {
+        return;
+    }
+    if (ctx.wait_completion_claimed) {
+        // Only a timeout whose cleanup is complete retains an indexed D.
+        // Retry runnable publication, never re-claim or repeat PI cleanup.
+        if (ctx.wait_completion_publish_pending) {
+            retryClaimedWaitCompletionLocked(ctx.id);
+        }
         return;
     }
     if (ctx.pi_node.waiting_mutex != null) {
         const token = ctx.active_wait_token;
+        const deadline = ctx.wake_deadline_ns;
         const result = ctx.frame.rax; // native block supplied timed-out status
-        if (claimWaitTokenCompletionLocked(ctx.id, ctx.generation, ctx.owner_process, token) == .claimed)
-            _ = publishClaimedWaitLocked(ctx.id, ctx.generation, ctx.owner_process, token, result, null, null);
+        if (claimWaitTokenCompletionLocked(ctx.id, ctx.generation, ctx.owner_process, token) == .claimed) {
+            if (publishClaimedWaitLocked(ctx.id, ctx.generation, ctx.owner_process, token, result, null, null) == .pending)
+                setWakeDeadlineLocked(ctx, deadline);
+        }
         return;
     }
     const wait_mailbox = ctx.wait_mailbox;
     const wait_token = ctx.active_wait_token;
-    const wake_tick = ctx.wake_tick;
+    const wake_deadline_ns = ctx.wake_deadline_ns;
     const wait_uninterruptible = ctx.wait_uninterruptible;
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     if (ctx.stopped) {
         pendIpcBindingLocked(&ctx.ipc_outgoing);
         pendIpcBindingLocked(&ctx.ipc_receiving);
         ctx.resume_after_stop = true;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, no_deadline, false);
         return;
     }
     ctx.ready = true;
-    setThreadHotWaitState(thread_index, false, 0, true);
+    setThreadHotWaitState(thread_index, false, no_deadline, true);
     if (!verifiedWakeThreadGeneration(thread_index, ctx.generation)) {
         // Do not strand a blocked scheduler entity behind ready=true.  The
         // timer index must retain the original wait identity, so retain the
-        // expired deadline and retry publication on the next BSP tick.
+        // expired deadline for the bounded BSP clockevent retry.
         ctx.wait_mailbox = wait_mailbox;
         ctx.active_wait_token = wait_token;
-        setWakeTickLocked(ctx, wake_tick);
+        setWakeDeadlineLocked(ctx, wake_deadline_ns);
         ctx.wait_uninterruptible = wait_uninterruptible;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, wait_mailbox, wake_tick, false);
+        setThreadHotWaitState(thread_index, wait_mailbox, wake_deadline_ns, false);
     } else {
         // Publication failure restores the token; cancellation must likewise
         // remain bound until a timer wake actually wins.
@@ -7597,15 +7883,15 @@ fn wakeIfWaitingGenerationInternal(
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     if (ctx.stopped) {
         ctx.resume_after_stop = true;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, no_deadline, false);
         return true;
     }
     ctx.ready = true;
-    setThreadHotWaitState(thread_index, false, 0, true);
+    setThreadHotWaitState(thread_index, false, no_deadline, true);
     _ = verifiedWakeThreadGenerationPreferred(thread_index, generation, preferred_cpu, null);
     return true;
 }
@@ -7685,35 +7971,35 @@ fn wakeIfWaitingTokenGenerationLocked(
         ctx.frame.rax = resume_rax;
         ctx.wait_uninterruptible = false;
         ctx.wait_mailbox = false;
-        setWakeTickLocked(ctx, 0);
+        setWakeDeadlineLocked(ctx, no_deadline);
         return .woke;
     }
     if (!ctx.wait_mailbox) return .stale;
 
     const previous_rax = ctx.frame.rax;
-    const wake_tick = ctx.wake_tick;
+    const wake_deadline_ns = ctx.wake_deadline_ns;
     const wait_uninterruptible = ctx.wait_uninterruptible;
     ctx.frame.rax = resume_rax;
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     if (ctx.stopped) {
         ctx.resume_after_stop = true;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, no_deadline, false);
         return .woke;
     }
     ctx.ready = true;
-    setThreadHotWaitState(thread_index, false, 0, true);
+    setThreadHotWaitState(thread_index, false, no_deadline, true);
     if (!verifiedWakeThreadGenerationPreferred(thread_index, generation, preferred_cpu, null)) {
         ctx.frame.rax = previous_rax;
         ctx.wait_mailbox = true;
         ctx.active_wait_token = wait_token;
-        setWakeTickLocked(ctx, wake_tick);
+        setWakeDeadlineLocked(ctx, wake_deadline_ns);
         ctx.wait_uninterruptible = wait_uninterruptible;
         ctx.ready = false;
-        setThreadHotWaitState(thread_index, true, wake_tick, false);
+        setThreadHotWaitState(thread_index, true, wake_deadline_ns, false);
         return .publish_failed;
     }
     return .woke;
@@ -7726,7 +8012,7 @@ pub const WakeWaitTransfer = struct {
     peer_token: u64,
     caller_token: u64,
     wait_uninterruptible: bool = false,
-    timeout_ticks: u64,
+    deadline: WaitDeadline,
     resume_rax: u64,
 };
 
@@ -7855,8 +8141,8 @@ fn tryWakeWaitTransferLocked(comptime Registers: type, comptime install: anytype
         source_ctx.wait_completion_claimed = false;
         source_ctx.wait_completion_publish_pending = false;
         source_ctx.wait_completion_rax = 0;
-        setWakeTickLocked(source_ctx, wakeTickAfterTicks(request.timeout_ticks));
-        setThreadHotWaitState(source_id, true, source_ctx.wake_tick, false);
+        setWakeDeadlineLocked(source_ctx, request.deadline.encoded());
+        setThreadHotWaitState(source_id, true, source_ctx.wake_deadline_ns, false);
         setThreadHotCompletionClaimed(source_id, false);
         source.entity = blocked;
         source.ownership = .blocked;
@@ -7864,16 +8150,16 @@ fn tryWakeWaitTransferLocked(comptime Registers: type, comptime install: anytype
         target.entity = running;
         target.ownership = .running;
         target.cpu_slot = cpu;
-        state.runtime_accounting.commit(accounting.interval);
+        commitRuntime(state, source, accounting.interval);
         state.current_entity = target;
         peer.cpu_slot = cpu;
         peer.frame.rax = 0;
         peer.wait_uninterruptible = false;
         peer.wait_mailbox = false;
         peer.active_wait_token = 0;
-        setWakeTickLocked(peer, 0);
+        setWakeDeadlineLocked(peer, no_deadline);
         peer.ready = true;
-        setThreadHotWaitState(request.peer, false, 0, true);
+        setThreadHotWaitState(request.peer, false, no_deadline, true);
         if (comptime perf.enabled) {
             perf.handoffElapsed(.publication_cycles, publication_start);
             perf.handoffAdd(.publication_calls, 1);
@@ -8062,7 +8348,7 @@ fn tryFusedIpcNotifyWakeLocked(
         target.entity = running;
         target.ownership = .running;
         target.cpu_slot = cpu;
-        state.runtime_accounting.commit(accounting.interval);
+        commitRuntime(state, source, accounting.interval);
         state.current_entity = target;
         if (comptime ipc_metric.enabled) @import("notify_metric.zig").claimed(&peer.notify_stamp.stamp, thread_index, generation, @intFromEnum(owner), wait_token, last_cpu, peer.notify_stamp.direct_token == wait_token);
         peer.cpu_slot = cpu;
@@ -8070,9 +8356,9 @@ fn tryFusedIpcNotifyWakeLocked(
         peer.wait_uninterruptible = false;
         peer.wait_mailbox = false;
         peer.active_wait_token = 0;
-        setWakeTickLocked(peer, 0);
+        setWakeDeadlineLocked(peer, no_deadline);
         peer.ready = true;
-        setThreadHotWaitState(thread_index, false, 0, true);
+        setThreadHotWaitState(thread_index, false, no_deadline, true);
         break :commit true;
     };
     if (!committed) return null;
@@ -8147,7 +8433,7 @@ fn initializeFusedWakeTest(peer_cpu: usize) !void {
         .cpu_affinity = testAffinity(3),
         .wait_mailbox = true,
         .active_wait_token = 11,
-        .wake_tick = 100,
+        .wake_deadline_ns = 100 * 1_000_000,
         .cr3 = 0x1000,
         .fs_base = 0x3333,
         .gs_base = 0x4444,
@@ -8188,7 +8474,7 @@ test "IPC notify completes another process's waiter and runs it in one transitio
     try std.testing.expectEqual(@as(u64, 0x8888), frame.rip);
     try std.testing.expectEqual(@as(u64, 0), frame.rax);
     const peer = &initial_thread_contexts[5];
-    try std.testing.expect(peer.ready and !peer.wait_mailbox and peer.active_wait_token == 0 and peer.wake_tick == 0);
+    try std.testing.expect(peer.ready and !peer.wait_mailbox and peer.active_wait_token == 0 and peer.wake_deadline_ns == no_deadline);
     try std.testing.expectEqual(.running, initial_scheduler_entities[5].ownership);
     // The sender stays runnable on this CPU, with its own syscall result.
     try std.testing.expectEqual(.runnable, initial_scheduler_entities[4].ownership);
@@ -8275,7 +8561,7 @@ fn initializeWakeWaitTest(peer_cpu: usize) !WakeWaitTransfer {
     initial_thread_contexts[5].frame.rdx = 0xbeef;
     WakeWaitTestInstaller.failure = 0;
     WakeWaitTestInstaller.calls = 0;
-    return .{ .peer = 5, .peer_generation = 17, .owner = default_process_principal, .peer_token = 11, .caller_token = token, .timeout_ticks = 0, .resume_rax = 2 };
+    return .{ .peer = 5, .peer_generation = 17, .owner = default_process_principal, .peer_token = 11, .caller_token = token, .deadline = .forever, .resume_rax = 2 };
 }
 
 fn expectWakeWaitContextUnchanged(expected: ThreadContext, actual: ThreadContext) !void {
@@ -8435,9 +8721,9 @@ test "AP block after STOP keeps CONT blocked until the wait completes" {
         ctx.frame.rax = 99;
         ctx.wait_mailbox = completion != 2;
         ctx.active_wait_token = if (completion <= 1) 13 else 0;
-        setWakeTickLocked(ctx, if (completion == 2) 10 else 0);
+        setWakeDeadlineLocked(ctx, if (completion == 2) 10 * 1_000_000 else no_deadline);
         commitThreadBlockedLocked(ctx);
-        setThreadHotWaitState(4, ctx.wait_mailbox, ctx.wake_tick, false);
+        setThreadHotWaitState(4, ctx.wait_mailbox, ctx.wake_deadline_ns, false);
         noteCpuIdleTick(0);
         scheduler_state.thread_table.unlock();
         try std.testing.expect(!ctx.ready and !ctx.resume_after_stop);
@@ -8451,7 +8737,7 @@ test "AP block after STOP keeps CONT blocked until the wait completes" {
             if (completion == 1) {
                 try std.testing.expectEqual(.published, claimAndPublishWaitCompletionPreferred(4, 1, owner, 13, 77));
             } else if (completion == 2) {
-                wakeExpiredTimers(10);
+                _ = wakeExpiredTimers(10 * 1_000_000);
             } else {
                 try std.testing.expect(wakeIfWaiting(4));
             }
@@ -8459,7 +8745,7 @@ test "AP block after STOP keeps CONT blocked until the wait completes" {
             try std.testing.expectEqual(@as(usize, 1), continuePrincipalThreads(owner));
         }
         try std.testing.expect(ctx.ready and !ctx.stopped and !ctx.resume_after_stop);
-        try std.testing.expect(!ctx.wait_mailbox and ctx.active_wait_token == 0 and ctx.wake_tick == 0);
+        try std.testing.expect(!ctx.wait_mailbox and ctx.active_wait_token == 0 and ctx.wake_deadline_ns == no_deadline);
         try std.testing.expectEqual(.runnable, initial_scheduler_entities[4].ownership);
         try std.testing.expectEqual(@as(u64, if (completion <= 1) 77 else 99), ctx.frame.rax);
     }
@@ -8612,7 +8898,7 @@ test "futex wake wait install failure keeps source blocked and committed receive
     }
     for (1..3) |failure| {
         var request = try initializeWakeWaitTest(1);
-        request.timeout_ticks = 12;
+        request.deadline = waitDeadlineAfterTicks(12);
         request.resume_rax = 5;
         var expected_peer: verified_sched.Entity = undefined;
         try std.testing.expectEqual(.ok, verified_sched.pacha_eevdf_entity_wake(&initial_scheduler_entities[5].entity, cpuWakePlacementFloor(&scheduler_state.cpus[0]), &expected_peer));
@@ -8628,7 +8914,7 @@ test "futex wake wait install failure keeps source blocked and committed receive
         try std.testing.expect(!initial_thread_contexts[4].ready);
         try std.testing.expectEqual(@as(u64, 1), initial_thread_contexts[4].frame.rdx);
         try std.testing.expectEqual(@as(u64, 5), initial_thread_contexts[4].frame.rax);
-        try std.testing.expectEqual(wakeTickAfterTicks(12), initial_thread_contexts[4].wake_tick);
+        try std.testing.expectEqual(waitDeadlineAfterTicks(12).encoded(), initial_thread_contexts[4].wake_deadline_ns);
         try std.testing.expectEqual(.runnable, initial_scheduler_entities[5].ownership);
         try std.testing.expectEqualDeep(expected_peer, initial_scheduler_entities[5].entity);
         try std.testing.expect(initial_thread_contexts[5].ready and !initial_thread_contexts[5].wait_mailbox);
@@ -8682,7 +8968,7 @@ test "IPC notify fused wake installs sole receiver from local or remote blocked 
         try std.testing.expectEqual(@as(u64, 0x9999), initial_thread_contexts[4].frame.rip);
         try std.testing.expectEqual(@as(u64, 0), initial_thread_contexts[5].active_wait_token);
         try std.testing.expect(!initial_thread_contexts[5].wait_mailbox and initial_thread_contexts[5].ready);
-        try std.testing.expectEqual(@as(u64, 0), initial_thread_contexts[5].wake_tick);
+        try std.testing.expectEqual(no_deadline, initial_thread_contexts[5].wake_deadline_ns);
         try std.testing.expectEqual([3]usize{ 1, 1, 1 }, ContextTransferTestRegisters.reads);
         try std.testing.expectEqual([3]usize{ 1, 1, 1 }, ContextTransferTestRegisters.writes);
         try std.testing.expectEqual(@as(u64, 0x1111), initial_thread_contexts[4].fs_base);
@@ -8884,8 +9170,8 @@ fn claimWaitTokenCompletionLocked(
     if (comptime ipc_metric.enabled) @import("notify_metric.zig").claimed(&ctx.notify_stamp.stamp, thread_index, generation, @intFromEnum(owner), wait_token, ctx.cpu_slot, ctx.notify_stamp.direct_token == wait_token);
     // Claim is the completion linearization point.  Timeout and signal paths
     // must no longer be able to win while KernelState cleanup/copyout runs.
-    setWakeTickLocked(ctx, 0);
-    setThreadHotWaitState(thread_index, true, 0, ctx.ready);
+    setWakeDeadlineLocked(ctx, no_deadline);
+    setThreadHotWaitState(thread_index, true, no_deadline, ctx.ready);
     setThreadHotCompletionClaimed(thread_index, false);
     if (comptime wake_trace.enabled) wake_trace.record(.wait_claim, wake_trace.identity(@intFromEnum(owner), generation), wait_token, thread_index);
     return .claimed;
@@ -8907,6 +9193,10 @@ fn publishClaimedWaitLocked(
     {
         return .stale;
     }
+    // A failed timeout publication can also be retried by maintenance. Keep
+    // its indexed D across that attempt so maintenance cannot erase the
+    // sub-ms retry path. Ordinary claimed copyout has no indexed deadline.
+    const retry_deadline = ctx.wake_deadline_ns;
     if (ctx.wait_ipc_words) |words| {
         @import("kernel_abi_root").ipc_abi.outputWords(&ctx.frame, if (resume_rax == 0) words else .{ 0, 0, 0, 0 });
         ctx.frame.r15 = if (resume_rax == 0) ctx.wait_ipc_fd_count else 0;
@@ -8920,10 +9210,10 @@ fn publishClaimedWaitLocked(
         ctx.frame.rax = resume_rax;
         ctx.wait_uninterruptible = false;
         ctx.wait_mailbox = false;
-        setWakeTickLocked(ctx, 0);
+        setWakeDeadlineLocked(ctx, no_deadline);
         ctx.wait_completion_claimed = false;
         ctx.wait_completion_publish_pending = false;
-        setThreadHotWaitState(thread_index, false, 0, true);
+        setThreadHotWaitState(thread_index, false, no_deadline, true);
         setThreadHotCompletionClaimed(thread_index, false);
         return .published;
     }
@@ -8932,26 +9222,27 @@ fn publishClaimedWaitLocked(
     ctx.wait_uninterruptible = false;
     ctx.wait_mailbox = false;
     ctx.active_wait_token = 0;
-    setWakeTickLocked(ctx, 0);
+    setWakeDeadlineLocked(ctx, no_deadline);
     if (ctx.stopped) {
         ctx.resume_after_stop = true;
         ctx.wait_completion_claimed = false;
         ctx.wait_completion_publish_pending = false;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, no_deadline, false);
         setThreadHotCompletionClaimed(thread_index, false);
         return .published;
     }
     ctx.ready = true;
-    setThreadHotWaitState(thread_index, false, 0, true);
+    setThreadHotWaitState(thread_index, false, no_deadline, true);
     if (!verifiedWakeThreadGenerationPreferred(thread_index, generation, preferred_cpu, deferred_notify_cpu)) {
         // Registrations and user copyout have already completed.  Keep this
-        // scheduler-owned completion non-runnable and retry publication from
-        // the maintenance tick; it must never revert to an ordinary wait.
+        // scheduler-owned completion non-runnable and retry from maintenance
+        // or its retained timeout deadline; never revert to an ordinary wait.
+        if (retry_deadline != no_deadline) setWakeDeadlineLocked(ctx, retry_deadline);
         ctx.active_wait_token = wait_token;
         ctx.ready = false;
         ctx.wait_completion_claimed = true;
         ctx.wait_completion_publish_pending = true;
-        setThreadHotWaitState(thread_index, false, 0, false);
+        setThreadHotWaitState(thread_index, false, ctx.wake_deadline_ns, false);
         setThreadHotCompletionClaimed(thread_index, true);
         return .pending;
     }
@@ -9167,7 +9458,7 @@ fn deliverSignalLocked(state: *kernel.KernelState, process_generation: ?u32, pri
     // trampoline retain native wait-interruption semantics.
     const should_interrupt = newly_pending and (ctx.signal_entry == 0 or ctx.signal_delivery_ready) and (ctx.signal_blocked_mask & signal_bit) == 0;
     const was_blocked = should_interrupt and !ctx.ready and !ctx.wait_uninterruptible and
-        (ctx.wait_mailbox or ctx.wake_tick != 0) and
+        (ctx.wait_mailbox or ctx.wake_deadline_ns != no_deadline) and
         !ctx.wait_completion_claimed;
     const generation = ctx.generation;
     ctx.pending_signal_mask |= signal_bit;
@@ -9183,12 +9474,12 @@ fn deliverSignalLocked(state: *kernel.KernelState, process_generation: ?u32, pri
         ctx.wait_uninterruptible = false;
         ctx.wait_mailbox = false;
         ctx.active_wait_token = 0;
-        setWakeTickLocked(ctx, 0);
+        setWakeDeadlineLocked(ctx, no_deadline);
         ctx.wait_completion_claimed = false;
         ctx.wait_completion_publish_pending = false;
         ctx.wait_completion_rax = 0;
         ctx.ready = true;
-        setThreadHotWaitState(target, false, 0, true);
+        setThreadHotWaitState(target, false, no_deadline, true);
         setThreadHotCompletionClaimed(target, false);
         _ = verifiedWakeThreadGeneration(target, generation);
     }
@@ -9432,21 +9723,41 @@ pub fn restoreClaimedSignal(claimed: ClaimedSignal) void {
     publishPendingSignalHint(principal);
 }
 
-pub fn copyCurrentSignalXState(out: *[xstate_bytes]u8) bool {
+/// XState and PKRU of the frame being delivered, taken from one saved image
+/// under one lock so the two can never describe different moments.
+pub fn copyCurrentSignalState(out_x_state: *[xstate_bytes]u8, out_pkru: *u64) bool {
     scheduler_state.thread_table.lock();
     defer scheduler_state.thread_table.unlock();
     const ctx = threadContextLocked(currentThread()) orelse return false;
     if (!ctx.allocated) return false;
-    out.* = ctx.x_state;
+    out_x_state.* = ctx.x_state;
+    out_pkru.* = ctx.pkru;
     return true;
 }
 
-pub fn restoreCurrentSignalXState(saved: *const [xstate_bytes]u8) bool {
+/// Commit a validated RETURN as one transition: the active fault check, the
+/// saved XState/PKRU, and the fault completion either all happen or none
+/// does, so a failure leaves the handler's state and fault ownership intact.
+/// Hardware PKRU is written too: a reschedule before the user return reads
+/// PKRU back from hardware (captureLeavingBases), and with only ctx.pkru set
+/// it would capture the handler's value over the restored one. XState needs
+/// no hardware write: the slow entry already saved it and nothing re-reads
+/// it until restoreCurrentThreadXState. Writing PKRU in the kernel is safe
+/// because kernel user-memory access uses the physical copy window, which
+/// PKU does not check.
+pub fn restoreCurrentSignalReturn(fault_frame_va: ?u64, saved_x_state: *const [xstate_bytes]u8, pkru: u32) bool {
+    const Registers = if (builtin.is_test) ContextTransferTestRegisters else x86_platform;
     scheduler_state.thread_table.lock();
     defer scheduler_state.thread_table.unlock();
     const ctx = threadContextLocked(currentThread()) orelse return false;
     if (!ctx.allocated) return false;
-    ctx.x_state = saved.*;
+    if (fault_frame_va) |frame_va| {
+        if (frame_va == 0 or ctx.active_fault_frame != frame_va) return false;
+    }
+    ctx.x_state = saved_x_state.*;
+    ctx.pkru = pkru;
+    if (fault_frame_va != null) ctx.active_fault_frame = 0;
+    Registers.writePkru(pkru);
     return true;
 }
 
@@ -9486,6 +9797,16 @@ pub fn completeCurrentFault(frame_va: u64) bool {
 }
 
 pub fn stopPrincipalThreads(principal: kernel.PrincipalId) usize {
+    return stopPrincipalContexts(principal, null);
+}
+
+/// Keep the caller running while remote siblings reach a return boundary.
+/// Remember only stops introduced here so a failed exec preserves prior stops.
+pub fn stopExecSiblings(principal: kernel.PrincipalId, caller: ThreadAllocation) usize {
+    return stopPrincipalContexts(principal, caller);
+}
+
+fn stopPrincipalContexts(principal: kernel.PrincipalId, caller: ?ThreadAllocation) usize {
     var stopped_count: usize = 0;
     // Serialize against the final state.current_principal publication in an
     // idle-CPU claim.  After these locks are released, a stopped thread is
@@ -9497,6 +9818,10 @@ pub fn stopPrincipalThreads(principal: kernel.PrincipalId) usize {
     while (i < threadDirectory().contexts.len) : (i += 1) {
         const ctx = threadContextLocked(i) orelse continue;
         if (!ctx.allocated or ctx.owner_process != principal) continue;
+        if (caller) |survivor| {
+            if (i == survivor.index and ctx.generation == survivor.generation) continue;
+            if (!ctx.stopped) ctx.stopped_for_exec = true;
+        }
         if (!ctx.stopped) {
             ctx.stopped = true;
             ctx.resume_after_stop = ctx.ready;
@@ -9511,12 +9836,23 @@ pub fn stopPrincipalThreads(principal: kernel.PrincipalId) usize {
     while (i < threadDirectory().contexts.len) : (i += 1) {
         const ctx = threadContextLocked(i) orelse continue;
         if (!ctx.allocated or ctx.owner_process != principal or !ctx.stopped) continue;
+        if (caller) |survivor| {
+            if (i == survivor.index and ctx.generation == survivor.generation) continue;
+        }
         verifiedBlockThread(i);
     }
     return stopped_count;
 }
 
 pub fn continuePrincipalThreads(principal: kernel.PrincipalId) usize {
+    return resumePrincipalContexts(principal, false);
+}
+
+pub fn undoExecSiblingStops(principal: kernel.PrincipalId) void {
+    _ = resumePrincipalContexts(principal, true);
+}
+
+fn resumePrincipalContexts(principal: kernel.PrincipalId, exec_only: bool) usize {
     var continued_count: usize = 0;
     {
         scheduler_state.thread_table.lock();
@@ -9525,6 +9861,8 @@ pub fn continuePrincipalThreads(principal: kernel.PrincipalId) usize {
         while (i < threadDirectory().contexts.len) : (i += 1) {
             const ctx = threadContextLocked(i) orelse continue;
             if (!ctx.allocated or ctx.owner_process != principal or !ctx.stopped) continue;
+            if (exec_only and !ctx.stopped_for_exec) continue;
+            ctx.stopped_for_exec = false;
             const ready = ctx.resume_after_stop;
             ctx.stopped = false;
             ctx.resume_after_stop = false;
@@ -9536,6 +9874,19 @@ pub fn continuePrincipalThreads(principal: kernel.PrincipalId) usize {
         }
     }
     return continued_count;
+}
+
+/// Called with K held after execImage proved every sibling quiescent.
+pub fn nextExecSibling(owner: kernel.PrincipalId, survivor: usize, start: usize) ?ThreadAllocation {
+    scheduler_state.thread_table.lock();
+    defer scheduler_state.thread_table.unlock();
+    var i = start;
+    while (i < threadDirectory().contexts.len) : (i += 1) {
+        const ctx = threadContextLocked(i) orelse continue;
+        if (ctx.allocated and ctx.owner_process == owner and i != survivor)
+            return .{ .index = i, .generation = ctx.generation };
+    }
+    return null;
 }
 
 pub fn releasePrincipalThreads(principal: kernel.PrincipalId) usize {
@@ -9589,22 +9940,65 @@ const TimerWork = struct {
     var retries: usize = 0;
 };
 
-pub fn wakeExpiredTimers(now_tick: u64) void {
-    if (!isBootstrapSchedulerCpu()) return;
-    var cursor: ?deadline_index.Key = null;
+pub const TimerDelivery = enum { complete, more_due, publish_failed };
+
+// BSP-only, IF=0. Only scalar comparisons survive T release; a freed or
+// reused node at this key is never dereferenced through the cursor.
+var timer_cursor: ?deadline_index.Key = null;
+
+pub fn wakeExpiredTimers(now_ns: u64) TimerDelivery {
+    if (!isBootstrapSchedulerCpu()) return .complete;
+    var cursor = timer_cursor;
+    const start = cursor;
+    var wrapped = false;
+    var processed: usize = 0;
+    var publish_failed = false;
+    var remaining = false;
     while (true) {
+        // Blocking T retains rank checking, including an interrupted K/AS
+        // window. Every T/S/R holder masks IRQs, so BSP cannot interrupt itself.
         scheduler_state.thread_table.lock();
         defer scheduler_state.thread_table.unlock();
         if (builtin.is_test) TimerWork.holds += 1;
-        const node = scheduler_state.thread_table.deadlines.dueAfter(now_tick, cursor) orelse break;
-        // Advance before attempting publication. Failure retains the deadline
-        // for the next tick without hiding other expired waits this tick.
+        const tree = &scheduler_state.thread_table.deadlines;
+        var candidate = tree.dueAfter(now_ns, cursor);
+        if (candidate == null and start != null and !wrapped) {
+            wrapped = true;
+            cursor = null;
+            candidate = tree.dueAfter(now_ns, null);
+        }
+        // One circular pass: after wrapping, stop at the original scalar
+        // boundary, whether its node still exists or has changed generation.
+        if (candidate == null or (wrapped and deadline_index.Key.less(start.?, candidate.?.key))) {
+            // A concurrent insertion behind the visited cursor must retain
+            // retry even if every selected publication succeeded.
+            remaining = if (tree.first) |first| first.key.deadline <= now_ns else false;
+            break;
+        }
+        const node = candidate.?;
+        if (processed == 64) {
+            remaining = true;
+            break;
+        }
+        // Failure retains D but must not hide later candidates in this batch.
+        // Never read a fresh/future now or drain unbounded work in one IRQ.
         cursor = node.key;
+        timer_cursor = node.key;
         const ctx: *ThreadContext = @alignCast(@fieldParentPtr("deadline_node", node));
-        std.debug.assert(ctx.allocated and ctx.id == node.key.id and ctx.generation == node.key.generation and ctx.wake_tick == node.key.deadline);
+        std.debug.assert(ctx.allocated and ctx.id == node.key.id and ctx.generation == node.key.generation and ctx.wake_deadline_ns == node.key.deadline);
         if (builtin.is_test) TimerWork.visits += 1;
-        wakeIfTimerExpiredLocked(ctx.id, now_tick);
+        processed += 1;
+        wakeIfTimerExpiredLocked(ctx.id, now_ns);
+        publish_failed = publish_failed or (ctx.deadline_node.linked and ctx.wake_deadline_ns <= now_ns);
     }
+    if (!remaining and !publish_failed) timer_cursor = null;
+    // Strictly increasing keys, at most one wrap, and a persistent cursor
+    // prevent any fixed failing prefix from monopolizing successive budgets.
+    // For n stable due nodes each is visited within ceil(n/64)+1 passes;
+    // insertions before the cursor are reached on wrap, without pointer pins.
+    // 50us is a target only: earlier K/tick IRQs can revisit the same failures.
+    @import("clockevent.zig").finishThreadDelivery(now_ns, remaining or publish_failed);
+    return if (publish_failed) .publish_failed else if (remaining) .more_due else .complete;
 }
 
 pub fn retryPendingThreadMaintenance() void {
@@ -9633,11 +10027,11 @@ pub fn blockCurrentThread(
     wait_mailbox: bool,
     wait_uninterruptible: bool,
     wait_token: u64,
-    timeout_ticks: u64,
+    deadline: WaitDeadline,
     resume_rax: u64,
     before_block: ?BeforeCurrentThreadLeaveCallback,
 ) bool {
-    return blockCurrentThreadPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, timeout_ticks, resume_rax, before_block, null);
+    return blockCurrentThreadPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, deadline, resume_rax, before_block, null);
 }
 
 pub fn blockCurrentThreadPreferred(
@@ -9645,14 +10039,14 @@ pub fn blockCurrentThreadPreferred(
     wait_mailbox: bool,
     wait_uninterruptible: bool,
     wait_token: u64,
-    timeout_ticks: u64,
+    deadline: WaitDeadline,
     resume_rax: u64,
     before_block: ?BeforeCurrentThreadLeaveCallback,
     preferred: ?kernel.ThreadWakeTarget,
 ) bool {
     if (!isBootstrapSchedulerCpu()) {
         // AP user threads must leave the CPU for a real blocking receive.
-        return parkApThreadForBlockPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, timeout_ticks, resume_rax, before_block, preferred);
+        return parkApThreadForBlockPreferred(frame, wait_mailbox, wait_uninterruptible, wait_token, deadline, resume_rax, before_block, preferred);
     }
     const ipc_start = ipc_metric.timestamp();
     const ipc_direction = ipc_metric.syscallDirection(frame.rax);
@@ -9681,7 +10075,7 @@ pub fn blockCurrentThreadPreferred(
                 ctx.wait_ipc_words = null;
             }
             ctx.active_wait_token = 0;
-            setWakeTickLocked(ctx, 0);
+            setWakeDeadlineLocked(ctx, no_deadline);
             ctx.wait_completion_publish_pending = false;
             ctx.wait_completion_rax = 0;
             scheduler_state.thread_table.unlock();
@@ -9726,11 +10120,11 @@ pub fn blockCurrentThreadPreferred(
     ctx.wait_completion_claimed = false;
     ctx.wait_completion_publish_pending = false;
     ctx.wait_completion_rax = 0;
-    setWakeTickLocked(ctx, wakeTickAfterTicks(timeout_ticks));
+    setWakeDeadlineLocked(ctx, deadline.encoded());
     ctx.wait_uninterruptible = wait_uninterruptible;
     commitThreadBlockedLocked(ctx);
     setThreadHotCr3(current_thread, ctx.cr3);
-    setThreadHotWaitState(current_thread, wait_mailbox, ctx.wake_tick, false);
+    setThreadHotWaitState(current_thread, wait_mailbox, ctx.wake_deadline_ns, false);
     setThreadHotCompletionClaimed(current_thread, false);
     verifiedBlockThread(current_thread);
     if (builtin.is_test) {
@@ -9956,16 +10350,16 @@ test "uninterruptible wait real BSP AP admission matrix and wait attribute lifet
                     const token = if (kind == 5) 0 else reserveCurrentWaitToken(1).?;
                     var frame = std.mem.zeroes(TrapFrame);
                     const admitted = if (path == 0)
-                        blockCurrentThread(&frame, kind != 5, uninterruptible, token, 10, 5, null)
+                        blockCurrentThread(&frame, kind != 5, uninterruptible, token, waitDeadlineAfterTicks(10), 5, null)
                     else
-                        parkApThreadForBlock(&frame, kind != 5, uninterruptible, token, 10, 5, null);
+                        parkApThreadForBlock(&frame, kind != 5, uninterruptible, token, waitDeadlineAfterTicks(10), 5, null);
                     const expected = uninterruptible or pending != 1;
                     try std.testing.expectEqual(expected, admitted);
                     try std.testing.expectEqual(expected, WaitAdmissionTest.stopped_at_block);
                     try std.testing.expectEqual(!expected, ctx.ready);
                     try std.testing.expectEqual(expected and uninterruptible, ctx.wait_uninterruptible);
                     if (admitted) {
-                        wakeIfTimerExpired(4, wakeTickAfterTicks(10));
+                        wakeIfTimerExpired(4, waitDeadlineAfterTicks(10).encoded());
                         try std.testing.expect(ctx.ready and !ctx.wait_uninterruptible);
                         try std.testing.expectEqual(@as(u64, 5), ctx.frame.rax);
                     }
@@ -10034,7 +10428,7 @@ test "uninterruptible wait signal defers U wait but interrupts ordinary wait and
         ctx.signal_delivery_ready = true;
         const token = reserveCurrentWaitToken(1).?;
         var frame = std.mem.zeroes(TrapFrame);
-        try std.testing.expect(blockCurrentThread(&frame, true, uninterruptible, token, 10, 5, null));
+        try std.testing.expect(blockCurrentThread(&frame, true, uninterruptible, token, waitDeadlineAfterTicks(10), 5, null));
         const state = try std.testing.allocator.create(kernel.KernelState);
         defer std.testing.allocator.destroy(state);
         scheduler_state.thread_table.lock();
@@ -10055,7 +10449,7 @@ test "uninterruptible wait signal defers U wait but interrupts ordinary wait and
         setTestCurrentThread(&scheduler_state.cpus[0], 4);
         scheduler_state.cpus[0].is_idle = false;
         const again = reserveCurrentWaitToken(1).?;
-        try std.testing.expect(!blockCurrentThread(&frame, true, false, again, 0, 2, null));
+        try std.testing.expect(!blockCurrentThread(&frame, true, false, again, .forever, 2, null));
         try std.testing.expect(ctx.ready and ctx.active_wait_token == 0);
     }
 }
@@ -10075,7 +10469,7 @@ test "uninterruptible wait STOP CONT completion and teardown ignore uninterrupti
         const ctx = &initial_thread_contexts[4];
         const token = reserveCurrentWaitToken(1).?;
         var frame = std.mem.zeroes(TrapFrame);
-        try std.testing.expect(blockCurrentThread(&frame, true, true, token, 0, 2, null));
+        try std.testing.expect(blockCurrentThread(&frame, true, true, token, .forever, 2, null));
         if (teardown) {
             try std.testing.expect(releaseThreadGeneration(4, 1, default_process_principal));
             try std.testing.expect(!ctx.allocated and !ctx.wait_uninterruptible);
@@ -10117,10 +10511,10 @@ pub fn testUninterruptibleWaitFrontendMatrix() !void {
             @as(*u64, @ptrFromInt(address)).* = value;
             return true;
         }
-        fn block(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, ticks: u64, result: u64, callback: ?BeforeCurrentThreadLeaveCallback) bool {
+        fn block(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, deadline: WaitDeadline, result: u64, callback: ?BeforeCurrentThreadLeaveCallback) bool {
             block_calls += 1;
             const unlocks = @atomicLoad(u64, &WaitAdmissionTest.unlocks, .monotonic);
-            const admitted = if (ap) parkApThreadForBlock(frame, mailbox, uninterruptible, token, ticks, result, callback) else blockCurrentThread(frame, mailbox, uninterruptible, token, ticks, result, callback);
+            const admitted = if (ap) parkApThreadForBlock(frame, mailbox, uninterruptible, token, deadline, result, callback) else blockCurrentThread(frame, mailbox, uninterruptible, token, deadline, result, callback);
             // A dropped/reacquired T admits a sender between pending check and
             // block even if no sender happens to win this particular host run.
             bad_lock_interval = @atomicLoad(u64, &WaitAdmissionTest.unlocks, .monotonic) != unlocks + 1;
@@ -10152,6 +10546,8 @@ pub fn testUninterruptibleWaitFrontendMatrix() !void {
                     // Each row owns fresh heap storage; no live owner is reset.
                     const state = try std.testing.allocator.create(kernel.KernelState);
                     defer std.testing.allocator.destroy(state);
+                    runtime.WaitTestSupport.reset();
+                    initializeStaticStorage();
                     try state.initFromDetectedRegionsInPlace(1);
                     defer {
                         detachPrincipalIpcBindings(default_process_principal);
@@ -10241,7 +10637,7 @@ pub fn testUninterruptibleWaitFrontendMatrix() !void {
                                 try std.testing.expectEqual(if (kind == 1) @as(u64, 1) else sc.syscall_ok, ctx.frame.rax);
                                 if (kind == 0) try std.testing.expectEqual(@as(u64, 11), initial_thread_contexts[4].frame.r10);
                             }
-                        } else wakeIfTimerExpired(4, wakeTickAfterTicks(10));
+                        } else wakeIfTimerExpired(4, waitDeadlineAfterTicks(10).encoded());
                         try std.testing.expect(ctx.ready and !ctx.wait_uninterruptible);
                     }
                 }
@@ -10523,28 +10919,34 @@ test "deadline indexed expiry scales with due work and allocates nothing" {
             const ctx = threadContextLocked(i).?;
             ctx.allocated = true;
             ctx.stopped = true;
-            setWakeTickLocked(ctx, 1000);
+            setWakeDeadlineLocked(ctx, 1000 * 1_000_000);
             syncHotStateFromContext(i);
         }
         scheduler_state.thread_table.unlock();
         const allocations = backend.calls;
         const tree = &scheduler_state.thread_table.deadlines;
-        for ([_]usize{ 0, 1, 64, 128 }) |k| {
+        for ([_]usize{ 0, 1, 64, 65, 128 }) |k| {
             scheduler_state.thread_table.lock();
             for (initialThreadCapacity..capacity) |i| {
                 const ctx = threadContextLocked(i).?;
                 ctx.resume_after_stop = false;
-                setWakeTickLocked(ctx, if (i - initialThreadCapacity < k) 10 else 1000);
+                setWakeDeadlineLocked(ctx, if (i - initialThreadCapacity < k) 10 * 1_000_000 else 1000 * 1_000_000);
             }
             scheduler_state.thread_table.unlock();
             tree.comparisons = 0;
             TimerWork.visits = 0;
             TimerWork.holds = 0;
             const all_holds = WaitAdmissionTest.unlocks;
-            wakeExpiredTimers(10);
+            const delivered = wakeExpiredTimers(10 * 1_000_000);
+            try std.testing.expectEqual(if (k > 64) TimerDelivery.more_due else .complete, delivered);
+            try std.testing.expectEqual(@min(k, 64), TimerWork.visits);
+            try std.testing.expectEqual(if (k > 64) @as(u64, 10_050_000) else 0, @import("clockevent.zig").testThreadRetry());
+            if (k > 64) try std.testing.expectEqual(TimerDelivery.complete, wakeExpiredTimers(10 * 1_000_000));
+            try std.testing.expectEqual(@as(u64, 0), @import("clockevent.zig").testThreadRetry());
+            const passes: usize = if (k > 64) 2 else 1;
             try std.testing.expectEqual(k, TimerWork.visits);
-            try std.testing.expectEqual(k + 1, TimerWork.holds);
-            try std.testing.expectEqual(@as(u64, k + 1), WaitAdmissionTest.unlocks - all_holds);
+            try std.testing.expectEqual(k + passes, TimerWork.holds);
+            try std.testing.expectEqual(@as(u64, k + passes), WaitAdmissionTest.unlocks - all_holds);
             try std.testing.expectEqual(n - k, tree.count);
             try std.testing.expect(tree.comparisons <= (k + 1) * 2 * (std.math.log2_int(usize, n) + 1));
             if (k == 0) try std.testing.expectEqual(@as(usize, 0), tree.comparisons);
@@ -10552,12 +10954,12 @@ test "deadline indexed expiry scales with due work and allocates nothing" {
             try tree.validate();
             for (initialThreadCapacity..initialThreadCapacity + k) |i| {
                 const ctx = threadContextLocked(i).?;
-                try std.testing.expect(ctx.resume_after_stop and !ctx.ready and ctx.wake_tick == 0);
+                try std.testing.expect(ctx.resume_after_stop and !ctx.ready and ctx.wake_deadline_ns == no_deadline);
             }
         }
         try std.testing.expectEqual(allocations, backend.calls);
         scheduler_state.thread_table.lock();
-        for (initialThreadCapacity..capacity) |i| setWakeTickLocked(threadContextLocked(i).?, 0);
+        for (initialThreadCapacity..capacity) |i| setWakeDeadlineLocked(threadContextLocked(i).?, no_deadline);
         scheduler_state.thread_table.unlock();
         try tree.validate();
         try std.testing.expectEqual(@as(usize, 0), tree.count);
@@ -10606,37 +11008,37 @@ test "deadline failed publication retains expiry without starving equal deadline
         const ctx = &initial_thread_contexts[i];
         ctx.* = .{ .id = @intCast(i), .generation = 17, .allocated = true, .scheduler_entity = &initial_scheduler_entities[i], .cpu_affinity = testAffinity(1), .wait_mailbox = true, .active_wait_token = 11 };
         try std.testing.expect(verifiedAddThread(i, 17, false));
-        setWakeTickLocked(ctx, 10);
+        setWakeDeadlineLocked(ctx, 10 * 1_000_000);
         syncHotStateFromContext(i);
     }
     // One invalid affinity fails only its wake; later equal deadlines succeed.
     initial_thread_contexts[4].cpu_affinity = testAffinity(0);
     TimerWork.visits = 0;
-    wakeExpiredTimers(10);
+    _ = wakeExpiredTimers(10 * 1_000_000);
     try std.testing.expectEqual(@as(usize, 3), TimerWork.visits);
     try std.testing.expectEqual(@as(usize, 1), scheduler_state.thread_table.deadlines.count);
     try std.testing.expect(initial_thread_contexts[5].ready and initial_thread_contexts[6].ready);
-    try std.testing.expectEqual(@as(u64, 10), initial_thread_contexts[4].wake_tick);
+    try std.testing.expectEqual(@as(u64, 10 * 1_000_000), initial_thread_contexts[4].wake_deadline_ns);
     try std.testing.expectEqual(@as(u64, 11), initial_thread_contexts[4].active_wait_token);
     initial_thread_contexts[4].cpu_affinity = testAffinity(1);
-    wakeExpiredTimers(11);
+    _ = wakeExpiredTimers(11 * 1_000_000);
     try std.testing.expect(initial_thread_contexts[4].ready);
     try std.testing.expectEqual(@as(usize, 0), scheduler_state.thread_table.deadlines.count);
-    wakeExpiredTimers(12);
+    _ = wakeExpiredTimers(12 * 1_000_000);
     try std.testing.expectEqual(@as(usize, 3), scheduler_state.cpus[0].runqueue.count);
     for (4..7) |i| try std.testing.expect(releaseThread(i));
     scheduler_state.thread_table.lock();
     const ctx = &initial_thread_contexts[4];
     try std.testing.expect(initializeThreadContextLocked(4, default_process_principal, 0x2000, std.mem.zeroes(TrapFrame), false));
     try std.testing.expect(verifiedAddThreadLocked(4, ctx.generation, false));
-    setWakeTickLocked(ctx, 100);
-    setWakeTickLocked(ctx, 200);
+    setWakeDeadlineLocked(ctx, 100 * 1_000_000);
+    setWakeDeadlineLocked(ctx, 200 * 1_000_000);
     scheduler_state.thread_table.unlock();
-    wakeExpiredTimers(100);
-    try std.testing.expect(!ctx.ready and ctx.wake_tick == 200);
+    _ = wakeExpiredTimers(100 * 1_000_000);
+    try std.testing.expect(!ctx.ready and ctx.wake_deadline_ns == 200 * 1_000_000);
     try std.testing.expectEqual(@as(usize, 1), scheduler_state.thread_table.deadlines.count);
     try std.testing.expect(releaseThread(4));
-    wakeExpiredTimers(200);
+    _ = wakeExpiredTimers(200 * 1_000_000);
     try std.testing.expectEqual(@as(usize, 0), scheduler_state.thread_table.deadlines.count);
 }
 
@@ -10655,7 +11057,7 @@ test "deadline claimed completion retries only published pending set and release
         const ctx = &initial_thread_contexts[i];
         ctx.* = .{ .id = @intCast(i), .generation = 17, .allocated = true, .owner_process = default_process_principal, .scheduler_entity = &initial_scheduler_entities[i], .cpu_affinity = testAffinity(1), .wait_mailbox = true, .active_wait_token = 11 };
         try std.testing.expect(verifiedAddThread(i, 17, false));
-        setWakeTickLocked(ctx, 10);
+        setWakeDeadlineLocked(ctx, 10 * 1_000_000);
         syncHotStateFromContext(i);
         try std.testing.expectEqual(.claimed, claimWaitTokenCompletion(i, 17, default_process_principal, 11));
         if (i == 7) continue; // Cleanup not yet complete: never retry this one.
@@ -10802,10 +11204,10 @@ test "thread storage IPC call timeout rollback and reply claim preserve ownershi
     try std.testing.expect(bindIpcImplicit(4, 17, owner, &incoming));
     ctx.frame.rdx = 1;
     scheduler_state.thread_table.lock();
-    setWakeTickLocked(ctx, 10);
+    setWakeDeadlineLocked(ctx, 10 * 1_000_000);
     scheduler_state.thread_table.unlock();
     scheduler_state.cpus[0].enabled = false;
-    wakeIfTimerExpired(4, 10);
+    wakeIfTimerExpired(4, 10 * 1_000_000);
     try std.testing.expect(!ctx.ready and ctx.wait_mailbox);
     try std.testing.expectEqual(@as(u64, 11), ctx.active_wait_token);
     try std.testing.expectEqual(.bound, outgoing.state);
@@ -10813,7 +11215,7 @@ test "thread storage IPC call timeout rollback and reply claim preserve ownershi
     scheduler_state.cpus[0].enabled = true;
     try std.testing.expectEqual(.claimed, claimWaitTokenCompletion(4, 17, owner, 11));
     try std.testing.expectEqual(.stale, claimWaitTokenCompletion(4, 17, owner, 11));
-    wakeIfTimerExpired(4, 11);
+    wakeIfTimerExpired(4, 11 * 1_000_000);
     try std.testing.expectEqual(.bound, outgoing.state);
     try std.testing.expect(detachIpcOutgoing(4, 17, owner, &outgoing));
     try std.testing.expectEqual(.published, publishClaimedWaitCompletion(4, 17, owner, 11, 0));
@@ -10874,10 +11276,10 @@ test "thread storage IPC call timeout and signal cancel outgoing without losing 
         ctx.frame.rdx = 1;
         if (scenario < 2) {
             scheduler_state.thread_table.lock();
-            setWakeTickLocked(ctx, 10);
+            setWakeDeadlineLocked(ctx, 10 * 1_000_000);
             ctx.stopped = scenario == 1;
             scheduler_state.thread_table.unlock();
-            wakeIfTimerExpired(4, 10);
+            wakeIfTimerExpired(4, 10 * 1_000_000);
             try std.testing.expect(ctx.ready == (scenario == 0));
             try std.testing.expect(ctx.resume_after_stop == (scenario == 1));
         } else {
@@ -10932,12 +11334,12 @@ const IpcCallFrontendFixture = struct {
         @as(*u64, @ptrFromInt(address)).* = value;
         return true;
     }
-    fn block(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, ticks: u64, result: u64, callback: ?BeforeCurrentThreadLeaveCallback) bool {
-        return blockCurrentThread(frame, mailbox, uninterruptible, token, ticks, result, callback);
+    fn block(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, deadline: WaitDeadline, result: u64, callback: ?BeforeCurrentThreadLeaveCallback) bool {
+        return blockCurrentThread(frame, mailbox, uninterruptible, token, deadline, result, callback);
     }
-    fn blockPreferred(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, ticks: u64, result: u64, callback: ?BeforeCurrentThreadLeaveCallback, preferred: ?kernel.ThreadWakeTarget) bool {
+    fn blockPreferred(frame: *TrapFrame, mailbox: bool, uninterruptible: bool, token: u64, deadline: WaitDeadline, result: u64, callback: ?BeforeCurrentThreadLeaveCallback, preferred: ?kernel.ThreadWakeTarget) bool {
         preferred_target = preferred;
-        return blockCurrentThreadPreferred(frame, mailbox, uninterruptible, token, ticks, result, callback, preferred);
+        return blockCurrentThreadPreferred(frame, mailbox, uninterruptible, token, deadline, result, callback, preferred);
     }
     fn hooks() @TypeOf(.{ .free_list = &pages, .copy_user_bytes_from_va = copy, .copy_bytes_to_user_va = write, .read_user_u64 = read64, .write_user_u64 = write64, .block_current_thread_for_event = block, .block_current_thread_for_event_preferred = blockPreferred, .before_current_thread_leave = @as(?BeforeCurrentThreadLeaveCallback, null) }) {
         return .{ .free_list = &pages, .copy_user_bytes_from_va = copy, .copy_bytes_to_user_va = write, .read_user_u64 = read64, .write_user_u64 = write64, .block_current_thread_for_event = block, .block_current_thread_for_event_preferred = blockPreferred, .before_current_thread_leave = null };
@@ -11441,7 +11843,7 @@ test "thread storage IPC register completion before BSP and AP block preserves w
             try std.testing.expectEqual(.published, publishClaimedWaitCompletion(4, ctx.generation, ctx.owner_process, token, status));
             var frame = std.mem.zeroes(TrapFrame);
             frame.rdx = 1;
-            const completed = if (path == 0) blockCurrentThread(&frame, true, false, token, 0, 3, null) else parkApThreadForBlock(&frame, true, false, token, 0, 3, null);
+            const completed = if (path == 0) blockCurrentThread(&frame, true, false, token, .forever, 3, null) else parkApThreadForBlock(&frame, true, false, token, .forever, 3, null);
             try std.testing.expect(completed);
             try std.testing.expectEqual(status, frame.rax);
             try std.testing.expectEqual(@as(u64, if (status == 0) 3 else 0), frame.r15);
@@ -11472,8 +11874,8 @@ test "thread storage poll register completion before BSP AP and fast block" {
         try std.testing.expectEqual(.published, publishClaimedWaitCompletion(4, ctx.generation, ctx.owner_process, token, 1));
         var frame = std.mem.zeroes(TrapFrame);
         const completed = switch (path) {
-            0 => blockCurrentThread(&frame, true, false, token, 0, 3, null),
-            1 => parkApThreadForBlock(&frame, true, false, token, 0, 3, null),
+            0 => blockCurrentThread(&frame, true, false, token, .forever, 3, null),
+            1 => parkApThreadForBlock(&frame, true, false, token, .forever, 3, null),
             else => tryIpcCompletedWait(&frame, token),
         };
         try std.testing.expect(completed);
@@ -11974,7 +12376,7 @@ const IpcEevdfTest = struct {
         defer scheduler_state.thread_table.unlock();
         _ = saveCurrentThreadContextFromFrameLocked(ContextTransferTestRegisters, frame);
         commitThreadBlockedLocked(source);
-        setThreadHotWaitState(source.id, true, 0, false);
+        setThreadHotWaitState(source.id, true, no_deadline, false);
         verifiedBlockThread(source.id);
         try std.testing.expect(installNextLocalAfterBlockLocked(ContextTransferTestRegisters, 0, frame, null, null));
     }
@@ -12030,7 +12432,7 @@ const IpcEevdfTest = struct {
                 const state = &scheduler_state.cpus[0];
                 const expected = state.runqueue.bestEligible(state.runqueue.cachedPostBlockTime()).?;
                 const expected_id = expected.thread_index;
-                if (optimized and tryIpcDirectSwitch(&frame, false, token, 0, hint(peer_id), null)) {
+                if (optimized and tryIpcDirectSwitch(&frame, false, token, .forever, hint(peer_id), null)) {
                     result.direct += 1;
                     try std.testing.expectEqual(peer_id, expected_id);
                 } else {
@@ -12067,7 +12469,7 @@ test "thread storage IPC EEVDF preferred winner bypass with competitor and prese
     state.deferred_slice_ticks = 3;
     RuntimeAccountingTest.now_ns = 140;
     try std.testing.expectEqual(@as(usize, 5), state.runqueue.cachedPostBlockSelection().?.thread_index);
-    try std.testing.expect(tryIpcDirectSwitch(&frame, false, token, 0, IpcEevdfTest.hint(5), null));
+    try std.testing.expect(tryIpcDirectSwitch(&frame, false, token, .forever, IpcEevdfTest.hint(5), null));
     try std.testing.expectEqual(@as(usize, 5), currentThread());
     try std.testing.expectEqual(@as(i64, 40), initial_scheduler_entities[4].entity.service_ns);
     try std.testing.expectEqual(@as(u64, 2), state.tick_accum);
@@ -12092,10 +12494,10 @@ test "thread storage IPC EEVDF refusal preserves frame token tree and service" {
         try IpcEevdfTest.competitor();
         const token = reserveCurrentWaitToken(1).?;
         var hint = IpcEevdfTest.hint(5);
-        var timeout: u64 = 0;
+        var timeout: WaitDeadline = .forever;
         switch (scenario) {
             0 => hint = IpcEevdfTest.hint(6), // valid target, wrong winner
-            1 => timeout = 1,
+            1 => timeout = waitDeadlineAfterTicks(1),
             2 => {
                 initial_thread_contexts[4].signal_entry = 1;
                 initial_thread_contexts[4].signal_delivery_ready = true;
@@ -12166,7 +12568,7 @@ test "thread storage IPC scalar raced completion consumes once without switching
         // 2a tries direct admission before consuming a raced completion.
         // It must reject without changing the completed source or target.
         const peer = &initial_thread_contexts[5];
-        try std.testing.expect(!tryIpcDirectSwitch(&frame, false, token, 0, .{ .owner = peer.owner_process, .thread_index = peer.id, .thread_generation = peer.generation }, null));
+        try std.testing.expect(!tryIpcDirectSwitch(&frame, false, token, .forever, .{ .owner = peer.owner_process, .thread_index = peer.id, .thread_generation = peer.generation }, null));
         try std.testing.expect(!tryIpcCompletedWait(&frame, token + 1));
         try std.testing.expect(tryIpcCompletedWait(&frame, token));
         try std.testing.expectEqual(status, frame.rax);
@@ -12692,7 +13094,7 @@ test "IPC direct handoff preflight misses are read-only and commit preserves bin
             6 => target.ipc_receiving = null,
             7 => target.cr3 = 0,
             9, 10, 11 => target.cr3 = 0x2000,
-            12 => initial_thread_contexts[4].wake_tick = 123,
+            12 => initial_thread_contexts[4].wake_deadline_ns = 123 * 1_000_000,
             13 => initial_thread_contexts[4].retry_queue = 0,
             14 => target.deadline_node.linked = true,
             8 => RuntimeAccountingTest.now_ns = null,
@@ -12728,7 +13130,7 @@ test "IPC direct handoff preflight misses are read-only and commit preserves bin
             try std.testing.expectEqual(receive, resolved.list.receive_head.?);
             // Restore only fixture corruption before normal teardown.
             if (violation == 6) target.ipc_receiving = &receive.receive;
-            if (violation == 12) initial_thread_contexts[4].wake_tick = 0;
+            if (violation == 12) initial_thread_contexts[4].wake_deadline_ns = no_deadline;
             if (violation == 13) initial_thread_contexts[4].retry_queue = null;
             if (violation == 14) target.deadline_node.linked = false;
             continue;
@@ -13126,7 +13528,7 @@ test "native signal unregistered child can block with pending and cannot be inte
         ctx.pending_signal_mask = 1;
         const token = reserveCurrentWaitToken(1).?;
         var frame = std.mem.zeroes(TrapFrame);
-        try std.testing.expectEqual(!registered, blockCurrentThread(&frame, true, false, token, 0, 2, null));
+        try std.testing.expectEqual(!registered, blockCurrentThread(&frame, true, false, token, .forever, 2, null));
         try std.testing.expectEqual(@as(u64, 1), ctx.pending_signal_mask);
         if (!registered) {
             const state = try std.testing.allocator.create(kernel.KernelState);
@@ -13148,6 +13550,28 @@ const PiSchedulerTest = struct {
     var bad_memory = false;
     var cas_calls: usize = 0;
     pub const key: PiKey = .{ .principal = @intFromEnum(default_process_principal), .address = 0x8000, .backing_index = 4, .backing_generation = 1 };
+    pub fn preparePublicExec(current_owner: kernel.PrincipalId, staged_owner: kernel.PrincipalId) !void {
+        try std.testing.expect(releaseThreadGeneration(6, 17, default_process_principal));
+        try std.testing.expect(releaseThreadGeneration(7, 17, default_process_principal));
+        selectOwner(5, staged_owner);
+        scheduler_state.thread_table.lock();
+        try std.testing.expect(verifiedBlockThreadGeneration(5, 17));
+        initial_thread_contexts[5].ready = false;
+        syncHotStateFromContext(5);
+        scheduler_state.thread_table.unlock();
+        selectOwner(4, current_owner);
+        const picked = verifiedPickThreadForCpu(0).?;
+        try std.testing.expectEqual(@as(usize, 4), picked.thread_index);
+        const cpu = &scheduler_state.cpus[0];
+        cpu.enabled = true;
+        cpu.is_idle = false;
+        initial_thread_contexts[4].cr3 = 0x1000;
+        initial_thread_contexts[5].frame.rip = 0x500000;
+        initial_thread_contexts[5].frame.rsp = 0x600000;
+        initial_thread_contexts[5].frame.cs = 0x23;
+        initial_thread_contexts[5].frame.ss = 0x1b;
+        installCurrentContextLocked(cpu, 4, &initial_thread_contexts[4]);
+    }
     pub fn cas(proc: kernel.PrincipalId, address: u64, expected: u32, desired: u32) ?u32 {
         std.debug.assert(proc == default_process_principal and address == key.address);
         cas_calls += 1;
@@ -13190,6 +13614,31 @@ const PiSchedulerTest = struct {
         setTestCurrentThread(&scheduler_state.cpus[0], i);
         return futexPiOperation(default_process_principal, key, op, word, cas);
     }
+    pub fn blockNormal(i: usize, deadline: u64) void {
+        block(i, deadline) catch unreachable;
+    }
+    pub fn clearSignals(i: usize) void {
+        scheduler_state.thread_table.lock();
+        initial_thread_contexts[i].pending_signal_mask = 0;
+        scheduler_state.thread_table.unlock();
+    }
+    pub fn publicationFailure(i: usize, fail: bool) void {
+        scheduler_state.thread_table.lock();
+        if (fail) {
+            std.debug.assert(verifiedBlockThreadGeneration(i, initial_thread_contexts[i].generation));
+            initial_thread_contexts[i].ready = false;
+            syncHotStateFromContext(i);
+        }
+        scheduler_state.cpus[0].enabled = !fail;
+        scheduler_state.thread_table.unlock();
+    }
+    pub fn selectOwner(i: usize, owner: kernel.PrincipalId) void {
+        scheduler_state.thread_table.lock();
+        initial_thread_contexts[i].owner_process = owner;
+        syncHotStateFromContext(i);
+        setTestCurrentThread(&scheduler_state.cpus[0], i);
+        scheduler_state.thread_table.unlock();
+    }
     pub fn queue(i: usize) !u64 {
         var result = operation(i, .lock);
         if (result == .need_storage) {
@@ -13206,7 +13655,7 @@ const PiSchedulerTest = struct {
         try std.testing.expect(verifiedBlockThreadGeneration(i, ctx.generation));
         ctx.ready = false;
         ctx.frame.rax = @intFromEnum(PiResult.timed_out);
-        setWakeTickLocked(ctx, deadline);
+        setWakeDeadlineLocked(ctx, deadline);
         syncHotStateFromContext(i);
     }
 };
@@ -13277,8 +13726,10 @@ test "PI scheduler generic cancellation timeout and signal remove queues under T
             setTestCurrentThread(&scheduler_state.cpus[0], 5);
             cancelCurrentWaitToken(17, token);
         } else {
-            try fixture.block(5, 10);
-            if (kind == 1) wakeExpiredTimers(10) else {
+            try fixture.block(5, 10 * 1_000_000);
+            if (kind == 1) {
+                _ = wakeExpiredTimers(10 * 1_000_000);
+            } else {
                 const state = try std.testing.allocator.create(kernel.KernelState);
                 defer std.testing.allocator.destroy(state);
                 state.* = .{};
@@ -13302,8 +13753,8 @@ test "PI scheduler owner retirement completes queues before generation reuse" {
     const fixture = PiSchedulerTest;
     _ = try fixture.queue(5);
     _ = try fixture.queue(6);
-    try fixture.block(5, 20);
-    try fixture.block(6, 20);
+    try fixture.block(5, 20 * 1_000_000);
+    try fixture.block(6, 20 * 1_000_000);
     setTestCurrentThread(&scheduler_state.cpus[0], 7);
     const previous_generation = initial_thread_contexts[4].generation;
     try std.testing.expect(releaseThreadGeneration(4, previous_generation, default_process_principal));
@@ -13415,6 +13866,15 @@ pub const PlainWakeTestSupport = if (builtin.is_test) struct {
         initial_thread_hot_states[4..7].* = saved_hot;
         initializeStaticStorage();
     }
+    pub fn transfer(frame: *TrapFrame, request: WakeWaitTransfer) ?bool {
+        scheduler_state.thread_table.lock();
+        defer scheduler_state.thread_table.unlock();
+        WakeWaitTestInstaller.failure = 0;
+        return tryWakeWaitTransferLocked(ContextTransferTestRegisters, WakeWaitTestInstaller.install, frame, request);
+    }
+    pub fn transferCalls() usize { return WakeWaitTestInstaller.calls; }
+    pub fn resetTransferCalls() void { WakeWaitTestInstaller.calls = 0; }
+    pub fn savedCommitment() u64 { return initial_thread_contexts[4].frame.rdx; }
     pub fn secondPeer() !void {
         initial_thread_contexts[6] = initial_thread_contexts[5];
         initial_thread_contexts[6].id = 6;
@@ -14163,4 +14623,473 @@ test "wake preemption fast cross domain overflow rejects before completion mutat
         try std.testing.expectEqual(@as(usize, 0), FusedWakeTestInstaller.calls);
         try std.testing.expectEqual(@as(usize, 0), WakeWaitTestInstaller.calls);
     }
+}
+
+test "resource accounting snapshots preserve checkpoints across CPUs and retired threads" {
+    const rows = try TestCpuRows.init(2);
+    defer rows.deinit();
+    initializeStaticStorage();
+    scheduler_state.cpu_count = 2;
+    defer RuntimeAccountingTest.now_ns = null;
+    var process: @import("resource_accounting.zig").Process = .{};
+    var first: scheduler_runqueue.Node = .{ .ownership = .running, .process_accounting = &process };
+    var second: scheduler_runqueue.Node = .{ .ownership = .running, .process_accounting = &process };
+    process.retain();
+    process.retain();
+    defer first.releaseAccounting();
+    defer second.releaseAccounting();
+    for (scheduler_state.cpus, 0..) |*cpu, i| {
+        cpu.enabled = true;
+        cpu.current_entity = if (i == 0) &first else &second;
+        cpu.runtime_accounting.start(100);
+    }
+    const cpu0 = &scheduler_state.cpus[0];
+    const cpu1 = &scheduler_state.cpus[1];
+    RuntimeAccountingTest.now_ns = 150;
+    commitRuntime(cpu0, &first, cpu0.runtime_accounting.prepare(150, 0));
+    try std.testing.expectEqual(@as(u64, 50), process.read());
+    RuntimeAccountingTest.now_ns = 200;
+    try std.testing.expectEqual(@as(?u64, 100), cpuExecutionNs(0));
+    try std.testing.expectEqual(@as(?u64, 100), cpuExecutionNs(1));
+    try std.testing.expectEqual(@as(?u64, 200), processExecutionNs(&process));
+    initial_thread_contexts[0].allocated = true;
+    initial_thread_contexts[0].scheduler_entity = &first;
+    cpu0.current_thread = 0;
+    RuntimeAccountingTest.now_ns = null;
+    try std.testing.expectEqual(@as(?u64, 50), selfExecutionNs(false));
+    try std.testing.expectEqual(@as(?u64, 50), selfExecutionNs(true));
+    try std.testing.expectEqual(@as(?u64, 50), cpuExecutionNs(0));
+    try std.testing.expectEqual(@as(?u64, 0), cpuExecutionNs(1));
+    try std.testing.expectEqual(@as(?u64, 50), processExecutionNs(&process));
+    try std.testing.expectEqual(@as(?u64, 150), cpu0.runtime_accounting.checkpoint_ns);
+    try std.testing.expectEqual(@as(?u64, 100), cpu1.runtime_accounting.checkpoint_ns);
+    RuntimeAccountingTest.now_ns = 200;
+    try std.testing.expectEqual(@as(?u64, 100), cpuExecutionNs(0));
+    try std.testing.expectEqual(@as(?u64, 200), processExecutionNs(&process));
+    try std.testing.expectEqual(@as(?u64, 150), cpu0.runtime_accounting.checkpoint_ns);
+    try std.testing.expectEqual(@as(u64, 50), process.read());
+    commitRuntime(cpu1, &second, cpu1.runtime_accounting.prepare(200, 0));
+    commitRuntime(cpu0, &first, cpu0.runtime_accounting.prepare(200, 0));
+    cpu0.current_entity = null;
+    cpu0.runtime_accounting.end();
+    first.releaseAccounting();
+    first.reset(0, 2);
+    try std.testing.expectEqual(@as(u64, 0), first.runtime_total_ns);
+    try std.testing.expectEqual(@as(?u64, 200), processExecutionNs(&process));
+    try std.testing.expectEqual(@as(usize, 1), process.borrowers.load(.acquire));
+    try std.testing.expectEqual(@as(?u64, null), cpuExecutionNs(2));
+    cpu1.current_entity = null;
+    cpu1.runtime_accounting.end();
+    second.releaseAccounting();
+    process.assertUnborrowed();
+    try std.testing.expectEqual(@as(u64, 200), process.read());
+}
+
+// Actual entry paths must preserve sub-ms durations and sentinel meanings;
+// testing the converter alone would miss quantization reintroduced by a caller.
+pub fn testK2aNanosleep() !void {
+    const runtime = @import("syscall/runtime.zig").WaitTestSupport;
+    const sc = @import("syscall/numbers.zig");
+    const saved = initial_thread_contexts[4..6].*;
+    defer {
+        WaitAdmissionTest.stop_after_block = false;
+        RuntimeAccountingTest.now_ns = null;
+        initial_thread_contexts[4..6].* = saved;
+        initializeStaticStorage();
+    }
+    for ([_]u64{ 0, 1, 50, 50_000, 999_999, 1_000_000_000 }) |duration| {
+        try initializeDirectBlockTest(false);
+        WaitAdmissionTest.stop_after_block = true;
+        RuntimeAccountingTest.now_ns = 4_999_999;
+        var req = [_]u64{ 0, duration };
+        var frame = std.mem.zeroes(TrapFrame);
+        frame.rdi = @intFromPtr(&req);
+        const result = runtime.sleep(IpcCallFrontendFixture.hooks(), default_process_principal, &frame);
+        const ctx = &initial_thread_contexts[4];
+        if (duration == 0) {
+            try std.testing.expectEqual(sc.syscall_ok, result);
+            try std.testing.expect(ctx.ready and ctx.wake_deadline_ns == no_deadline);
+        } else if (duration >= 1_000_000_000) {
+            try std.testing.expectEqual(sc.syscall_err_invalid, result);
+            try std.testing.expect(ctx.ready);
+        } else {
+            const expected = 4_999_999 + duration;
+            try std.testing.expectEqual(expected, ctx.wake_deadline_ns);
+            _ = wakeExpiredTimers(expected - 1);
+            try std.testing.expect(!ctx.ready);
+            _ = wakeExpiredTimers(expected);
+            try std.testing.expect(ctx.ready);
+        }
+    }
+    try initializeDirectBlockTest(false);
+    var huge = [_]u64{ no_deadline, 0 };
+    var frame = std.mem.zeroes(TrapFrame);
+    frame.rdi = @intFromPtr(&huge);
+    try std.testing.expectEqual(sc.syscall_err_invalid, runtime.sleep(IpcCallFrontendFixture.hooks(), default_process_principal, &frame));
+}
+
+pub fn testK2aExpiry() !void {
+    const saved = initial_thread_contexts[4..6].*;
+    defer {
+        WaitAdmissionTest.stop_after_block = false;
+        RuntimeAccountingTest.now_ns = null;
+        initial_thread_contexts[4..6].* = saved;
+        initializeStaticStorage();
+    }
+    for ([_]u64{ 4_000_000, 4_000_001, 4_999_999 }) |start| {
+        for ([_]u64{ 1, 5, 16, no_deadline - 1, 1 << 60 }) |ticks| {
+            try initializeDirectBlockTest(false);
+            WaitAdmissionTest.stop_after_block = true;
+            RuntimeAccountingTest.now_ns = start;
+            const deadline = waitDeadlineAfterTicks(ticks);
+            const expected = if (ticks > 16) no_deadline - 1 else start + ticks * 1_000_000;
+            var frame = std.mem.zeroes(TrapFrame);
+            try std.testing.expect(blockCurrentThread(&frame, false, false, 0, deadline, 0, null));
+            try std.testing.expectEqual(expected, initial_thread_contexts[4].wake_deadline_ns);
+            try std.testing.expect(initial_thread_contexts[4].deadline_node.linked);
+            _ = wakeExpiredTimers(expected - 1);
+            try std.testing.expect(!initial_thread_contexts[4].ready);
+            _ = wakeExpiredTimers(expected);
+            try std.testing.expect(initial_thread_contexts[4].ready);
+        }
+    }
+    try initializeDirectBlockTest(false);
+    WaitAdmissionTest.stop_after_block = true;
+    RuntimeAccountingTest.now_ns = 1000;
+    var frame = std.mem.zeroes(TrapFrame);
+    try std.testing.expect(blockCurrentThread(&frame, false, false, 0, .{ .at = 1 }, 0, null));
+    try std.testing.expect(!initial_thread_contexts[4].ready and initial_thread_contexts[4].deadline_node.linked);
+    _ = wakeExpiredTimers(1000);
+    try std.testing.expect(initial_thread_contexts[4].ready);
+}
+
+pub fn testK2aSentinels() !void {
+    const runtime = @import("syscall/runtime.zig").WaitTestSupport;
+    const fd = @import("syscall/fd.zig").WaitTestSupport;
+    const ipc = @import("syscall/native_ipc.zig").WaitTestSupport;
+    const saved = initial_thread_contexts[4..6].*;
+    defer {
+        WaitAdmissionTest.stop_after_block = false;
+        RuntimeAccountingTest.now_ns = null;
+        runtime.reset();
+        initial_thread_contexts[4..6].* = saved;
+        initializeStaticStorage();
+    }
+    const storage = try std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), kernel.runtimeStorageBytes());
+    defer std.testing.allocator.free(storage);
+    try std.testing.expect(kernel.initRuntimeStorage(storage));
+    for (0..5) |kind| {
+        for ([_]u64{ 0, 5, no_deadline }) |timeout| {
+            const state = try std.testing.allocator.create(kernel.KernelState);
+            defer std.testing.allocator.destroy(state);
+            // Retire the previous fixture before a fresh state can discard
+            // VMO generations. Resetting a new state cannot drain global F/PI.
+            runtime.reset();
+            initializeStaticStorage();
+            try state.initFromDetectedRegionsInPlace(1);
+            try initializeDirectBlockTest(false);
+            runtime.reset();
+            RuntimeAccountingTest.now_ns = 4_999_999;
+            WaitAdmissionTest.stop_after_block = true;
+            const pair = try state.createIpcChannelPairFds(default_process_principal, .{ .send = true, .recv = true, .wait = true, .poll = true, .close = true }, .{}, 16);
+            defer {
+                detachPrincipalIpcBindings(default_process_principal);
+                state.drainIpcCancellations(&IpcCallFrontendFixture.pages);
+            }
+            var word: u32 = 0;
+            var other: u32 = 0;
+            var poll = [_]u64{ pair.a, 1, 0, 0 };
+            var frame = std.mem.zeroes(TrapFrame);
+            frame.rdx = timeout;
+            const h = IpcCallFrontendFixture.hooks();
+            _ = switch (kind) {
+                0 => blk: {
+                    frame.rdi = @intFromPtr(&word);
+                    break :blk runtime.wait(h, default_process_principal, &frame);
+                },
+                1 => blk: {
+                    frame.rdi = @intFromPtr(&other);
+                    frame.rsi = @intFromPtr(&word);
+                    frame.r8 = timeout;
+                    break :blk runtime.wakeWait(h, default_process_principal, &frame);
+                },
+                2 => blk: {
+                    frame.rdi = @intFromPtr(&poll);
+                    frame.rsi = 1;
+                    break :blk fd.wait(h, state, default_process_principal, &frame);
+                },
+                3 => blk: {
+                    frame.rdi = pair.a;
+                    break :blk ipc.recv(h, state, default_process_principal, &frame);
+                },
+                else => blk: {
+                    frame.rdi = pair.a;
+                    frame.rsi = timeout;
+                    frame.rdx = 0;
+                    break :blk ipc.notify(h, state, default_process_principal, &frame);
+                },
+            };
+            const ctx = &initial_thread_contexts[4];
+            const probe = kind >= 2 and timeout == 0;
+            try std.testing.expectEqual(probe, ctx.ready);
+            const expected = if (probe or (kind < 2 and timeout == 0) or (kind >= 2 and timeout == no_deadline)) no_deadline else if (timeout == no_deadline) no_deadline - 1 else 9_999_999;
+            try std.testing.expectEqual(expected, ctx.wake_deadline_ns);
+            try std.testing.expectEqual(expected != no_deadline, ctx.deadline_node.linked);
+            if (kind < 2) {
+                // Successful park may return the dispatch frame of a different
+                // thread. The real keyed wake must still reach the parked token.
+                const addr = @intFromPtr(&word);
+                try std.testing.expectEqual(@as(u64, 1), runtime.wake(default_process_principal, addr, 1));
+                try std.testing.expect(ctx.ready and !ctx.deadline_node.linked);
+                try std.testing.expectEqual(@as(u64, 0), runtime.wake(default_process_principal, addr, 1));
+            }
+        }
+    }
+}
+
+pub fn testK2aPublication() !void {
+    const ce = @import("clockevent.zig");
+    const saved = initial_thread_contexts[4..6].*;
+    defer {
+        initial_thread_contexts[4..6].* = saved;
+        initializeStaticStorage();
+    }
+    initializeStaticStorage();
+    const base = ce.testThreadNotifications();
+    const ctx = &initial_thread_contexts[4];
+    ctx.* = .{ .id = 4, .allocated = true, .generation = 17, .stopped = true };
+    for ([_]u64{ 400, 500, 300, no_deadline, no_deadline, 600 }) |deadline| {
+        scheduler_state.thread_table.lock();
+        setWakeDeadlineLocked(ctx, deadline);
+        scheduler_state.thread_table.unlock();
+        try std.testing.expectEqual(if (deadline == no_deadline) @as(u64, 0) else deadline, ce.publishedThreadDeadline());
+    }
+    try std.testing.expectEqual(base + 3, ce.testThreadNotifications());
+    // Readiness reconciliation (STOP/CONT uses the same hot-state boundary).
+    scheduler_state.thread_table.lock();
+    ctx.ready = true;
+    reconcileDeadlineLocked(ctx);
+    scheduler_state.thread_table.unlock();
+    try std.testing.expectEqual(@as(u64, 0), ce.publishedThreadDeadline());
+    scheduler_state.thread_table.lock();
+    ctx.ready = false;
+    reconcileDeadlineLocked(ctx);
+    scheduler_state.thread_table.unlock();
+    try std.testing.expectEqual(@as(u64, 600), ce.publishedThreadDeadline());
+    // Claim retires the wait before any cleanup/copyout, including cancellation.
+    scheduler_state.thread_table.lock();
+    ctx.wait_mailbox = true;
+    ctx.active_wait_token = 11;
+    try std.testing.expectEqual(.claimed, claimWaitTokenCompletionLocked(4, 17, ctx.owner_process, 11));
+    scheduler_state.thread_table.unlock();
+    try std.testing.expectEqual(@as(u64, 0), ce.publishedThreadDeadline());
+    try std.testing.expectEqual(.published, publishClaimedWaitCompletion(4, 17, ctx.owner_process, 11, 0));
+    const Race = struct {
+        var cancel = false;
+        fn laterPublisher() void {
+            std.debug.assert(scheduler_state.thread_table.lock_state.value == 0);
+            scheduler_state.thread_table.lock();
+            setWakeDeadlineLocked(&initial_thread_contexts[4], if (cancel) no_deadline else 900);
+            scheduler_state.thread_table.unlock();
+        }
+    };
+    // Execute a real second unlock between the first publisher's release and
+    // notification. Later publication/cancellation must not erase its edge.
+    for ([_]bool{ false, true }) |cancel| {
+        scheduler_state.thread_table.lock();
+        setWakeDeadlineLocked(ctx, no_deadline);
+        scheduler_state.thread_table.unlock();
+        const notifications = ce.testThreadNotifications();
+        scheduler_state.thread_table.lock();
+        setWakeDeadlineLocked(ctx, 100);
+        Race.cancel = cancel;
+        ThreadTableState.test_after_release = Race.laterPublisher;
+        scheduler_state.thread_table.unlock();
+        try std.testing.expectEqual(if (cancel) @as(u64, 0) else 900, ce.publishedThreadDeadline());
+        try std.testing.expectEqual(notifications + 1, ce.testThreadNotifications());
+    }
+    const InsertEarlier = struct {
+        fn insert() void {
+            scheduler_state.thread_table.lock();
+            const other = &initial_thread_contexts[5];
+            other.* = .{ .id = 5, .allocated = true, .generation = 17, .stopped = true };
+            setWakeDeadlineLocked(other, 50);
+            scheduler_state.thread_table.unlock();
+        }
+    };
+    scheduler_state.thread_table.lock();
+    setWakeDeadlineLocked(ctx, 100);
+    scheduler_state.thread_table.unlock();
+    ThreadTableState.test_after_release = InsertEarlier.insert;
+    try std.testing.expectEqual(TimerDelivery.more_due, wakeExpiredTimers(100));
+    try std.testing.expectEqual(@as(u64, 50_100), ce.testThreadRetry());
+    try std.testing.expectEqual(TimerDelivery.complete, wakeExpiredTimers(100));
+    try std.testing.expectEqual(@as(u64, 0), ce.testThreadRetry());
+}
+
+pub fn testK2aSubMs() !void {
+    const saved = initial_thread_contexts[4..6].*;
+    const old_tick = lapic_tick_count;
+    defer {
+        WaitAdmissionTest.stop_after_block = false;
+        RuntimeAccountingTest.now_ns = null;
+        initial_thread_contexts[4..6].* = saved;
+        initializeStaticStorage();
+        lapic_tick_count = old_tick;
+    }
+    try initializeDirectBlockTest(false);
+    WaitAdmissionTest.stop_after_block = true;
+    RuntimeAccountingTest.now_ns = 4_000_000;
+    lapic_tick_count = 4;
+    var frame = std.mem.zeroes(TrapFrame);
+    try std.testing.expect(blockCurrentThread(&frame, false, false, 0, .{ .at = 4_999_999 }, 0, null));
+    const cpu = &scheduler_state.cpus[0];
+    const tick_accum = cpu.tick_accum;
+    const runtime = cpu.cumulative_runtime_ns;
+    const service = initial_scheduler_entities[4].entity.service_ns;
+    for (0..100) |i| _ = wakeExpiredTimers(4_000_000 + i * 1000);
+    try std.testing.expectEqual(@as(u64, 4), lapic_tick_count);
+    try std.testing.expectEqual(tick_accum, cpu.tick_accum);
+    try std.testing.expectEqual(runtime, cpu.cumulative_runtime_ns);
+    try std.testing.expectEqual(service, initial_scheduler_entities[4].entity.service_ns);
+    try std.testing.expect(!initial_thread_contexts[4].ready);
+    _ = wakeExpiredTimers(4_999_999);
+    try std.testing.expect(initial_thread_contexts[4].ready);
+    try std.testing.expectEqual(@as(u64, 4), lapic_tick_count);
+    // A ring-0 frame must retain the request for safe user return/idle dispatch.
+    @atomicStore(u8, &cpu.wake_reschedule, 1, .release);
+    frame.cs = 8;
+    frame.ss = 16;
+    try std.testing.expect(!consumeWakeReschedule(&frame));
+    try std.testing.expectEqual(@as(u8, 1), @atomicLoad(u8, &cpu.wake_reschedule, .acquire));
+}
+
+pub fn testK2aInterruptLocks() !void {
+    initializeStaticStorage();
+    // Exercise real blocking T in an interrupted K/AS diagnostic context.
+    if (comptime lock_diagnostics.enabled) {
+        inline for (.{ lock_diagnostics.order.Class.kernel_state, lock_diagnostics.order.Class.address_space }) |class| {
+            var outer: lock_diagnostics.Record = .{};
+            lock_diagnostics.beforeAcquire(&outer, .{ .class = class });
+            lock_diagnostics.acquired(&outer, .{ .class = class });
+            const irq = lock_diagnostics.enterInterrupt(false);
+            scheduler_state.thread_table.lock();
+            try std.testing.expectEqual(lock_diagnostics.order.Mode.blocking, scheduler_state.thread_table.lock_state.diagnostic_record.mode);
+            scheduler_state.thread_table.unlock();
+            irq.end();
+            lock_diagnostics.releasing(&outer);
+        }
+    }
+    // Negative ranks use the same diagnostic engine without panicking the run.
+    const order = lock_diagnostics.order;
+    var cpu: order.Cpu = .{};
+    var later: order.Record = .{};
+    var table: order.Record = .{};
+    var k: order.Record = .{};
+    try cpu.acquired(&later, .{ .class = .cpu_state });
+    const irq = try cpu.enterInterrupt();
+    try std.testing.expectError(error.ReverseOrder, cpu.beforeAcquire(&table, .{ .class = .thread_table }));
+    try cpu.leaveInterrupt(irq);
+    try cpu.releasing(&later);
+    try cpu.acquired(&table, .{ .class = .thread_table });
+    try std.testing.expectError(error.ReverseOrder, cpu.beforeAcquire(&k, .{ .class = .kernel_state }));
+    try cpu.releasing(&table);
+    try cpu.assertQuiescent();
+}
+
+test "PI scheduler timeout publication failure retains sub-ms retry through maintenance" {
+    try PiSchedulerTest.start();
+    defer PiSchedulerTest.end();
+    const token = try PiSchedulerTest.queue(5);
+    try PiSchedulerTest.block(5, 10_000_000);
+    const ctx = &initial_thread_contexts[5];
+    ctx.cpu_affinity = testAffinity(0);
+    try std.testing.expectEqual(TimerDelivery.publish_failed, wakeExpiredTimers(10_000_000));
+    try std.testing.expect(ctx.wait_completion_claimed and ctx.wait_completion_publish_pending);
+    try std.testing.expectEqual(token, ctx.active_wait_token);
+    try std.testing.expect(ctx.pi_node.waiting_mutex == null);
+    try std.testing.expectEqual(@as(u64, 10_000_000), ctx.wake_deadline_ns);
+    try std.testing.expectEqual(@as(u64, 10_050_000), @import("clockevent.zig").testThreadRetry());
+    retryPendingThreadMaintenance();
+    try std.testing.expectEqual(@as(u64, 10_000_000), ctx.wake_deadline_ns);
+    try std.testing.expect(ctx.deadline_node.linked);
+    ctx.cpu_affinity = testAffinity(1);
+    try std.testing.expectEqual(TimerDelivery.complete, wakeExpiredTimers(10_050_000));
+    try std.testing.expect(ctx.ready and !ctx.wait_completion_claimed);
+    try std.testing.expectEqual(@as(u64, @intFromEnum(PiResult.timed_out)), ctx.frame.rax);
+    try std.testing.expectEqual(@as(u64, 0), @import("clockevent.zig").testThreadRetry());
+}
+
+test "deadline F2 persistent cursor crosses failures insertion reuse and wrap" {
+    for ([_]usize{ 64, 128 }) |failures| {
+        var backend: owned_storage.TestAllocator = .{};
+        defer backend.deinit();
+        initializeStaticStorage();
+        const capacity = initialThreadCapacity + failures + 2;
+        var tx = owned_storage.Transaction.init(&scheduler_state.thread_table.storage, backend.interface());
+        const draft = try ThreadGrowth.reserve(&tx, capacity, initialThreadCapacity);
+        defer {
+            @memset(scheduler_state.cpus, .{});
+            scheduler_state.thread_table.lock();
+            scheduler_state.thread_table.deadlines = .{};
+            scheduler_state.thread_table.unlock();
+            scheduler_state.thread_table.storage.retireAll() catch unreachable;
+            scheduler_state.thread_table.storage.reclaimRetiredAfterBorrowExclusion() catch unreachable;
+            scheduler_state.thread_table = .{};
+            initializeStaticStorage();
+        }
+        scheduler_state.cpus[0].is_idle = true;
+        setTestCurrentThread(&scheduler_state.cpus[0], idleThreadMarker);
+        scheduler_state.thread_table.lock();
+        try std.testing.expect(publishThreadGrowthLocked(&tx, draft, capacity, initialThreadCapacity));
+        for (initialThreadCapacity..capacity) |i| {
+            try std.testing.expect(initializeThreadContextLocked(i, default_process_principal, 0x2000, std.mem.zeroes(TrapFrame), false));
+            try std.testing.expect(verifiedAddThreadLocked(i, 1, false));
+            const ctx = draft.directory.contexts[i];
+            ctx.cpu_affinity = testAffinity(if (i == capacity - 2) 1 else 0);
+            ctx.wait_mailbox = true;
+            ctx.active_wait_token = 11;
+            setWakeDeadlineLocked(ctx, if (i == capacity - 1) 1000 else 100);
+            syncHotStateFromContext(i);
+        }
+        scheduler_state.thread_table.unlock();
+        const healthy = draft.directory.contexts[capacity - 2];
+        for (0..failures / 64 + 1) |pass| {
+            TimerWork.visits = 0;
+            _ = wakeExpiredTimers(100);
+            try std.testing.expect(TimerWork.visits <= 64);
+            if (pass == 0) {
+                try std.testing.expect(!healthy.ready);
+                const key = timer_cursor.?;
+                scheduler_state.thread_table.lock();
+                try std.testing.expect(releaseThreadLocked(key.id));
+                try std.testing.expect(initializeThreadContextLocked(key.id, default_process_principal, 0x2000, std.mem.zeroes(TrapFrame), false));
+                const reused = draft.directory.contexts[key.id];
+                try std.testing.expect(reused.generation != key.generation);
+                try std.testing.expect(verifiedAddThreadLocked(key.id, reused.generation, false));
+                reused.cpu_affinity = testAffinity(1);
+                reused.wait_mailbox = true;
+                reused.active_wait_token = 12;
+                setWakeDeadlineLocked(reused, 50);
+                scheduler_state.thread_table.unlock();
+            }
+            // Continuous insertion/movement before the retained cursor may
+            // not restart the failing prefix and starve the healthy tail.
+            scheduler_state.thread_table.lock();
+            setWakeDeadlineLocked(draft.directory.contexts[capacity - 1], 49 - pass);
+            scheduler_state.thread_table.unlock();
+        }
+        try std.testing.expect(healthy.ready);
+        for (0..failures / 64 + 1) |_| _ = wakeExpiredTimers(100);
+        try std.testing.expect(draft.directory.contexts[initialThreadCapacity + 63].ready);
+        try scheduler_state.thread_table.deadlines.validate();
+    }
+}
+
+// Read-only shutdown/reset assertion. The coordinator has stopped admission
+// and released T; no callback into F and no PI algorithm change is permitted.
+fn piEmptyForVmoReset() bool {
+    if (pi_records.live != 0) return false;
+    for (pi_manager.buckets) |bucket| if (bucket != null) return false;
+    return true;
 }

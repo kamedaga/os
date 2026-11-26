@@ -2388,6 +2388,75 @@ fn expectTimerWaiterCount(s: *const KernelState, expected: usize) !void {
     try std.testing.expectEqual(actual, markedCount(&s.task_fd_waiters, 1));
 }
 
+test "event wake owners across sole reference and shared descriptors" {
+    var fixture = try physicalFixture();
+    defer fixture.deinit();
+    defer kernel.resetDmaRetentionForTest();
+    var s: KernelState = undefined;
+    try initFdState(&s);
+    var owners: [2]PrincipalId = undefined;
+    const rights = fdRights(.{ .read = true, .write = true, .wait = true, .poll = true, .close = true, .transfer = true, .dup = true });
+    const fd = try s.createEventFd(p0, 0, .{}, rights, 16);
+    try std.testing.expectEqual(@as(usize, 0), try s.eventWakeOwnersForFd(p0, fd, owners[0..0]));
+    try std.testing.expectEqualSlices(PrincipalId, &.{p0}, owners[0..try s.eventWakeOwnersForFd(p0, fd, &owners)]);
+    try s.cloneFdTableForFork(p0, p1);
+    try std.testing.expectEqualSlices(PrincipalId, &.{ p0, p1 }, owners[0..try s.eventWakeOwnersForFd(p0, fd, &owners)]);
+    try s.closeFd(p1, fd);
+    const writer = try s.dupFd(p0, fd, 16, fdRights(.{ .write = true, .close = true }), .{});
+    const remote = try s.transferFd(p0, p1, fd, 16, fdRights(.{ .read = true, .poll = true, .close = true }), .{}, .move);
+    try std.testing.expectEqualSlices(PrincipalId, &.{p1}, owners[0..try s.eventWakeOwnersForFd(p0, writer, &owners)]);
+    try s.closeFd(p0, writer);
+    try std.testing.expectEqualSlices(PrincipalId, &.{p1}, owners[0..try s.eventWakeOwnersForFd(p1, remote, &owners)]);
+    for ([_]kernel.FdRights{
+        fdRights(.{ .read = true, .wait = true, .close = true }),
+        fdRights(.{ .write = true, .close = true }),
+        fdRights(.{ .read = true, .close = true }),
+    }) |subset| {
+        const one = try s.createEventFd(p0, 0, .{}, subset, 16);
+        const count = try s.eventWakeOwnersForFd(p0, one, &owners);
+        try std.testing.expectEqual(@as(usize, @intFromBool(subset.wait)), count);
+        if (count == 1) try std.testing.expectEqual(p0, owners[0]);
+        try s.closeFd(p0, one);
+    }
+}
+
+test "event wake owners revalidate two weak FD locations" {
+    var fixture = try physicalFixture();
+    defer fixture.deinit();
+    defer kernel.resetDmaRetentionForTest();
+    var s: KernelState = undefined;
+    try initFdState(&s);
+    var owners: [2]PrincipalId = undefined;
+    const rights = fdRights(.{ .read = true, .write = true, .wait = true, .close = true, .transfer = true, .dup = true });
+    const fd = try s.createEventFd(p0, 0, .{}, rights, 16);
+    const object = s.fdEntryConst(p0, fd).?.object;
+    const alias = try s.dupFd(p0, fd, 16, fdRights(.{ .write = true, .close = true }), .{});
+    for (0..2) |_| {
+        try std.testing.expectEqualSlices(PrincipalId, &.{p0}, owners[0..try s.eventWakeOwnersForFd(p0, alias, &owners)]);
+    }
+    try s.closeFd(p0, alias);
+    const other = try s.createEventFd(p0, 0, .{}, rights, alias);
+    try std.testing.expectEqual(alias, other);
+    try s.retainKernelObject(object);
+    try std.testing.expectEqualSlices(PrincipalId, &.{p0}, owners[0..try s.eventWakeOwnersForFd(p0, fd, &owners)]);
+    s.releaseKernelObject(object);
+    try s.cloneFdTableForFork(p0, p1);
+    for (0..2) |_| {
+        try std.testing.expectEqualSlices(PrincipalId, &.{p0}, owners[0..try s.eventWakeOwnersForFd(p1, fd, owners[0..1])]);
+        try std.testing.expectEqualSlices(PrincipalId, &.{ p0, p1 }, owners[0..try s.eventWakeOwnersForFd(p1, fd, &owners)]);
+    }
+    const other_object = s.fdEntryConst(p0, other).?.object;
+    _ = try s.eventWakeOwnersForFd(p1, other, &owners);
+    // Model two object indices mapping to one bucket: populated coordinates
+    // still name live FDs, but now identify another object.
+    s.event_fd_hints[object.index % s.event_fd_hints.len] = s.event_fd_hints[other_object.index % s.event_fd_hints.len];
+    try s.closeFd(p1, other);
+    try s.closeFd(p0, other);
+    const recycled = try s.createEventFd(p0, 0, .{}, rights, other);
+    try std.testing.expectEqual(other, recycled);
+    try std.testing.expectEqualSlices(PrincipalId, &.{ p0, p1 }, owners[0..try s.eventWakeOwnersForFd(p0, fd, &owners)]);
+}
+
 test "timer waiter count preserves duplicates mixed fds deadlines and exact cleanup" {
     var physical_fixture = try physicalFixture();
     defer physical_fixture.deinit();
@@ -4373,7 +4442,11 @@ test "native VMO slot explicitly budgets its failed-return destination" {
     // Measured alias head plus the two independently maintained admission
     // counters are part of the shared-discard storage budget.
     const shared_discard_metadata = @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).vma_alias_head)) + 2 * @sizeOf(u32);
-    try std.testing.expect(@sizeOf(kernel.NativeVmoSlot) <= shared_discard_metadata + 64 + @sizeOf(*FreePageList) + 8 + @sizeOf(u64) + @sizeOf(kernel.BackingStore) + @sizeOf(*kernel.BackingStore) + @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).references)) + @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).parent_edge)) + pager_metadata + 8);
+    // S2 adds a distinct owning edge and immutable scalar binding. Budget
+    // their actual field sizes, not padding or an unbounded allowance.
+    const logical_binding_metadata = @sizeOf(kernel.types.NativeVmoRef) + @sizeOf(u64) +
+        @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).anchor_edge));
+    try std.testing.expect(@sizeOf(kernel.NativeVmoSlot) <= logical_binding_metadata + shared_discard_metadata + 64 + @sizeOf(*FreePageList) + 8 + @sizeOf(u64) + @sizeOf(kernel.BackingStore) + @sizeOf(*kernel.BackingStore) + @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).references)) + @sizeOf(@TypeOf(@as(kernel.NativeVmoSlot, .{}).parent_edge)) + pager_metadata + 8);
 }
 
 test "RAM lifetime ticket prevalidates canonical owner before infallible publication update" {
@@ -5328,6 +5401,13 @@ test "native placement continues past former one GiB arena and fork cursors are 
         _ = try s.createAnonymousVmaWithPages(p0, address, bytes, .{}, .{}, .{ .private = true, .anonymous = true, .noreserve = true }, &free_list);
     }
     const cursor = s.getVmaTable(p0).?.next_user_map_va;
+    // Placement may seek directly into the ordered VMA index. A hint that
+    // starts inside an earlier interval must still observe its full extent.
+    try std.testing.expect(try s.userMapRangeIsFree(p0, start - 4096, 4096));
+    try std.testing.expect(!try s.userMapRangeIsFree(p0, start - 4096, 8192));
+    try std.testing.expect(!try s.userMapRangeIsFree(p0, start + 8 * bytes, 4096));
+    try std.testing.expect(!try s.userMapRangeIsFree(p0, cursor - 4096, 8192));
+    try std.testing.expect(try s.userMapRangeIsFree(p0, cursor, 4096));
     try s.cloneVmaTableForFork(p0, p1);
     try std.testing.expectEqual(cursor, s.getVmaTable(p1).?.next_user_map_va);
     try std.testing.expectEqual(cursor, try s.findFreeUserMapVa(p1, 4096));
@@ -9919,7 +9999,9 @@ test "VMA address index storage footprint" {
         cow_page_offset: u32 = 0,
     };
     const Ref = @typeInfo(@typeInfo(@FieldType(kernel.VmaEntry, "references")).optional.child).pointer.child;
-    try std.testing.expectEqual(@sizeOf(Before), @sizeOf(kernel.VmaEntry));
+    // G2 adds one internal baseline bit; auto-layout rounds the entry from
+    // 64 to 72 bytes. Publication still fits 32 entries per block.
+    try std.testing.expectEqual(@sizeOf(Before) + 8, @sizeOf(kernel.VmaEntry));
     try std.testing.expectEqual(@as(usize, 32), @FieldType(kernel.VmaTable, "entries").block_slots);
     // Embedded pin links add 48 bytes per reference node (two per pair).
     // At the measured 432 bytes (including the separate alias link), the
@@ -10143,7 +10225,11 @@ const VmaCutOracle = struct {
                 if (v) |n| try self.value(n);
             },
             .@"struct" => inline for (std.meta.fields(T)) |field| {
-                if (comptime !std.mem.eql(u8, field.name, "references") and !std.mem.eql(u8, field.name, "active_position")) try self.value(@field(v, field.name));
+                // Keep the pre-G2 golden schema, but reject any accidental
+                // baseline on this legacy-only operation stream explicitly.
+                if (comptime std.mem.eql(u8, field.name, "private_zero_base")) {
+                    try std.testing.expect(!@field(v, field.name));
+                } else if (comptime !std.mem.eql(u8, field.name, "references") and !std.mem.eql(u8, field.name, "active_position")) try self.value(@field(v, field.name));
             },
             else => @compileError("nonsemantic oracle value: " ++ @typeName(T)),
         }
@@ -10368,8 +10454,9 @@ test "VMA cut legacy oracle randomized operations and shared COW fixed remap for
     const semantic_hex = std.fmt.bytesToHex(semantic_digest, .lower);
     std.debug.print("VMA_SEMANTIC_ORACLE words={} sha256={s}\n", .{ oracle.semantic.words.items.len, semantic_hex });
     oracle.semantic.words.deinit(std.testing.allocator);
-    try std.Io.Dir.cwd().createDirPath(std.testing.io, "../.artifacts/kernel-vma-cut-oracle");
-    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = "../.artifacts/kernel-vma-cut-oracle/snapshots.bin", .data = data });
+    const oracle_dir = @import("state_test_options").artifact_dir;
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, oracle_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = oracle_dir ++ "/snapshots.bin", .data = data });
     // Canonical membership stream is also compared byte-for-byte against
     // the original clone algorithm by mc-k1/oracle-reference.py.
     // Slot-order stream. Regenerated when VMA slot selection moved from the
@@ -11316,4 +11403,22 @@ fn installPageViewFixture(state: *KernelState, view: kernel.NativeVmoRef, offset
         try state.installNativeVmoPageViewPages(view, offset + first, indices[0..n], free_list);
         first += n;
     }
+}
+
+test "resource accounting terminal process capability survives principal reuse" {
+    var backing = try physicalFixture();
+    defer backing.deinit();
+    var state: KernelState = undefined;
+    try initFdState(&state);
+    defer state.deinitPools();
+    const fd=try state.createProcessFd(p0,.{.principal_raw=@intFromEnum(p1)},.{.inspect=true,.close=true},.{},16);
+    const account=state.processCpuAccounting(p1).?;
+    account.retain();account.charge(123456);account.release();
+    try std.testing.expect(state.markProcessExited(p1));
+    state.markProcessObjectsExited(p1,.exited,0);
+    const view=state.fdPayloadWithRightsConst(p0,fd,.{.inspect=true}).?;
+    try std.testing.expectEqual(@as(u64,123456),view.payload.process.cpu_time_ns);
+    try std.testing.expect(state.ensureProcessDescriptor(p1,"reused"));
+    try std.testing.expectEqual(@as(u64,0),state.processCpuAccounting(p1).?.read());
+    try std.testing.expectEqual(@as(u64,123456),view.payload.process.cpu_time_ns);
 }

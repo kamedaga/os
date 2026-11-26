@@ -122,6 +122,10 @@ endif()
 pachaos_native_executable(termd
   SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/vt_backend.c"
+    "${REPO_ROOT}/userland/gpud/launch_native.c"
+    "${REPO_ROOT}/userland/gpud/process_native.c"
+    "${REPO_ROOT}/userland/gpud/arch/x86_64/launch_image.c"
     ${KOBOX_RUNTIME_SOURCES}
     "${REPO_ROOT}/userland/libfiled_client/src/client.c"
     "${REPO_ROOT}/kobox2/protocol/src/filesystem.c"

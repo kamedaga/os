@@ -58,6 +58,26 @@ int pacha_fd_close(pacha_fd_t fd)
     if(!--object->refs) { free(object->bytes);object->bytes=NULL; }
     return 0;
 }
+/* PROCESS_MAP with the kernel's argument rules (prepareProcessMapRequest):
+ * a status, not ENOMEM, is what a caller sees when it breaks one of them. */
+struct single_map { pacha_fd_t vmo; uint64_t va, size, prot, offset, flags; };
+static struct single_map single_maps[8];
+static unsigned single_map_count;
+long pacha_process_map_flags(pacha_fd_t process,pacha_fd_t vmo,uint64_t va,
+    uint64_t size,uint64_t prot,uint64_t offset,uint64_t flags)
+{
+    assert(process==60 && single_map_count<8);
+    const uint64_t known=PACHA_PROCESS_MAP_PRIVATE|PACHA_PROCESS_MAP_SHARED|
+        PACHA_PROCESS_MAP_ANONYMOUS|PACHA_PROCESS_MAP_PKEY_MASK;
+    if(flags&~known) return PACHA_SYSCALL_ERR_INVALID;
+    if((flags&PACHA_PROCESS_MAP_PRIVATE) && (flags&PACHA_PROCESS_MAP_SHARED))
+        return PACHA_SYSCALL_ERR_INVALID;
+    if((va&4095) || (offset&4095) || !size) return PACHA_SYSCALL_ERR_INVALID;
+    if((flags&PACHA_PROCESS_MAP_ANONYMOUS) &&
+        (!(flags&PACHA_PROCESS_MAP_PRIVATE) || vmo || offset)) return PACHA_SYSCALL_ERR_INVALID;
+    single_maps[single_map_count++]=(struct single_map){vmo,va,size,prot,offset,flags};
+    return (long)va;
+}
 static uint64_t required_rights(uint64_t prot)
 {
     uint64_t rights=PACHA_FD_RIGHT_INSPECT|PACHA_FD_RIGHT_CLOSE;
@@ -74,7 +94,8 @@ int pacha_process_map_batch(pacha_fd_t process,const struct pacha_process_map_ba
     uint64_t previous=0;
     for(uint64_t i=0;i<count;++i) {
         const struct pacha_process_map_batch_entry *entry=&entries[i];
-        assert(entry->vmo_fd<next_fd && entry->flags==PACHA_PROCESS_MAP_PRIVATE);
+        assert(entry->vmo_fd<next_fd &&
+            (entry->flags&~PACHA_PROCESS_MAP_PKEY_MASK)==PACHA_PROCESS_MAP_PRIVATE);
         const struct test_fd *fd=&descriptors[entry->vmo_fd];
         assert(fd->object && entry->vmo_offset<=fd->object->size &&
             entry->size<=fd->object->size-entry->vmo_offset);
@@ -101,6 +122,18 @@ int lpr_patch_scan_syscalls_resolved(unsigned char *bytes,uint64_t size,
 {
     (void)bytes;(void)size;(void)start;(void)ambiguous;(void)context;(void)out;
     assert(0);return -1;
+}
+/* refuse_guest_wrpkru's scanner: records each executable run it is given. */
+static int wrpkru_status;
+static unsigned wrpkru_calls;
+static uint64_t wrpkru_bytes;
+int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
+{
+    assert(bytes && rewritten);
+    ++wrpkru_calls;
+    wrpkru_bytes += size;
+    *rewritten = 0;
+    return wrpkru_status;
 }
 static void assert_drained(void)
 {
@@ -143,7 +176,7 @@ int main(int argc,char **argv)
     lpr_exec_pending_map_batch_t batch;
     lpr_exec_loaded_t loaded;
     lpr_exec_pending_map_batch_init(&batch);
-    assert(!prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,1,&batch,&loaded));
+    assert(!prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,0,1,0,&batch,&loaded));
     assert(batch.count>=3 && loaded.base==LPR_IMAGE_RUNTIME_BASE_VA);
     assert(batch.entries[0].target_va==LPR_IMAGE_RUNTIME_BASE_VA);
     assert(batch.entries[0].prot==PACHA_PROT_READ);
@@ -153,16 +186,45 @@ int main(int argc,char **argv)
         writable+=!!(batch.entries[i].prot&PACHA_PROT_WRITE);
     }
     assert(executable && writable);
+    for(uint64_t i=0;i<batch.count;++i)
+        assert(batch.entries[i].flags==PACHA_PROCESS_MAP_PRIVATE);
+    assert(loaded.end>loaded.base && !(loaded.end&4095));
     assert(!lpr_exec_pending_map_batch_commit(60,&batch) && mapped_entries>=3);
     assert_drained();
+    /* An isolated runtime carries its key on every segment, at the window. */
+    assert(!prepare_image(&image,LPR_ISOLATION_WINDOW_BASE,0,0,1,LPR_ISOLATION_PKEY,&batch,&loaded));
+    assert(batch.entries[0].target_va==LPR_ISOLATION_WINDOW_BASE);
+    for(uint64_t i=0;i<batch.count;++i)
+        assert(batch.entries[i].flags==(PACHA_PROCESS_MAP_PRIVATE|
+            ((uint64_t)LPR_ISOLATION_PKEY<<PACHA_PROCESS_MAP_PKEY_SHIFT)));
+    assert(!lpr_exec_pending_map_batch_commit(60,&batch));
+    assert_drained();
+    /* An isolated process's guest image is scanned over its executable runs
+     * only (the synthetic image has one RX page), never otherwise. */
+    assert(wrpkru_calls==0);
+    assert(!prepare_image(&image,LPR_IMAGE_MAIN_DYN_BASE_VA,0,1,0,0,&batch,&loaded));
+    assert(wrpkru_calls==1 && (argc==2 || wrpkru_bytes==0x1000));
+    assert(!lpr_exec_pending_map_batch_commit(60,&batch));
+    assert_drained();
+    wrpkru_status=1;
+    assert(prepare_image(&image,LPR_IMAGE_MAIN_DYN_BASE_VA,0,1,0,0,&batch,&loaded)==-13);
+    lpr_exec_pending_map_batch_discard(&batch);assert_drained();
+    wrpkru_status=-1;
+    assert(prepare_image(&image,LPR_IMAGE_MAIN_DYN_BASE_VA,0,1,0,0,&batch,&loaded)==-12);
+    lpr_exec_pending_map_batch_discard(&batch);assert_drained();
+    wrpkru_status=0;wrpkru_calls=0;
+    assert(!prepare_image(&image,LPR_IMAGE_MAIN_DYN_BASE_VA,0,0,0,0,&batch,&loaded));
+    assert(wrpkru_calls==0);
+    assert(!lpr_exec_pending_map_batch_commit(60,&batch));
+    assert_drained();
     /* Failed commits must close every explicit, attenuated queued reference. */
-    assert(!prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,1,&batch,&loaded));
+    assert(!prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,0,1,0,&batch,&loaded));
     mapping_failure=-1;
     assert(lpr_exec_pending_map_batch_commit(60,&batch)==-1);
     mapping_failure=0;assert_drained();
     /* A raw positive native status is not a usable fd or successful exec. */
     duplicate_failure=1;
-    assert(prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,1,&batch,&loaded)==-1);
+    assert(prepare_image(&image,LPR_IMAGE_RUNTIME_BASE_VA,0,0,1,0,&batch,&loaded)==-1);
     lpr_exec_pending_map_batch_discard(&batch);duplicate_failure=0;assert_drained();
     /* PROT_NONE references need cleanup rights but no extra mapping authority. */
     pacha_fd_t vmo=-1;unsigned char *mapped=NULL;
@@ -173,10 +235,37 @@ int main(int argc,char **argv)
         .flags=PACHA_PROCESS_MAP_PRIVATE};
     assert(pacha_process_map_batch(60,&rejected,1)==-1);
     assert(!pacha_fd_close(no_mapping));
-    assert(!append_map(&batch,vmo,0x40000000,4096,0,0));
+    assert(!append_map(&batch,vmo,0x40000000,4096,0,0,0));
     assert(descriptors[batch.entries[0].vmo_fd].rights==required_rights(0));
     assert(!pacha_munmap(mapped,4096) && !pacha_fd_close(vmo));
     assert(!lpr_exec_pending_map_batch_commit(60,&batch));assert_drained();
+    /* The isolation reserve is private anonymous PROT_NONE with the window's
+     * key only on the window part; nothing in it is a VMO offset. */
+    const uint64_t key_flags=(uint64_t)LPR_ISOLATION_PKEY<<PACHA_PROCESS_MAP_PKEY_SHIFT;
+    const uint64_t image_end=LPR_ISOLATION_WINDOW_BASE+0x123456;
+    assert(!lpr_exec_reserve_isolation_layout(60,image_end,LPR_ISOLATION_PKEY));
+    assert(single_map_count==4);
+    const uint64_t window_rest=lpr_exec_align_down(image_end+4095u);
+    const struct { uint64_t va,end,flags; } reserve[]={
+        {LPR_ISOLATION_LOW_RESERVE_VA,LPR_LOW_USER_MIN_VA,0},
+        {LPR_ISOLATION_GUEST_END,LPR_ISOLATION_WINDOW_BASE,0},
+        {window_rest,LPR_ISOLATION_WINDOW_END,key_flags},
+        {LPR_ISOLATION_WINDOW_END,LPR_ISOLATION_USER_TOP_VA,0}};
+    for(unsigned i=0;i<4;++i) {
+        const struct single_map *m=&single_maps[i];
+        assert(!m->vmo && m->va==reserve[i].va && m->size==reserve[i].end-reserve[i].va);
+        assert(!m->prot && !m->offset);
+        assert(m->flags==(PACHA_PROCESS_MAP_PRIVATE|PACHA_PROCESS_MAP_ANONYMOUS|reserve[i].flags));
+    }
+    /* The zpoline page is a shared RX VMO mapping at VA 0 with the key. */
+    single_map_count=0;
+    assert(!lpr_exec_install_low_layout(60,0x7e0000001000ull,LPR_ISOLATION_PKEY));
+    assert(single_map_count==1 && single_maps[0].vmo>=80 && single_maps[0].va==LPR_ZPOLINE_PAGE_VA);
+    assert(single_maps[0].prot==(PACHA_PROT_READ|PACHA_PROT_EXEC) && !single_maps[0].offset);
+    assert(single_maps[0].flags==(PACHA_PROCESS_MAP_SHARED|key_flags));
+    single_map_count=0;
+    assert(!lpr_exec_install_low_layout(60,0x7e0000001000ull,0));
+    assert(single_maps[0].flags==PACHA_PROCESS_MAP_SHARED);
     free(image.bytes);
     puts("filed actual LPR ELF private map rights / relocation / reference cleanup: PASS");
 }

@@ -37,6 +37,7 @@
 #define LPR_LINUX_SO_ERROR 4ull
 #define LPR_LINUX_SO_REUSEADDR 2ull
 #define LPR_LINUX_SO_KEEPALIVE 9ull
+#define LPR_LINUX_SO_PASSCRED 16ull
 #define LPR_LINUX_SO_SNDBUF 7ull
 #define LPR_LINUX_SO_RCVBUF 8ull
 #define LPR_LINUX_SO_SNDTIMEO 21ull
@@ -467,8 +468,9 @@ static void lpr_netd_page_slot_release(lpr_netd_page_slot_t *slot)
     if (slot == 0) return;
     lpr_netd_page_pool_lock();
     slot->busy = 0;
+    const int wake = lpr_state.netd_rpc.page_pool_waiters != 0;
     lpr_netd_page_pool_unlock();
-    lpr_netd_page_pool_wake();
+    if (wake) lpr_netd_page_pool_wake();
 }
 
 static lpr_netd_page_slot_t *lpr_netd_page_slot_owned(pacha_fd_t page_fd)
@@ -491,11 +493,13 @@ static pacha_fd_t lpr_netd_create_page(void **out_page)
     if (out_page == 0) return -LPR_LINUX_EINVAL;
 
     lpr_netd_page_slot_t *reserved = 0;
+    int registered_waiter = 0;
     for (;;) {
 #if defined(LPR_SYSCALL_PROFILE) && LPR_SYSCALL_PROFILE
         const uint64_t lock_start = pacha_trace_read_tsc();
 #endif
         lpr_netd_page_pool_lock();
+        if (registered_waiter) --lpr_state.netd_rpc.page_pool_waiters;
 #if defined(LPR_SYSCALL_PROFILE) && LPR_SYSCALL_PROFILE
         lpr_netd_profile_record(&lpr_netd_profile_lock, lock_start);
 #endif
@@ -524,6 +528,8 @@ static pacha_fd_t lpr_netd_create_page(void **out_page)
         }
         const uint32_t epoch = __atomic_load_n(
             &lpr_state.netd_rpc.page_pool_epoch, __ATOMIC_ACQUIRE);
+        registered_waiter = 1;
+        ++lpr_state.netd_rpc.page_pool_waiters;
         lpr_netd_page_pool_unlock();
         lpr_netd_page_pool_wait(epoch);
     }
@@ -603,6 +609,7 @@ void lpr_netd_page_pool_after_fork_child(void)
         }
         lpr_memset(slot, 0, sizeof(*slot));
     }
+    lpr_state.netd_rpc.page_pool_waiters = 0;
     __atomic_store_n(
         &lpr_state.netd_rpc.page_pool_epoch, 0u, __ATOMIC_RELEASE);
 }
@@ -1085,6 +1092,7 @@ int64_t lpr_linux_socket_close(uint64_t fd)
 int64_t lpr_socket_close_backend(void *state)
 {
     const lpr_socket_backend_t *socket = state;
+    if (socket->poll_watch >= 16) (void)lpr_close_native_fd_if_open(socket->poll_watch);
     if (socket->readiness_address) (void)lpr_pacha_syscall2(PACHAOS_SYSCALL_MUNMAP,
         socket->readiness_address, PACHA_READINESS_BYTES);
     const int transfer_lease =
@@ -1423,7 +1431,7 @@ int64_t lpr_linux_recvfrom(uint64_t fd, uint64_t buf, uint64_t len, uint64_t fla
     }
     if (lpr_socket_backend(fd)->domain == LPR_LINUX_AF_NETLINK) {
         const lpr_linux_iovec_t iov = {.base = buf, .len = len};
-        return lpr_netlink_receive(fd, &iov, 1, flags, src_addr, addrlen_raw, 0, wait_not_ready);
+        return lpr_netlink_receive(fd, &iov, 1, flags, src_addr, addrlen_raw, 0, 0, wait_not_ready);
     }
     if (len == 0) {
         return 0;
@@ -1645,15 +1653,21 @@ int64_t lpr_linux_recvmsg(uint64_t fd, uint64_t msg_raw, uint64_t flags, unsigne
     }
     const lpr_linux_iovec_t *iov = (const lpr_linux_iovec_t *)(uintptr_t)msg->msg_iov;
     if (lpr_socket_backend(fd)->domain == LPR_LINUX_AF_NETLINK) {
+        lpr_socket_backend_t *socket = lpr_socket_backend(fd);
+        const int passcred = __atomic_load_n(&socket->netlink_passcred, __ATOMIC_RELAXED);
+        if (passcred && msg->msg_controllen && !msg->msg_control) return -LPR_LINUX_EFAULT;
         uint32_t namelen = msg->msg_namelen;
         uint32_t output_flags = 0;
+        uint64_t origin = 0;
         const int64_t result = lpr_netlink_receive(fd, iov, msg->msg_iovlen,
             flags, msg->msg_name, msg->msg_name ? (uint64_t)(uintptr_t)&namelen : 0,
-            &output_flags, wait_not_ready);
+            &output_flags, &origin, wait_not_ready);
         if (result >= 0) {
             if (msg->msg_name) msg->msg_namelen = namelen;
+            /* Only NetD can attest the origin of a datagram. */
+            msg->msg_controllen = passcred && origin == NETD_NETLINK_RX_KERNEL ?
+                lpr_netlink_kernel_credentials(msg->msg_control, msg->msg_controllen, &output_flags) : 0;
             msg->msg_flags = output_flags;
-            msg->msg_controllen = 0;
         }
         return result;
     }
@@ -1793,6 +1807,27 @@ int64_t lpr_linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname, uint
     if (optval == 0 && optlen != 0) {
         return -LPR_LINUX_EFAULT;
     }
+    enum { SOL_NETLINK = 270, NETLINK_ADD_MEMBERSHIP = 1, NETLINK_DROP_MEMBERSHIP = 2 };
+    if (level == SOL_NETLINK && (optname == NETLINK_ADD_MEMBERSHIP ||
+        optname == NETLINK_DROP_MEMBERSHIP)) {
+        if (lpr_socket_backend(fd)->domain != LPR_LINUX_AF_NETLINK)
+            return -LPR_LINUX_ENOPROTOOPT;
+        if (optlen < sizeof(uint32_t)) return -LPR_LINUX_EINVAL;
+        void *page = 0;
+        pacha_fd_t page_fd = lpr_netd_create_page(&page);
+        if (page_fd < 0) return page_fd;
+        netd_netlink_bind_t *request = page;
+        *request = (netd_netlink_bind_t){
+            .handle = lpr_socket_backend(fd)->handle,
+            .operation = optname == NETLINK_ADD_MEMBERSHIP ?
+                NETD_NETLINK_JOIN_GROUP : NETD_NETLINK_LEAVE_GROUP,
+        };
+        lpr_memcpy(&request->group_number, (void *)(uintptr_t)optval, sizeof(uint32_t));
+        int64_t status = lpr_netd_call(NETD_OP_BIND, page_fd, 0, 0);
+        if (!status) lpr_socket_backend(fd)->peer_addr_be = request->groups;
+        lpr_netd_destroy_page(page_fd, page);
+        return status;
+    }
     if (level == LPR_LINUX_IPPROTO_IPV6) {
         if (lpr_socket_backend(fd)->domain != LPR_LINUX_AF_INET6 ||
             optname != LPR_LINUX_IPV6_V6ONLY) return -LPR_LINUX_ENOPROTOOPT;
@@ -1826,6 +1861,10 @@ int64_t lpr_linux_setsockopt(uint64_t fd, uint64_t level, uint64_t optname, uint
         }
         const int32_t value = *(const int32_t *)(uintptr_t)optval;
         switch (optname) {
+        case LPR_LINUX_SO_PASSCRED:
+            if (lpr_socket_backend(fd)->domain == LPR_LINUX_AF_NETLINK)
+                __atomic_store_n(&lpr_socket_backend(fd)->netlink_passcred, value != 0, __ATOMIC_RELAXED);
+            return 0;
         case LPR_LINUX_SO_REUSEADDR:
             lpr_socket_backend(fd)->reuseaddr = value != 0;
             return 0;
@@ -1906,6 +1945,10 @@ int64_t lpr_linux_getsockopt(uint64_t fd, uint64_t level, uint64_t optname, uint
         }
         int32_t value = 0;
         switch (optname) {
+        case LPR_LINUX_SO_PASSCRED:
+            if (lpr_socket_backend(fd)->domain == LPR_LINUX_AF_NETLINK)
+                value = __atomic_load_n(&lpr_socket_backend(fd)->netlink_passcred, __ATOMIC_RELAXED);
+            break;
         case LPR_LINUX_SO_ERROR:
             value = lpr_socket_backend(fd)->last_error;
             lpr_socket_backend(fd)->last_error = 0;
@@ -2123,6 +2166,9 @@ struct netlink_poll_watch {
     struct netlink_poll_watch *next;
     lpr_fd_pin_t pin;
     pacha_fd_t receive;
+    int owns_slot;
+    int reusable;
+    const struct pacha_pollfd *leaf;
 };
 int64_t lpr_netlink_poll_block(lpr_wait_graph_t *graph, const lpr_wait_deadline_t *deadline,
     int64_t (*block)(lpr_wait_graph_t *, const lpr_wait_deadline_t *))
@@ -2142,20 +2188,33 @@ int64_t lpr_netlink_poll_block(lpr_wait_graph_t *graph, const lpr_wait_deadline_
         if(watch->pin.ops_id!=LPR_FD_OPS_SOCKET ||
             ((lpr_socket_backend_t *)watch->pin.state)->domain!=LPR_LINUX_AF_NETLINK) goto done;
         lpr_socket_backend_t *socket=watch->pin.state;
-        pacha_fd_t remote=-1;
-        status=lpr_native_wait_pair(&watch->receive,&remote);
-        if(status) goto done;
-        void *page;
-        pacha_fd_t request_fd=lpr_netd_create_page(&page);
-        if(request_fd<16) {status=request_fd;(void)lpr_close_native_fd_if_open(remote);goto done;}
-        lpr_memset(page,0,sizeof(netd_poll_t));
-        netd_poll_t *request=page;request->handle=socket->handle;
-        request->reserved[0]=PACHA_READINESS_ARM;
-        lpr_netd_fd_options_t options={.transfer_fds=&remote,.transfer_count=1};
-        status=lpr_netd_call_with_fd(NETD_OP_POLL,request_fd,0,NULL,&options);
-        (void)lpr_close_native_fd_if_open(remote);
-        lpr_netd_destroy_page(request_fd,page);
-        if(status) goto done;
+        int cached = __atomic_load_n(&socket->poll_watch, __ATOMIC_ACQUIRE);
+        watch->owns_slot = cached >= 0 && __atomic_compare_exchange_n(
+            &socket->poll_watch, &cached, -1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (watch->owns_slot && cached >= 16) {
+            watch->receive = cached;
+            watch->reusable = 1;
+            lpr_native_wait_drain(cached);
+        } else {
+            pacha_fd_t remote=-1;
+            status=lpr_native_wait_pair_flags(&watch->receive, &remote,
+                    PACHA_FD_FLAG_PRIVATE | PACHA_FD_FLAG_CLOEXEC);
+            if(status) goto done;
+            void *page;
+            pacha_fd_t request_fd=lpr_netd_create_page(&page);
+            if(request_fd<16) {status=request_fd;(void)lpr_close_native_fd_if_open(remote);goto done;}
+            lpr_memset(page,0,sizeof(netd_poll_t));
+            netd_poll_t *request=page;request->handle=socket->handle;
+            request->reserved[0]=PACHA_READINESS_ARM;
+            request->reserved[1] = watch->owns_slot ? NETD_POLL_RETAIN_WATCH : 0;
+            uint64_t retained = 0;
+            lpr_netd_fd_options_t options={.transfer_fds=&remote,.transfer_count=1};
+            status=lpr_netd_call_with_fd(NETD_OP_POLL,request_fd,0,&retained,&options);
+            (void)lpr_close_native_fd_if_open(remote);
+            lpr_netd_destroy_page(request_fd,page);
+            if(status) goto done;
+            watch->reusable = watch->owns_slot && retained == 1;
+        }
         /* Register first, then sample the authoritative atomic level/epoch.
          * No other thread/process can drain this invocation's doorbell. */
         struct unix_poll_sequence sequence={0};
@@ -2168,12 +2227,22 @@ int64_t lpr_netlink_poll_block(lpr_wait_graph_t *graph, const lpr_wait_deadline_
         status=lpr_wait_graph_add_native(graph,watch->receive,
             PACHA_FD_EVENT_READABLE|PACHA_FD_EVENT_HANGUP);
         if(status) goto done;
+        /* This watch owns a distinct private channel, newly appended above. */
+        watch->leaf = &graph->leaves[graph->leaf_count - 1];
     }
     status=block(graph,deadline);
  done:
     while(watches) {
         struct netlink_poll_watch *watch=watches;watches=watch->next;
-        if(watch->receive>=16) (void)lpr_close_native_fd_if_open(watch->receive);
+        if (watch->leaf && (watch->leaf->revents & PACHA_FD_EVENT_HANGUP))
+            watch->reusable = 0;
+        if (!watch->reusable && watch->receive >= 16)
+            (void)lpr_close_native_fd_if_open(watch->receive);
+        if (watch->owns_slot) {
+            lpr_socket_backend_t *socket = watch->pin.state;
+            __atomic_store_n(&socket->poll_watch, watch->reusable ? watch->receive : 0,
+                __ATOMIC_RELEASE);
+        }
         lpr_fd_unpin(&watch->pin);
         (void)lpr_backend_state_free(watch,sizeof(*watch));
     }
@@ -2187,11 +2256,21 @@ static int64_t lpr_linux_socket_poll_one(uint64_t fd, uint32_t events, uint32_t 
         return -LPR_LINUX_EINVAL;
     }
     *out_revents = 0;
-    if (!lpr_linux_socket_fd_active(fd)) {
+    /* Keep the exact endpoint alive while NetD runs: another thread may
+     * close/reuse the descriptor during the RPC. Never look it up again by
+     * number when applying the reply. No FD-table lock crosses the RPC. */
+    lpr_fd_pin_t pin;
+    if (fd > LPR_LINUX_FD_MAX ||
+        lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, &pin) != 0)
+        return -LPR_LINUX_EBADF;
+    lpr_socket_backend_t *socket = pin.ops_id == LPR_FD_OPS_SOCKET ? pin.state : 0;
+    if (socket == 0 || !socket->active) {
+        lpr_fd_unpin(&pin);
         return -LPR_LINUX_EBADF;
     }
-    if (lpr_socket_backend(fd)->domain == LPR_LINUX_AF_NETLINK) {
-        int64_t ready = lpr_netlink_readiness(lpr_socket_backend(fd), events, NULL);
+    if (socket->domain == LPR_LINUX_AF_NETLINK) {
+        int64_t ready = lpr_netlink_readiness(socket, events, NULL);
+        lpr_fd_unpin(&pin);
         if (ready < 0) return ready;
         *out_revents = (uint32_t)ready;
         return 0;
@@ -2199,11 +2278,12 @@ static int64_t lpr_linux_socket_poll_one(uint64_t fd, uint32_t events, uint32_t 
     void *page = 0;
     const pacha_fd_t page_fd = lpr_netd_create_page(&page);
     if (page_fd < 0) {
+        lpr_fd_unpin(&pin);
         return page_fd;
     }
     lpr_memset(page, 0, sizeof(netd_poll_t));
     netd_poll_t *req = (netd_poll_t *)page;
-    req->handle = lpr_socket_backend(fd)->handle;
+    req->handle = socket->handle;
     req->events = events &
         (NETD_POLLIN | NETD_POLLOUT | NETD_POLLERR | NETD_POLLHUP);
     uint64_t revents = 0;
@@ -2212,16 +2292,17 @@ static int64_t lpr_linux_socket_poll_one(uint64_t fd, uint32_t events, uint32_t 
         const int32_t socket_error = req->error;
         *out_revents = req->revents != 0 ? req->revents : (uint32_t)revents;
         if (socket_error != 0) {
-            lpr_socket_backend(fd)->last_error = socket_error;
-            lpr_socket_backend(fd)->connecting = 0;
-            lpr_socket_backend(fd)->connected = 0;
-        } else if (lpr_socket_backend(fd)->connecting && (*out_revents & NETD_POLLOUT) != 0) {
-            lpr_socket_backend(fd)->last_error = 0;
-            lpr_socket_backend(fd)->connecting = 0;
-            lpr_socket_backend(fd)->connected = 1;
+            socket->last_error = socket_error;
+            socket->connecting = 0;
+            socket->connected = 0;
+        } else if (socket->connecting && (*out_revents & NETD_POLLOUT) != 0) {
+            socket->last_error = 0;
+            socket->connecting = 0;
+            socket->connected = 1;
         }
     }
     lpr_netd_destroy_page(page_fd, page);
+    lpr_fd_unpin(&pin);
     return status;
 }
 
@@ -2296,7 +2377,7 @@ static int64_t lpr_pipe_poll_batch_complete(struct lpr_pipe_poll_batch *batch,
     int64_t ready = 0;
     for (uint32_t i = 0; i < batch->count; ++i) {
         fds[batch->positions[i]].revents = status != found ? LPR_LINUX_POLLERR :
-            (int16_t)lpr_pipe_poll_events_from_pacha(batch->leaves[i].revents);
+            (int16_t)lpr_pipe_poll_events_from_pacha(batch->leaves[i].fd, batch->leaves[i].revents);
         ready += fds[batch->positions[i]].revents != 0;
         lpr_fd_unpin(&batch->pins[i]);
     }
@@ -2304,12 +2385,14 @@ static int64_t lpr_pipe_poll_batch_complete(struct lpr_pipe_poll_batch *batch,
     return ready;
 }
 
+
 static int64_t lpr_linux_poll_scan(
     lpr_linux_pollfd_t *fds,
     uint64_t nfds,
     int cached_sockets, unsigned *wait_not_ready __attribute__((unused)))
 {
     (void)cached_sockets;
+    lpr_fd_arrays_init();
     int64_t ready = 0;
     struct lpr_pipe_poll_batch pipes;
     // Only [0,count) owns pins or reaches FD_POLL. Each successful pin and
@@ -2322,7 +2405,32 @@ static int64_t lpr_linux_poll_scan(
             continue;
         }
         const uint64_t fd = (uint64_t)(uint32_t)fds[i].fd;
-        if (lpr_linux_inotify_active(fd)) {
+        lpr_fd_pin_t pin;
+        if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, &pin) != 0) {
+            fds[i].revents = LPR_LINUX_POLLNVAL;
+            ready++;
+            continue;
+        }
+        const uint8_t kind = pin.ops_id;
+        const uint8_t subtype = kind == LPR_FD_OPS_EVENT && pin.state ?
+            ((const lpr_event_backend_t *)pin.state)->subtype : UINT8_MAX;
+        /* Classify once while the OFD is retained. Only pipes carry this pin
+         * into the batch; other providers acquire/validate the descriptor in
+         * their poll operation, as before. Never keep a backend pointer from
+         * this classification after releasing its pin. */
+        if (subtype == LPR_EVENT_BACKEND_PIDFD) {
+            const lpr_event_backend_t *event = pin.state;
+            struct pacha_pollfd pfd = {.fd = event->wait_fd.raw, .events = PACHA_FD_EVENT_HANGUP};
+            int64_t status = lpr_pacha_syscall2(PACHAOS_SYSCALL_FD_POLL, (uintptr_t)&pfd, 1);
+            lpr_fd_unpin(&pin);
+            if (status < 0) return lpr_pacha_status_to_errno(status);
+            if (pfd.revents & PACHA_FD_EVENT_HANGUP)
+                fds[i].revents = fds[i].events & (LPR_LINUX_POLLIN | 0x0040);
+            if (fds[i].revents) ready++;
+            continue;
+        }
+        if (kind != LPR_FD_OPS_PIPE) lpr_fd_unpin(&pin);
+        if (kind == LPR_FD_OPS_EVENT && subtype == LPR_EVENT_BACKEND_INOTIFY) {
             fds[i].revents = (int16_t)lpr_linux_inotify_poll_events(
                 fd, (uint32_t)fds[i].events, wait_not_ready);
             if (fds[i].revents != 0) {
@@ -2330,7 +2438,7 @@ static int64_t lpr_linux_poll_scan(
             }
             continue;
         }
-        if (lpr_linux_timerfd_active(fd)) {
+        if (kind == LPR_FD_OPS_EVENT && subtype == LPR_EVENT_BACKEND_TIMERFD) {
             fds[i].revents = (int16_t)lpr_linux_timerfd_poll_events(
                 fd, (uint32_t)fds[i].events);
             if (fds[i].revents != 0) {
@@ -2338,7 +2446,7 @@ static int64_t lpr_linux_poll_scan(
             }
             continue;
         }
-        if (lpr_linux_signalfd_active(fd)) {
+        if (kind == LPR_FD_OPS_EVENT && subtype == LPR_EVENT_BACKEND_SIGNALFD) {
             fds[i].revents = (int16_t)lpr_linux_signalfd_poll_events(
                 fd, (uint32_t)fds[i].events);
             if (fds[i].revents != 0) {
@@ -2346,7 +2454,7 @@ static int64_t lpr_linux_poll_scan(
             }
             continue;
         }
-        if (lpr_linux_eventfd_active(fd)) {
+        if (kind == LPR_FD_OPS_EVENT && subtype == LPR_EVENT_BACKEND_EVENTFD) {
             fds[i].revents = (int16_t)lpr_linux_eventfd_poll_events(
                 fd, (uint32_t)fds[i].events, wait_not_ready);
             if (fds[i].revents != 0) {
@@ -2354,20 +2462,20 @@ static int64_t lpr_linux_poll_scan(
             }
             continue;
         }
-        if (lpr_linux_sync_file_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_SYNC_FILE) {
             fds[i].revents = (int16_t)lpr_sync_file_poll_events(
                 fd, (uint32_t)(uint16_t)fds[i].events);
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_linux_tty_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_TTY) {
             fds[i].revents = (int16_t)lpr_linux_tty_poll_events(fd, (uint32_t)fds[i].events);
             if (fds[i].revents != 0) {
                 ready++;
             }
             continue;
         }
-        if (lpr_linux_drm_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_DRM) {
             const int64_t drm_events = lpr_drm_poll_events(fd, (uint32_t)fds[i].events);
             if (drm_events < 0) {
                 fds[i].revents = drm_events == -LPR_LINUX_EBADF ?
@@ -2378,7 +2486,7 @@ static int64_t lpr_linux_poll_scan(
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_audio_backend(fd) != 0) {
+        if (kind == LPR_FD_OPS_AUDIO) {
             const int64_t input_events =
                 lpr_audio_poll_events(fd, (uint32_t)fds[i].events);
             if (input_events < 0) {
@@ -2390,7 +2498,13 @@ static int64_t lpr_linux_poll_scan(
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_linux_input_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_CGROUP) {
+            const int64_t cg_events = lpr_cgroup_poll(fd, (uint32_t)fds[i].events);
+            fds[i].revents = cg_events < 0 ? LPR_LINUX_POLLERR : (int16_t)cg_events;
+            if (fds[i].revents) ready++;
+            continue;
+        }
+        if (kind == LPR_FD_OPS_INPUT) {
             const int64_t input_events =
                 lpr_input_poll_events(fd, (uint32_t)fds[i].events);
             if (input_events < 0) {
@@ -2402,13 +2516,9 @@ static int64_t lpr_linux_poll_scan(
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_linux_pipe_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_PIPE) {
             const uint32_t slot = pipes.count;
-            if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, &pipes.pins[slot]) != 0) {
-                fds[i].revents = LPR_LINUX_POLLNVAL;
-                ready++;
-                continue;
-            }
+            pipes.pins[slot] = pin;
             const lpr_pipe_backend_t *pipe = pipes.pins[slot].state;
             if (pipes.pins[slot].ops_id != LPR_FD_OPS_PIPE || !pipe || pipe->native.raw < 16) {
                 lpr_fd_unpin(&pipes.pins[slot]);
@@ -2424,7 +2534,7 @@ static int64_t lpr_linux_poll_scan(
                 ready += lpr_pipe_poll_batch_complete(&pipes, fds);
             continue;
         }
-        if (lpr_linux_filed_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_FILED) {
             const int64_t filed_events = lpr_filed_poll_events(
                 fd, (uint32_t)(uint16_t)fds[i].events);
             if (filed_events < 0)
@@ -2435,13 +2545,13 @@ static int64_t lpr_linux_poll_scan(
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_linux_device_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_DEVICE) {
             fds[i].revents = (int16_t)((uint32_t)fds[i].events &
                 (LPR_LINUX_POLLIN | LPR_LINUX_POLLOUT));
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_linux_epoll_fd_active(fd)) {
+        if (kind == LPR_FD_OPS_EPOLL) {
             const int64_t epoll_events = lpr_epoll_poll_events(
                 fd, (uint32_t)(uint16_t)fds[i].events, wait_not_ready);
             if (epoll_events < 0) {
@@ -2453,14 +2563,14 @@ static int64_t lpr_linux_poll_scan(
             if (fds[i].revents != 0) ready++;
             continue;
         }
-        if (lpr_unix_socket_active(fd)) {
+        if (kind == LPR_FD_OPS_UNIX) {
             const int64_t result = lpr_unix_socket_poll(fd, (uint16_t)fds[i].events);
             fds[i].revents = result < 0 ? (result == -LPR_LINUX_EBADF ?
                 LPR_LINUX_POLLNVAL : LPR_LINUX_POLLERR) : (int16_t)result;
             if (fds[i].revents) ready++;
             continue;
         }
-        if (!lpr_linux_socket_fd_active(fd)) {
+        if (kind != LPR_FD_OPS_SOCKET) {
             fds[i].revents = LPR_LINUX_POLLNVAL;
             ready++;
             continue;
@@ -2800,6 +2910,14 @@ static int64_t lpr_linux_select_scan(
             if (revents < 0) return revents;
             is_read = (revents & LPR_LINUX_POLLIN) != 0;
             is_except = (revents & LPR_LINUX_POLLERR) != 0;
+        } else if (lpr_cgroup_active(fd)) {
+            uint32_t events = (want_read ? LPR_LINUX_POLLIN : 0) |
+                (want_write ? LPR_LINUX_POLLOUT : 0) | (want_except ? 0x2u : 0);
+            int64_t revents = lpr_cgroup_poll(fd, events);
+            if (revents < 0) return revents;
+            is_read = (revents & (LPR_LINUX_POLLIN | LPR_LINUX_POLLHUP | LPR_LINUX_POLLERR)) != 0;
+            is_write = (revents & LPR_LINUX_POLLOUT) != 0;
+            is_except = (revents & 0x2u) != 0;
         } else if (lpr_linux_filed_fd_active(fd)) {
             uint32_t events = 0;
             if (want_read) events |= LPR_LINUX_POLLIN;

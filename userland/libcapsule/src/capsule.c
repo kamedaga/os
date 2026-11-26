@@ -72,7 +72,7 @@ pacha_fd_t pacha_capsule_platform_claim(uint64_t index) {
 }
 
 int pacha_capsule_io_read(pacha_fd_t fd, uint16_t port, unsigned width, uint32_t *out) {
-    if (!out || width != 1) return -1;
+    if (!out || (width != 1 && width != 2)) return -1;
     const long ret = pacha_syscall3(PACHA_CAPSULE_SYSCALL_IO_READ, (uint64_t)fd, port, width);
     if (ret < 0) return (int)ret;
     *out = (uint32_t)ret;
@@ -83,6 +83,11 @@ int pacha_capsule_io_write(pacha_fd_t fd, uint16_t port, unsigned width, uint32_
     if (width != 1 || value > UINT8_MAX) return -1;
     return pacha_status_to_int(pacha_syscall4(PACHA_CAPSULE_SYSCALL_IO_WRITE,
         (uint64_t)fd, port, width, value));
+}
+
+int pacha_capsule_sci_rearm(pacha_fd_t fd, uint64_t consumed) {
+    return pacha_status_to_int(pacha_syscall3(PACHA_CAPSULE_SYSCALL_IRQ_SET_MASK,
+        (uint64_t)fd, 0, consumed));
 }
 
 int pacha_capsule_irq_set_mask(pacha_fd_t fd, unsigned masked) {
@@ -115,6 +120,11 @@ int pacha_capsule_pci_function_at(uint64_t index, struct pacha_capsule_pci_funct
 
 pacha_fd_t pacha_capsule_pci_claim(uint64_t index) {
     return pacha_fd_result(pacha_syscall1(PACHA_CAPSULE_SYSCALL_PCI_CLAIM, index));
+}
+
+pacha_fd_t pacha_capsule_pci_claim_in_window(uint64_t index, unsigned bar, uint64_t start, uint64_t bytes) {
+    if (bar >= 5 || !bytes || start > UINT64_MAX - bytes) return -1;
+    return pacha_fd_result(pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_CLAIM, index, bar + 1, start, bytes));
 }
 
 int pacha_capsule_pci_config_read(pacha_fd_t device_fd, uint16_t offset, unsigned width, uint32_t *out) {

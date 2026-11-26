@@ -1,5 +1,6 @@
 #include "internal.h"
 #include "relocate.h"
+#include <patch_scan.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,20 +230,69 @@ static pacha_fd_t zpoline_page_vmo(uint64_t handler_va)
     return cached_vmo_fd;
 }
 
-int lpr_exec_install_low_layout(pacha_fd_t process_fd, uint64_t syscall_entry_va)
+static uint64_t pkey_flags(uint64_t pkey)
 {
+    return (pkey << PACHA_PROCESS_MAP_PKEY_SHIFT) & PACHA_PROCESS_MAP_PKEY_MASK;
+}
+
+/* PROCESS_MAP returns the mapped VA or a raw native status; a status must
+ * not reach the caller as ENOMEM when the kernel refused the arguments. */
+static int map_status(long mapped, uint64_t expected)
+{
+    if ((uint64_t)mapped == expected) return 0;
+    return mapped == PACHA_SYSCALL_ERR_INVALID ? -22 : -12;
+}
+
+int lpr_exec_install_low_layout(pacha_fd_t process_fd, uint64_t syscall_entry_va,
+    uint64_t pkey)
+{
+    if (pkey > 15) return -22;
     const pacha_fd_t vmo_fd = zpoline_page_vmo(syscall_entry_va);
     if (vmo_fd < 16) {
         return vmo_fd;
     }
-    const long map_result = pacha_process_map(
+    const long map_result = pacha_process_map_flags(
         process_fd,
         vmo_fd,
         LPR_ZPOLINE_PAGE_VA,
         LPR_ZPOLINE_PAGE_SIZE,
         PACHA_PROT_READ | PACHA_PROT_EXEC,
-        0);
-    return (uint64_t)map_result == LPR_ZPOLINE_PAGE_VA ? 0 : -12;
+        0,
+        PACHA_PROCESS_MAP_SHARED | pkey_flags(pkey));
+    return map_status(map_result, LPR_ZPOLINE_PAGE_VA);
+}
+
+int lpr_exec_reserve_isolation_layout(pacha_fd_t process_fd, uint64_t image_end,
+    uint64_t pkey)
+{
+    if (pkey == 0 || pkey > 15) return -22;
+    image_end = lpr_exec_align_down(image_end + 4095u);
+    if (image_end <= LPR_ISOLATION_WINDOW_BASE || image_end >= LPR_ISOLATION_WINDOW_END)
+        return -8;
+    /* Occupy everything above the guest range before the first thread runs:
+     * the kernel never places a later mapping there, and the guard turns a
+     * linear access that runs off the guest range into a fault before it
+     * reaches the window. The window part carries the runtime's key; the
+     * runtime replaces pieces of it with its private mappings. */
+    const struct { uint64_t start, end, pkey; } ranges[] = {
+        { LPR_ISOLATION_LOW_RESERVE_VA, LPR_LOW_USER_MIN_VA, 0 },
+        { LPR_ISOLATION_GUEST_END, LPR_ISOLATION_WINDOW_BASE, 0 },
+        { image_end, LPR_ISOLATION_WINDOW_END, pkey },
+        { LPR_ISOLATION_WINDOW_END, LPR_ISOLATION_USER_TOP_VA, 0 },
+    };
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+        const long mapped = pacha_process_map_flags(process_fd, 0, ranges[i].start,
+            ranges[i].end - ranges[i].start, 0, 0,
+            PACHA_PROCESS_MAP_PRIVATE | PACHA_PROCESS_MAP_ANONYMOUS | pkey_flags(ranges[i].pkey));
+        const int status = map_status(mapped, ranges[i].start);
+        if (status) {
+            fprintf(stderr, "[filed] linux-lpr: isolation reserve va=0x%llx size=0x%llx status=%ld\n",
+                (unsigned long long)ranges[i].start,
+                (unsigned long long)(ranges[i].end - ranges[i].start), mapped);
+            return status;
+        }
+    }
+    return 0;
 }
 
 
@@ -366,7 +416,7 @@ int lpr_exec_pending_map_batch_commit(pacha_fd_t process_fd, lpr_exec_pending_ma
 }
 static int append_map(lpr_exec_pending_map_batch_t *batch, pacha_fd_t vmo,
                       uint64_t target, uint64_t length, uint64_t offset,
-                      uint64_t protection)
+                      uint64_t protection, uint64_t pkey)
 {
     if (batch->count == batch->capacity) {
         uint64_t capacity = batch->capacity ? batch->capacity * 2 : 16;
@@ -393,15 +443,36 @@ static int append_map(lpr_exec_pending_map_batch_t *batch, pacha_fd_t vmo,
     batch->entries[batch->count] = (struct pacha_process_map_batch_entry){
         .vmo_fd = (uint64_t)copy, .target_va = target, .size = length,
         .prot = protection, .vmo_offset = offset,
-        .flags = PACHA_PROCESS_MAP_PRIVATE };
+        .flags = PACHA_PROCESS_MAP_PRIVATE | pkey_flags(pkey) };
     batch->close_fds[batch->count++] = copy;
     return 0;
 }
 /* Build an exec-local image from the current Linux file, then retain only
  * the child mappings. No VMO, map plan or file bytes survive this exec. */
+/* ISOLATION.md "Guest executable memory": a guest image of an isolated
+ * process runs before its runtime sees it, so filed applies the runtime's
+ * rule here. Each run of executable pages is one byte stream (instructions
+ * can span its pages); after the confirmed ADD rewrite, any WRPKRU encoding
+ * left refuses the exec. */
+static int refuse_guest_wrpkru(unsigned char *mapped, const uint64_t *protections,
+                               uint64_t pages)
+{
+    for (uint64_t page = 0; page < pages;) {
+        if (!(protections[page] & PACHA_PROT_EXEC)) { ++page; continue; }
+        uint64_t end = page + 1;
+        while (end < pages && (protections[end] & PACHA_PROT_EXEC)) ++end;
+        uint64_t rewritten = 0;
+        const int status = lpr_patch_scan_wrpkru(mapped + page * 4096,
+            (end - page) * 4096, &rewritten);
+        if (status < 0) return -12;
+        if (status > 0) return -13;
+        page = end;
+    }
+    return 0;
+}
 static int prepare_image(const lpr_exec_image_t *image, uint64_t dyn_base,
-                          int patch_text, int relocate_runtime,
-                          lpr_exec_pending_map_batch_t *batch,
+                          int patch_text, int isolated_guest, int relocate_runtime,
+                          uint64_t pkey, lpr_exec_pending_map_batch_t *batch,
                           lpr_exec_loaded_t *loaded)
 {
     int status = lpr_exec_validate_elf(image);
@@ -495,16 +566,21 @@ static int prepare_image(const lpr_exec_image_t *image, uint64_t dyn_base,
             phdrs,phnum,phent);
         if(status) goto done;
     }
+    if (isolated_guest) {
+        status = refuse_guest_wrpkru(mapped, protections, pages);
+        if (status) goto done;
+    }
     for (uint64_t page = 0; page < pages;) {
         if (!protections[page]) { ++page; continue; }
         uint64_t end = page+1;
         while (end < pages && protections[end] == protections[page]) ++end;
         status = append_map(batch, vmo, low+bias+page*4096,
                             (end-page)*4096, page*4096,
-                            protections[page] & ~(1ull<<63));
+                            protections[page] & ~(1ull<<63), pkey);
         if (status) goto done;
         page = end;
     }
+    loaded->end = high + bias;
     status = set_loaded_result(loaded, lpr_exec_rd64(ehdr+24), bias, phdr_va,
                                 phent, phnum, segments);
 done:
@@ -515,12 +591,14 @@ done:
 }
 int lpr_exec_prepare_file_into_map_batch(filed_runtime_t *runtime,
     const lpr_exec_file_t *file, const lpr_exec_meta_t *meta, uint64_t dyn_base,
-    int patch_text, lpr_exec_pending_map_batch_t *batch, lpr_exec_loaded_t *loaded)
+    int patch_text, int isolated_guest, lpr_exec_pending_map_batch_t *batch,
+    lpr_exec_loaded_t *loaded)
 {
     if (!runtime || !file || !meta || !batch || !loaded) return -22;
     lpr_exec_image_t image = {0};
     int status = lpr_exec_read_full_file_image(runtime, file, &image);
-    if (!status) status = prepare_image(&image, dyn_base, patch_text, 0, batch, loaded);
+    if (!status) status = prepare_image(&image, dyn_base, patch_text, isolated_guest,
+                                        0, 0, batch, loaded);
     free(image.bytes);
     return status;
 }
@@ -529,23 +607,23 @@ int lpr_exec_load_image_into_process(pacha_fd_t process_fd, const lpr_exec_image
 {
     lpr_exec_pending_map_batch_t batch;
     lpr_exec_pending_map_batch_init(&batch);
-    int status = prepare_image(image, dyn_base, patch_text, 0, &batch, loaded);
+    int status = prepare_image(image, dyn_base, patch_text, 0, 0, 0, &batch, loaded);
     if (!status) status = lpr_exec_pending_map_batch_commit(process_fd, &batch);
     else lpr_exec_pending_map_batch_discard(&batch);
     return status;
 }
 int lpr_exec_load_image_with_low_layout_into_process(pacha_fd_t process_fd,
     const lpr_exec_image_t *image, uint64_t dyn_base, int patch_text,
-    uint64_t syscall_entry_offset, lpr_exec_loaded_t *loaded)
+    uint64_t syscall_entry_offset, uint64_t pkey, lpr_exec_loaded_t *loaded)
 {
     lpr_exec_pending_map_batch_t batch;
     lpr_exec_pending_map_batch_init(&batch);
-    int status=prepare_image(image,dyn_base,patch_text,1,&batch,loaded);
+    int status=prepare_image(image,dyn_base,patch_text,0,1,pkey,&batch,loaded);
     if(!status) status=lpr_exec_pending_map_batch_commit(process_fd,&batch);
     else lpr_exec_pending_map_batch_discard(&batch);
     if (status) return status;
     if (syscall_entry_offset > UINT64_MAX - loaded->base) return -75;
-    return lpr_exec_install_low_layout(process_fd, loaded->base + syscall_entry_offset);
+    return lpr_exec_install_low_layout(process_fd, loaded->base + syscall_entry_offset, pkey);
 }
 int lpr_exec_load_file_into_process(filed_runtime_t *runtime, pacha_fd_t process_fd,
     const lpr_exec_file_t *file, const lpr_exec_meta_t *meta, uint64_t dyn_base,
@@ -554,7 +632,7 @@ int lpr_exec_load_file_into_process(filed_runtime_t *runtime, pacha_fd_t process
     lpr_exec_pending_map_batch_t batch;
     lpr_exec_pending_map_batch_init(&batch);
     int status = lpr_exec_prepare_file_into_map_batch(runtime,file,meta,dyn_base,
-                                                      patch_text,&batch,loaded);
+                                                      patch_text,0,&batch,loaded);
     if (!status) status = lpr_exec_pending_map_batch_commit(process_fd,&batch);
     else lpr_exec_pending_map_batch_discard(&batch);
     return status;

@@ -411,20 +411,23 @@ static void primary_closed(struct gpud_drm_service *service, uint64_t handle) {
     }
 }
 
-static int legacy_display_mutation(uint32_t request) {
+static int legacy_scanout_mutation(uint32_t request) {
     return request == GPUD_DRM_IOCTL_MODE_SETCRTC ||
-        request == GPUD_DRM_IOCTL_MODE_PAGE_FLIP ||
-        request == GPUD_DRM_IOCTL_MODE_CURSOR ||
-        request == GPUD_DRM_IOCTL_MODE_CURSOR2 ||
-        request == GPUD_DRM_IOCTL_MODE_SETPROPERTY;
+        request == GPUD_DRM_IOCTL_MODE_PAGE_FLIP;
 }
 
 static int display_session_check(struct gpud_drm_service *service,
     const gpud_drm_ioctl_request_t *request) {
-    if (!legacy_display_mutation(request->request) &&
+    /* Xorg initializes connector properties and programs the cursor through
+     * legacy ioctls even when its primary-plane flips use atomic KMS. */
+    if (request->request == GPUD_DRM_IOCTL_MODE_CURSOR ||
+        request->request == GPUD_DRM_IOCTL_MODE_CURSOR2 ||
+        request->request == GPUD_DRM_IOCTL_MODE_SETPROPERTY)
+        return service->master_handle == request->handle ? 0 : -EACCES;
+    if (!legacy_scanout_mutation(request->request) &&
         request->request != GPUD_DRM_IOCTL_MODE_ATOMIC) return 0;
     if (service->master_handle != request->handle) return -EACCES;
-    if (legacy_display_mutation(request->request))
+    if (legacy_scanout_mutation(request->request))
         return service->kms_session_mode == 2 ? -EBUSY : 0;
     /* TEST_ONLY is advisory to callers, not a gpud-issued capability. Xorg
      * changes FB_ID and plane properties on every frame, so requiring an
@@ -434,7 +437,7 @@ static int display_session_check(struct gpud_drm_service *service,
 
 static void display_session_completed(struct gpud_drm_service *service,
     const gpud_drm_ioctl_request_t *request) {
-    if (legacy_display_mutation(request->request)) {
+    if (legacy_scanout_mutation(request->request)) {
         service->kms_session_mode = 1;
     } else if (request->request == GPUD_DRM_IOCTL_MODE_ATOMIC) {
         uint32_t flags = 0;
@@ -1132,9 +1135,16 @@ static int ioctl_request(
                 gpud_drm_files_fault(&service->files, generation, error);
             } else {
                 phase = "driver-reply";
-                memcpy(output, service->gpu.mapping + GPUD_GPU_OUTPUT_OFFSET, sizeof(service->ioctl_workspace.output));
+                /* i915 and non-VERSION core commands return their scalar
+                 * results inline; bulk transfers use the separate aux region. */
+                const int inline_output = translation->command_set_id == KB2_GPU_DRM_I915_SET_ID ||
+                    (translation->command_set_id == KB2_GPU_DRM_CORE_SET_ID &&
+                     translation->command_id != KB2_GPU_DRM_CORE_COMMAND_VERSION);
+                size_t output_size = inline_output ? 0 : sizeof(service->ioctl_workspace.output);
+                if (output_size)
+                    memcpy(output, service->gpu.mapping + GPUD_GPU_OUTPUT_OFFSET, output_size);
                 error = gpud_drm_ioctl_reply(request, translation, service->correlation,
-                    reply, reply_size, output, sizeof(service->ioctl_workspace.output));
+                    reply, reply_size, output_size ? output : NULL, output_size);
                 service->ioctl_reply_on_error = translation->command_set_id == KB2_GPU_DRM_I915_SET_ID &&
                     ((translation->command_id == KB2_GPU_DRM_I915_COMMAND_EXECBUFFER && request->data_size == 8) ||
                      (translation->command_id == KB2_GPU_DRM_I915_COMMAND_GEM_WAIT && request->data_size == 24));
@@ -1168,12 +1178,14 @@ static int ioctl_request(
                     (service->profile_kind == KB2_GPU_PROFILE_I915 && (request->request == GPUD_DRM_IOCTL_I915_GEM_CREATE ||
                      request->request == GPUD_DRM_IOCTL_I915_GEM_CREATE_EXT))))
                     ++service->resource_creates;
-                else if (!error && request->request == GPUD_DRM_IOCTL_GEM_CLOSE) {
+                else if (!error && (request->request == GPUD_DRM_IOCTL_GEM_CLOSE ||
+                                     request->request == GPUD_DRM_IOCTL_MODE_DESTROY_DUMB)) {
                     ++service->gem_closes;
                     uint32_t gem_handle;
                     memcpy(&gem_handle, request->data, sizeof(gem_handle));
-                    /* Existing VMAs retain their lease after GEM_CLOSE;
-                     * only unleased mappings can release the backend pin. */
+                    /* Both ioctls retire the GEM handle. Existing VMAs retain
+                     * their lease until unmap, but a reused handle must not
+                     * find the old mapping. */
                     close_mapping_owner(service, request->handle, gem_handle);
                     error = release_closed_objects(service);
                 }
@@ -2080,7 +2092,7 @@ int gpud_drm_service_reserve_pollfds(struct gpud_drm_service *service, size_t ex
     return 0;
 }
 
-static int retire_connection(struct gpud_drm_connection **link) {
+static int retire_connection(struct gpud_drm_service *service, struct gpud_drm_connection **link) {
     struct gpud_drm_connection *connection = *link;
     if (gpud_ready_remove(&connection->source))
         return -EIO;
@@ -2098,6 +2110,8 @@ static int retire_connection(struct gpud_drm_connection **link) {
     }
     if (pacha_fd_close(connection->fd)) return -EIO;
     *link = connection->next;
+    if (service->next_connection == connection)
+        service->next_connection = connection->next;
     free(connection);
     return 0;
 }
@@ -2222,7 +2236,7 @@ static int reap_ready(struct gpud_drm_service *s) {
                     link = &(*link)->next;
                 if (!*link)
                     return -EPROTO;
-                int e = retire_connection(link);
+                int e = retire_connection(s, link);
                 if (e)
                     return e;
             } else {
@@ -2268,6 +2282,27 @@ static int reap_ready(struct gpud_drm_service *s) {
     return rc;
 }
 
+/* Consume the snapshot before servicing any event that can retire a client.
+ * Only the generation owner mutates the connections and PRIME leases. */
+int gpud_drm_service_apply_readiness(struct gpud_drm_service *s,
+    const struct pacha_pollfd *events, size_t n) {
+    size_t k = 1; /* lifetime queue notify is drained by reap_ready, not here */
+    for (struct gpud_drm_connection *c = s->connections; c; c = c->next)
+        c->ready = !!(events[k++].revents & PACHA_FD_EVENT_READABLE);
+    for (size_t i = 0; i < GPUD_DRM_PRIMES_MAX; i++)
+        if (s->primes[i].owner_lease)
+            s->primes[i].owner_lease->readable =
+                !!(events[k++].revents & PACHA_FD_EVENT_READABLE);
+    for (size_t i = 0; i < n; i++)
+        if (events[i].revents & PACHA_FD_EVENT_ERROR) return -EIO;
+    return 0;
+}
+
+int gpud_drm_service_reap_notifications(struct gpud_drm_service *s) {
+    int result = reap_ready(s);
+    return result < 0 ? (s->error = result) : 0;
+}
+
 static int refresh_requests(struct gpud_drm_service *s) {
     int e = gpud_drm_service_reserve_pollfds(s, 0);
     if (e) return e;
@@ -2278,16 +2313,7 @@ static int refresh_requests(struct gpud_drm_service *s) {
         long ready = pacha_fd_poll(s->pollfds + start, batch);
         if (ready < 0) return -EIO;
     }
-    size_t k = 1; /* lifetime queue notify is drained by reap_ready, not here */
-    for (struct gpud_drm_connection *c = s->connections; c; c = c->next)
-        c->ready = !!(s->pollfds[k++].revents & PACHA_FD_EVENT_READABLE);
-    for (size_t i = 0; i < GPUD_DRM_PRIMES_MAX; i++)
-        if (s->primes[i].owner_lease)
-            s->primes[i].owner_lease->readable =
-                !!(s->pollfds[k++].revents & PACHA_FD_EVENT_READABLE);
-    for (size_t i = 0; i < n; i++)
-        if (s->pollfds[i].revents & PACHA_FD_EVENT_ERROR) return -EIO;
-    return 0;
+    return gpud_drm_service_apply_readiness(s, s->pollfds, n);
 }
 
 int gpud_drm_service_reap_hangups(struct gpud_drm_service *service) {
@@ -2359,7 +2385,7 @@ int gpud_drm_service_reap_hangups(struct gpud_drm_service *service) {
         const uint64_t events = service->pollfds[index++].revents;
         (*link)->ready = (events & PACHA_FD_EVENT_READABLE) != 0;
         if (events & PACHA_FD_EVENT_HANGUP) {
-            int error = retire_connection(link);
+            int error = retire_connection(service, link);
             if (error) return service->error = error;
         } else link = &(*link)->next;
     }
@@ -2474,7 +2500,7 @@ int gpud_drm_service_retire_mappings(struct gpud_drm_service *service) {
         service->pending_transfer_client_fd = 0;
     }
     while (service->connections) {
-        first_error = retire_connection(&service->connections);
+        first_error = retire_connection(service, &service->connections);
         if (first_error) return first_error;
     }
     free(service->pollfds);
@@ -2566,7 +2592,7 @@ static int bind_request_page(struct gpud_drm_service *service,
                     status = -ENOMEM;
                     /* Publish ownership before the second mapping so failed
                      * cleanup stays reachable for terminal teardown. */
-                    int retired = retire_connection(&service->connections);
+                    int retired = retire_connection(service, &service->connections);
                     if (retired) service->files.terminal_error = retired;
                 } else connection->aux = (void *)(uintptr_t)address;
             }
@@ -2577,7 +2603,7 @@ static int bind_request_page(struct gpud_drm_service *service,
                                 PACHA_FD_EVENT_HANGUP, READY_CONNECTION,
                                 connection, &connection->source);
         if (status) {
-            int e = retire_connection(&service->connections);
+            int e = retire_connection(service, &service->connections);
             if (e)
                 service->files.terminal_error = e;
         }
@@ -2804,19 +2830,21 @@ cleanup:
 }
 
 static int receive_connection(struct gpud_drm_service *service) {
-    struct gpud_drm_connection **link = &service->connections;
-    while (*link && !(*link)->ready) link = &(*link)->next;
-    if (!*link) return -EAGAIN;
-    struct gpud_drm_connection *connection = *link;
-    connection->ready = 0;
-    int result = receive_request(service, connection->fd, connection);
-    /* Rotate live clients after one request so a busy producer cannot starve
-     * another connection. The public endpoint also gets alternating priority. */
-    *link = connection->next;
-    while (*link) link = &(*link)->next;
-    *link = connection;
-    connection->next = NULL;
-    return result;
+    struct gpud_drm_connection *start = service->next_connection;
+    if (!start) start = service->connections;
+    if (!start) return -EAGAIN;
+    /* Keep the wait set in stable FD order. Only the dispatch cursor
+     * rotates, so alternating producers can reuse the native subscriptions. */
+    struct gpud_drm_connection *connection = start;
+    do {
+        if (connection->ready) {
+            service->next_connection = connection->next;
+            connection->ready = 0;
+            return receive_request(service, connection->fd, connection);
+        }
+        connection = connection->next ? connection->next : service->connections;
+    } while (connection != start);
+    return -EAGAIN;
 }
 
 /* The receive endpoint itself proves the caller holds this export's lease.
@@ -2867,7 +2895,7 @@ static int receive_prime_cpu_sync(struct gpud_drm_service *service) {
     return -EAGAIN;
 }
 
-int gpud_drm_service_receive(struct gpud_drm_service *service) {
+int gpud_drm_service_receive(struct gpud_drm_service *service, int public_readable) {
     if (!service || service->error) return service ? service->error : -EINVAL;
     /* PRIME CPU sync is an independent stream, not unlimited priority over
      * DRM clients. Alternate classes while keeping each endpoint FIFO and
@@ -2880,11 +2908,13 @@ int gpud_drm_service_receive(struct gpud_drm_service *service) {
     }
     int prefer = service->prefer_connection;
     service->prefer_connection = !prefer;
-    int result = prefer ? receive_connection(service) :
-        receive_request(service, service->endpoint_fd, NULL);
-    if (result != -EAGAIN) return result;
-    result = prefer ? receive_request(service, service->endpoint_fd, NULL) :
-        receive_connection(service);
+    int result = -EAGAIN;
+    if (!prefer && public_readable)
+        result = receive_request(service, service->endpoint_fd, NULL);
+    if (result == -EAGAIN)
+        result = receive_connection(service);
+    if (result == -EAGAIN && prefer && public_readable)
+        result = receive_request(service, service->endpoint_fd, NULL);
     if (result != -EAGAIN || prime_first) return result;
     return receive_prime_cpu_sync(service);
 }

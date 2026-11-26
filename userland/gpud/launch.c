@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "launch.h"
+#include "../kobox2_adapter/platform_authority.h"
 #include "../kobox2_adapter/sandbox_config.h"
 #include <kobox2/closure.h>
 #include <pacha/syscall.h>
@@ -32,10 +33,11 @@ kb2_status_t gpud_launch_begin(struct gpud_launch_transaction *transaction,
     if (result != KB2_STATUS_OK) return result;
     if (memcmp(expected, resources->manifest_digest, sizeof(expected))) return KB2_STATUS_RESOURCE_DENIED;
     const struct gpud_launch_request *request = resources->request;
-    /* Inspection adds only a write-only diagnostic endpoint. Keep the
-     * bootstrap channel as the sole resource-bearing launch grant. */
-    if ((request->grant_count != 1 && request->grant_count != 2) ||
-        !request->grants) return KB2_STATUS_RESOURCE_DENIED;
+    if (resources->gpio && !resources->power_firmware) return KB2_STATUS_RESOURCE_DENIED;
+    if (resources->gpu_hotplug && resources->power_firmware) return KB2_STATUS_RESOURCE_DENIED;
+    const size_t required = resources->power_firmware ? 4 + !!resources->gpio : 1 + !!resources->gpu_hotplug;
+    if (!request->grants || (request->grant_count != required &&
+        request->grant_count != required + 1)) return KB2_STATUS_RESOURCE_DENIED;
     const struct pacha_process_fd_grant *grant = request->grants;
     const uint64_t allowed = PH_IPC_CHANNEL_RIGHTS | PACHA_FD_RIGHT_CLOSE;
     if (grant->source_fd < 16 || grant->source_fd >= PACHA_THREAD_SELF_FD ||
@@ -49,24 +51,31 @@ kb2_status_t gpud_launch_begin(struct gpud_launch_transaction *transaction,
     if (info.kind != PACHA_FD_KIND_CHANNEL ||
         (info.rights & (grant->rights | PACHA_FD_RIGHT_TRANSFER)) !=
             (grant->rights | PACHA_FD_RIGHT_TRANSFER)) return KB2_STATUS_RESOURCE_DENIED;
-    if (request->grant_count == 2) {
-        const struct pacha_process_fd_grant *log = &request->grants[1];
-        const uint64_t log_rights = PACHA_FD_RIGHT_SEND | PACHA_FD_RIGHT_CLOSE;
-        if (log->source_fd < 16 || log->source_fd >= PACHA_THREAD_SELF_FD ||
-            log->source_fd == grant->source_fd ||
-            log->source_fd == (uint64_t)ipc->fd ||
-            log->target_fd != PH_SANDBOX_LOG_FD ||
-            log->rights != log_rights ||
-            log->flags & ~PACHA_FD_FLAG_CLOEXEC)
+    const int has_log = request->grant_count == required + 1;
+    for (size_t i = 1; i < request->grant_count; ++i) {
+        const struct pacha_process_fd_grant *extra = &request->grants[i];
+        const uint64_t target = resources->gpu_hotplug && i == required + has_log - 1 ? PH_GPU_HOTPLUG_FD : has_log ? PH_SANDBOX_LOG_FD + i - 1 : PH_POWER_TABLES_FD + i - 1;
+        uint64_t rights = PACHA_FD_RIGHT_CLOSE, kind;
+        switch (target) {
+        case PH_GPU_HOTPLUG_FD: kind = PACHA_FD_KIND_EVENT; rights |= PACHA_FD_RIGHT_WRITE; break;
+        case PH_SANDBOX_LOG_FD: kind = PACHA_FD_KIND_ENDPOINT; rights |= PACHA_FD_RIGHT_SEND; break;
+        case PH_POWER_TABLES_FD:
+        case PH_POWER_PCI_FD: kind = PACHA_FD_KIND_VMO; rights |= PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ; break;
+        case PH_POWER_REGISTER_FD: kind = PACHA_FD_KIND_CHANNEL; rights |= PACHA_FD_RIGHT_CALL; break;
+        case PH_GPIO_DEVICE_FD: kind = PACHA_FD_KIND_PLATFORM_DEVICE; rights = PH_GPIO_MMIO_RIGHTS | (resources->gpio_irq ? PH_GPIO_IRQ_RIGHTS : 0); break;
+        default: return KB2_STATUS_RESOURCE_DENIED;
+        }
+        if (extra->source_fd < 16 || extra->source_fd >= PACHA_THREAD_SELF_FD ||
+            extra->source_fd == (uint64_t)ipc->fd || extra->target_fd != target ||
+            extra->rights != rights || extra->flags & ~PACHA_FD_FLAG_CLOEXEC)
             return KB2_STATUS_RESOURCE_DENIED;
+        for (size_t j = 0; j < i; j++)
+            if (extra->source_fd == request->grants[j].source_fd) return KB2_STATUS_RESOURCE_DENIED;
         info = (struct pacha_fd_info){0};
-        native = pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO,
-            log->source_fd, (uintptr_t)&info);
+        native = pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, extra->source_fd, (uintptr_t)&info);
         if (native) return KB2_STATUS_HOST_FAILURE;
-        if (info.kind != PACHA_FD_KIND_ENDPOINT ||
-            (info.rights & (log_rights | PACHA_FD_RIGHT_TRANSFER)) !=
-                (log_rights | PACHA_FD_RIGHT_TRANSFER))
-            return KB2_STATUS_RESOURCE_DENIED;
+        if (info.kind != kind || (info.rights & (rights | PACHA_FD_RIGHT_TRANSFER)) !=
+            (rights | PACHA_FD_RIGHT_TRANSFER)) return KB2_STATUS_RESOURCE_DENIED;
     }
     *transaction = (struct gpud_launch_transaction){.controller = controller,
         .launch = launch, .ipc = ipc, .generation = generation,

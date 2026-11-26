@@ -30,7 +30,7 @@ class ValidationTest(unittest.TestCase):
             artifact = Path(directory) / 'producer'
             artifact.write_bytes(b'normal producer')
             entry = {'source': str(artifact), 'sha256': digest(artifact)}
-            paths = ('/lib/pacha/lpr-linux-x86_64.so', '/sbin/filed.elf',
+            paths = ('/lib/pacha/lpr/default.so', '/sbin/filed.elf',
                      '/srv/kobox2/storage/core.so', '/srv/kobox2/storage/manifest.bin',
                      '/srv/kobox2/storage/sandbox.elf')
             base = {'kernel': entry, 'init_app': entry, 'installs': [],

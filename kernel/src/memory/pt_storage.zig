@@ -41,9 +41,27 @@ pub const AssignmentAdapter = struct {
     pub fn validate(_: Handle) !void {}
 };
 
+// Bounds are conservative until a complete walk observes all present PFNs.
+// An unchecked mutable borrow reopens the range. Permission/A/D-only changes
+// cannot move a leaf outside its previous physical bounds.
+pub const PhysicalBounds = struct {
+    low: u64 = 0,
+    high: u64 = std.math.maxInt(u64),
+
+    pub fn include(self: *@This(), address: u64) void {
+        self.low = @min(self.low, address);
+        self.high = @max(self.high, address);
+    }
+
+    pub fn overlaps(self: @This(), sorted: []const u64) bool {
+        return self.low <= self.high and self.low <= sorted[sorted.len - 1] and self.high >= sorted[0];
+    }
+};
+
 pub const Descriptor = struct {
     assignment: AssignmentAdapter.Node = .{},
     user_present_count: u16 = 0,
+    physical_bounds: PhysicalBounds = .{},
     page: ?PtPointer = null,
     allocation: PhysicalExtent = undefined, // Valid exactly while page != null.
     // Owned detached page: reusable only after the enclosing AS shootdown ACK.
@@ -179,6 +197,7 @@ pub const Store = struct {
         while (it.next()) |slot| {
             const entry = self.descriptor(slot).?;
             entry.assignment = .{};
+            entry.physical_bounds = .{};
             entry.user_present_count = 0;
             entry.retire_pending = false;
             entry.pml4 = no_index;
@@ -194,6 +213,7 @@ pub const Store = struct {
         const entry = self.descriptor(slot) orelse return;
         const allocator = self.bankAt(slot / slots_per_bank).?.allocator;
         if (entry.assignment.linked) self.assignments.remove(entry);
+        entry.physical_bounds = .{};
         entry.user_present_count = 0;
         entry.retire_pending = false;
         entry.pml4 = no_index;

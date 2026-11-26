@@ -207,3 +207,7 @@ int filed_storage_snapshot_pread(filed_runtime_t *rt,uint64_t handle,uint64_t of
 
 long pacha_fd_fcntl(pacha_fd_t a,uint64_t b,uint64_t c,uint64_t d)
 { (void)a;(void)b;(void)c;(void)d;abort(); }
+
+/* relay.c asks for it only when building a FILE_VMO, which this test never does. */
+int filed_storage_memory_backed(filed_runtime_t *rt,uint64_t handle)
+{ (void)rt; (void)handle; abort(); }

@@ -79,9 +79,9 @@ def main() -> int:
             console,
             output,
             b"/bin/busybox wget -q "
-            b"http://10.0.2.2:18080/.artifacts/lpr-linux-x86_64.so "
+            b"http://10.0.2.2:18080/.artifacts/lpr/default.so "
             b"-O /tmp/lpr-current.so && chmod 755 /tmp/lpr-current.so && "
-            b"mv /tmp/lpr-current.so /lib/pacha/lpr-linux-x86_64.so && sync",
+            b"mv /tmp/lpr-current.so /lib/pacha/lpr/default.so && sync",
             b"LPR_INSTALL",
             15.0,
             console_log,

@@ -2573,14 +2573,6 @@ int netd_libuinet_start(struct netd_runtime *runtime)
     return 0;
 }
 
-void netd_libuinet_ipv4_suspend(void)
-{
-    g_ipv4_admitted = 0;
-    /* Equal IPv4 parameters do not prove equal L2 identity across SSIDs.
-     * A Wi-Fi transition must discard ARP and old connection routing too. */
-    g_new_network = 1;
-}
-
 #if defined(NETD_WITH_LIBUINET)
 static int network_abort_socket(struct uinet_socket **socket, int stream)
 {
@@ -2613,25 +2605,9 @@ static int network_purge_accepts(struct uinet_socket *listener)
         if (error) return error;
     }
 }
-#endif
 
-int netd_libuinet_reconfigure(struct netd_runtime *runtime)
+static int network_detach(void)
 {
-#if defined(NETD_WITH_LIBUINET)
-    if (!g_libuinet_initialized) return netd_libuinet_start(runtime);
-    const struct netd_network_config *network = netd_network_config_get();
-    if (!runtime || !runtime->cfg || !network || g_libuinet_state != NETD_LIBUINET_READY)
-        return -EIO;
-    if (!g_new_network && !memcmp(g_applied_network.address, network->address, 4) &&
-        !memcmp(g_applied_network.netmask, network->netmask, 4) &&
-        !memcmp(g_applied_network.gateway, network->gateway, 4)) {
-        /* A confirmed unchanged lease may keep existing TCP sessions. DNS
-         * policy can change independently and is read by its current owner. */
-        g_applied_network = *network;
-        g_ipv4_admitted = 1;
-        return 0;
-    }
-    g_ipv4_admitted = 0;
     /* Preserve wildcard listeners, notably SSH. Retain closed-connection
      * handles/refcounts until their clients CLOSE; never reuse them early. */
     int error = 0;
@@ -2665,7 +2641,42 @@ int netd_libuinet_reconfigure(struct netd_runtime *runtime)
     /* ifdetach removes this interface's addresses AND routes through the
      * library's public destruction API. Reinitializing its global instance
      * or editing upstream internals would invalidate surviving listeners. */
-    if (!error) { error = uinet_ifdestroy(g_libuinet_if); g_libuinet_if = NULL; }
+    if (!error) error = uinet_ifdestroy(g_libuinet_if);
+    if (!error) g_libuinet_if = NULL;
+    return error;
+}
+#endif
+
+void netd_libuinet_ipv4_suspend(void)
+{
+    g_ipv4_admitted = 0;
+    g_new_network = 1;
+#if defined(NETD_WITH_LIBUINET)
+    if (g_libuinet_if && g_libuinet_state == NETD_LIBUINET_READY) {
+        int error = network_detach();
+        if (error) fprintf(stderr, "[netd] IPv4 detach failed status=%d\n", error);
+    }
+#endif
+}
+
+int netd_libuinet_reconfigure(struct netd_runtime *runtime)
+{
+#if defined(NETD_WITH_LIBUINET)
+    if (!g_libuinet_initialized) return netd_libuinet_start(runtime);
+    const struct netd_network_config *network = netd_network_config_get();
+    if (!runtime || !runtime->cfg || !network || g_libuinet_state != NETD_LIBUINET_READY)
+        return -EIO;
+    if (!g_new_network && !memcmp(g_applied_network.address, network->address, 4) &&
+        !memcmp(g_applied_network.netmask, network->netmask, 4) &&
+        !memcmp(g_applied_network.gateway, network->gateway, 4)) {
+        /* A confirmed unchanged lease may keep existing TCP sessions. DNS
+         * policy can change independently and is read by its current owner. */
+        g_applied_network = *network;
+        g_ipv4_admitted = 1;
+        return 0;
+    }
+    g_ipv4_admitted = 0;
+    int error = g_libuinet_if ? network_detach() : 0;
     if (!error) error = netd_libuinet_create_interface();
     if (!error) error = netd_libuinet_configure_ipv4();
     if (!error) error = netd_libuinet_configure_default_route();
@@ -3487,13 +3498,15 @@ int netd_libuinet_interface_snapshot(struct netd_interface_snapshot *out)
     out->mtu = link->mtu;
     memcpy(out->mac, link->mac, 6);
     out->carrier = link->carrier;
+    /* Link registration follows a successful dev_open(). It remains UP while
+     * the supplicant is scanning and before acquiring the first IP address. */
+    out->admin_up = 1;
 #if defined(NETD_WITH_LIBUINET)
-    out->admin_up = g_libuinet_if != NULL &&
-        g_libuinet_state == NETD_LIBUINET_READY && g_ipv4_admitted;
-    if (out->admin_up) {
+    if (g_libuinet_if && g_libuinet_state == NETD_LIBUINET_READY && g_ipv4_admitted) {
         memcpy(out->address, g_applied_network.address, 4);
         memcpy(out->netmask, g_applied_network.netmask, 4);
         memcpy(out->broadcast, g_applied_network.broadcast, 4);
+        memcpy(out->gateway, g_applied_network.gateway, 4);
         out->has_address = (out->address[0] | out->address[1] |
             out->address[2] | out->address[3]) != 0;
     }

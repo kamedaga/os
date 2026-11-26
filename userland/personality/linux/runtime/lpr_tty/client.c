@@ -7,7 +7,7 @@ void *lpr_termd_payload(void *page)
     return page == 0 ? 0 : (void *)((uint8_t *)page + PACHA_SERVICE_HEADER_BYTES);
 }
 
-static int64_t lpr_termd_call_with_fd(
+int64_t lpr_termd_call_with_fd(
     uint32_t op,
     pacha_fd_t page_fd,
     void *page,
@@ -63,6 +63,14 @@ static int64_t lpr_termd_call_with_fd(
             PACHA_FD_RIGHT_WAIT |
             PACHA_FD_RIGHT_POLL;
         fds[fd_count].transfer_flags = PACHA_IPC_TRANSFER_MOVE;
+        const termd_ioctl_request_t *io=(const termd_ioctl_request_t*)lpr_termd_payload(page);
+        if (op==TERMD_OP_HANDLE_IOCTL && (io->handle&(UINT64_C(1)<<63)) &&
+            (io->request==0x540e || io->request==0x5602 || io->request==0x4b3a ||
+             io->request==0x4b45 || io->request==0x4b51)) {
+            fds[fd_count].rights=PACHA_FD_RIGHT_INSPECT|PACHA_FD_RIGHT_WAIT|
+                PACHA_FD_RIGHT_POLL|PACHA_FD_RIGHT_CLOSE;
+            fds[fd_count].transfer_flags=0; /* Caller retains its observer. */
+        }
         fd_count++;
     }
 
@@ -389,6 +397,10 @@ void lpr_linux_exit_for_signal(uint32_t sig)
         sig <= LPR_LINUX_SIGNAL_MAX ? lpr_linux_sigactions[sig].handler : 0);
     const uint64_t exit_code = 128u + (uint64_t)sig;
     lpr_linux_prepare_process_exit(exit_code);
+    /* A native exit is a normal exit to the parent's wait; only the
+     * supervisor's kill of this process reports the signal (WIFSIGNALED).
+     * The exit below stays the fallback when it cannot. */
+    (void)lpr_supervisor_terminate_self(sig);
     (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_PROCESS_EXIT, exit_code);
     for (;;) {
     }
@@ -507,6 +519,22 @@ void lpr_fill_termd_signal_state(uint64_t *signal_mask, uint64_t *signal_ignored
     }
 }
 
+int64_t lpr_tty_session_info(uint64_t sid,uint64_t *device,uint64_t *pgrp,uint64_t *ready)
+{
+    *device=*pgrp=*ready=0;
+    if (LPR_TERMD_TTY_ENDPOINT_FD < 16) return 0;
+    void *page=0;
+    const pacha_fd_t page_fd=lpr_create_tty_wire_page(&page);
+    if(page_fd<0) return page_fd;
+    termd_handle_request_t *r=(termd_handle_request_t*)lpr_termd_payload(page);
+    lpr_memset(r,0,sizeof(*r)); r->tty.session_id=sid;
+    uint64_t result=0;
+    int64_t status=lpr_termd_call(TERMD_OP_SESSION_QUERY,page_fd,page,sizeof(*r),&result);
+    if(!status) { *device=result; *pgrp=r->arg1; *ready=r->arg0; }
+    lpr_destroy_tty_wire_page(page_fd,page);
+    return status;
+}
+
 int64_t lpr_tty_open_path(const char *path, uint64_t flags)
 {
     if (path == 0 || LPR_TERMD_TTY_ENDPOINT_FD < 16) {
@@ -514,13 +542,22 @@ int64_t lpr_tty_open_path(const char *path, uint64_t flags)
     }
     uint64_t op = 0;
     uint64_t pts_index = 0;
-    if (lpr_strcmp(path, "/dev/ptmx") == 0) {
+    if (lpr_strcmp(path, "/sys/class/tty/tty0/active") == 0) {
+        op = TERMD_OP_OPEN_VT_ACTIVE;
+    } else if (lpr_strcmp(path, "/dev/ptmx") == 0) {
         op = TERMD_OP_OPEN_PTMX;
     } else if (lpr_strcmp(path, "/dev/tty") == 0) {
         op = TERMD_OP_OPEN_CTTY;
     } else if (lpr_strcmp(path, "/dev/console") == 0) {
         op = TERMD_OP_OPEN_HVC;
         pts_index = 0;
+    } else if (lpr_strncmp(path, "/dev/tty", 8) == 0 && path[8] >= '0' && path[8] <= '9') {
+        const char *p = path + 8;
+        pts_index = 0;
+        while (*p >= '0' && *p <= '9' && pts_index < 64)
+            pts_index = pts_index * 10 + (uint64_t)(*p++ - '0');
+        if (*p || pts_index > 63) return -LPR_LINUX_ENOENT;
+        op = TERMD_OP_OPEN_VT;
     } else {
         pts_index = lpr_parse_pts_index(path);
         if (pts_index != UINT64_MAX) {
@@ -566,19 +603,62 @@ int64_t lpr_tty_open_path(const char *path, uint64_t flags)
         (void)lpr_close_native_fd_if_open((uint64_t)remote_wait_fd);
         return status;
     }
-    const int fd = lpr_tty_fd_alloc(handle, flags, native_wait_fd);
-    if (fd < 0) {
-        (void)lpr_termd_call_handle(TERMD_OP_HANDLE_CLOSE, handle, 0);
+    lpr_tty_backend_t tty={.active=1,.flags=(uint32_t)flags,.handle=handle,
+        .wait_fd.raw=native_wait_fd,.lease_fd.raw=-1};
+    if (handle & (UINT64_C(1)<<63)) tty.reserved1|=LPR_BACKEND_TRANSFER_LEASE;
+    if (op==TERMD_OP_OPEN_PTMX) tty.reserved0=LPR_TTY_BACKEND_PTY_MASTER;
+    if (op==TERMD_OP_OPEN_PTS) tty.reserved0=LPR_TTY_BACKEND_PTY_SLAVE;
+    if (op == TERMD_OP_OPEN_VT) {
+        uint64_t inode=0,kind=0;
+        int64_t error=lpr_filed_open_handle_at((uint64_t)(int64_t)LPR_LINUX_AT_FDCWD,
+            path, LPR_LINUX_O_PATH|LPR_LINUX_O_CLOEXEC, 0, &inode, &kind);
+        if (!error) {
+            kb2_fs_request_t check={.opcode=KB2_FILESYSTEM_OP_FACCESSAT2,
+                .handle=inode,.flags=LPR_LINUX_AT_EMPTY_PATH|0x200u,
+                .mode=(flags&LPR_LINUX_O_ACCMODE)==LPR_LINUX_O_RDONLY ? 4u :
+                    (flags&LPR_LINUX_O_ACCMODE)==LPR_LINUX_O_WRONLY ? 2u : 6u};
+            kb2_fs_response_t response;
+            error=lpr_fs_call(&check,"",0,0,0,0,0,&response,-1,0);
+        }
+        if (error) {
+            if (inode) (void)lpr_filed_close_handle(inode);
+            (void)lpr_termd_call_handle(TERMD_OP_HANDLE_CLOSE,handle,0);
+            (void)lpr_close_native_fd_if_open((uint64_t)native_wait_fd);
+            return error;
+        }
+        tty.metadata=(lpr_filed_backend_t){.active=1,.flags=LPR_LINUX_O_PATH,
+            .handle=inode,.lease_fd.raw=-1};
+    }
+    /* Publish only the complete composite description: fork must never copy
+     * terminal I/O without its pinned inode authority. */
+    const int fd=lpr_fd_alloc_state(LPR_FD_OPS_TTY,flags,0,&tty,sizeof(tty));
+    if (fd<0) {
+        if (tty.metadata.active) (void)lpr_filed_close_handle(tty.metadata.handle);
+        (void)lpr_termd_call_handle(TERMD_OP_HANDLE_CLOSE,handle,0);
         (void)lpr_close_native_fd_if_open((uint64_t)native_wait_fd);
         return fd;
     }
-    lpr_tty_backend_t *tty = lpr_tty_backend((uint64_t)fd);
-    if (tty != 0) {
-        if (op == TERMD_OP_OPEN_PTMX) {
-            tty->reserved0 = LPR_TTY_BACKEND_PTY_MASTER;
-        } else if (op == TERMD_OP_OPEN_PTS) {
-            tty->reserved0 = LPR_TTY_BACKEND_PTY_SLAVE;
-        }
+    if ((handle&(UINT64_C(1)<<63)) && !(handle&TERMD_VT_ACTIVE_HANDLE_BIT) && !(flags&LPR_LINUX_O_NOCTTY)) {
+        const int64_t pid=lpr_linux_getpid(),sid=lpr_linux_getsid(0);
+        uint64_t dev=0,pgrp=0,ready=0;
+        if(pid>0 && pid==sid && !lpr_tty_session_info(sid,&dev,&pgrp,&ready) && !dev)
+            (void)lpr_tty_ioctl((uint64_t)fd,LPR_LINUX_TIOCSCTTY,0);
     }
     return fd;
+}
+
+int64_t lpr_tty_seek(const lpr_tty_backend_t *tty, uint64_t offset, uint64_t whence)
+{
+    if (whence>2) return -LPR_LINUX_EINVAL;
+    if (!tty || !(tty->handle&TERMD_VT_ACTIVE_HANDLE_BIT)) return -LPR_LINUX_ESPIPE;
+    void *page=0;
+    const pacha_fd_t page_fd=lpr_create_tty_wire_page(&page);
+    if(page_fd<0) return page_fd;
+    termd_handle_request_t *r=lpr_termd_payload(page);
+    lpr_memset(r,0,sizeof(*r));
+    r->handle=tty->handle; r->arg0=offset; r->arg1=whence;
+    uint64_t result=0;
+    int64_t status=lpr_termd_call(TERMD_OP_HANDLE_SEEK,page_fd,page,sizeof(*r),&result);
+    lpr_destroy_tty_wire_page(page_fd,page);
+    return status ? status : (int64_t)result;
 }

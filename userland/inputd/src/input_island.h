@@ -26,6 +26,7 @@ enum {
     INPUTD_INPUT_CAP_KEYBOARD = 1u << 0,
     INPUTD_INPUT_CAP_RELATIVE = 1u << 1,
     INPUTD_INPUT_CAP_ABSOLUTE = 1u << 2,
+    INPUTD_INPUT_CAP_TOUCHPAD = 1u << 3,
 };
 
 struct inputd_public_device {

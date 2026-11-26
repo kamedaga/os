@@ -13,7 +13,15 @@ def check(sources):
     scheduler = code_only(sources[PATHS[0]])
     spin = scheduler[scheduler.index('const SchedulerSpinLock ='):scheduler.index('const CpuSchedulerState =')]
     acquire = function_body(spin, 'lock')
-    release = function_body(spin, 'unlock')
+    # T now uses the same release primitive while retaining IF=0 for its
+    # lock-free deadline notification. Audit the primitive and wrapper so the
+    # refactor cannot bypass membership-before-IF or detach-before-store.
+    release = function_body(spin, 'unlockKeepingInterruptsDisabled')
+    wrapper = function_body(spin, 'unlock')
+    if re.sub(r'\s+', '', wrapper) != 'if(self.unlockKeepingInterruptsDisabled())enableInterruptsForSchedulerLock();':
+        errors.append('scheduler: unlock wrapper bypasses checked release primitive')
+    if 'return restore_interrupts;' not in release or 'enableInterruptsForSchedulerLock()' in release:
+        errors.append('scheduler: release primitive must retain IF clear')
     sequence = ('disableInterruptsForSchedulerLock()', 'lock_diagnostics.beforeAcquire(', '@cmpxchgWeak(', 'lock_diagnostics.acquired(')
     positions = [acquire.find(item) for item in sequence]
     if min(positions) < 0 or positions != sorted(positions):

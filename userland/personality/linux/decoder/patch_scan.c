@@ -541,3 +541,64 @@ int lpr_patch_scan_syscalls_resolved(uint8_t *bytes, uint64_t size,
     }
     return 0;
 }
+
+/* ISOLATION.md "Guest executable memory". Every resynchronized decode path
+ * that reaches the WRPKRU candidate at `candidate` must end an instruction
+ * exactly at its 0F and decode `01 EF` (ADD %ebp,%edi) as the next one; then
+ * that ADD is the same instruction as `03 FD` (ADD %edi <- %ebp, same flags).
+ * One disagreeing path leaves the bytes, and the caller's scan refuses the
+ * range: the scan, not this decoder, is the security property. */
+static int lpr_wrpkru_split_add(const ZydisDecoder *decoder, const uint8_t *bytes,
+                                uint64_t size, uint64_t candidate,
+                                lpr_decode_cache_t *cache)
+{
+    if (candidate + 3u > size) return 0;
+    ZydisDecodedInstruction add;
+    if (lpr_decode(decoder, bytes, size, candidate + 1u, &add) != 2 ||
+        add.mnemonic != ZYDIS_MNEMONIC_ADD)
+        return 0;
+    const uint64_t window = candidate > LPR_RESYNC_WINDOW_BYTES
+        ? candidate - LPR_RESYNC_WINDOW_BYTES
+        : 0;
+    const uint64_t last_start = window == 0 ? 0 : window + 15u;
+    uint64_t split_paths = 0;
+    for (uint64_t start = window; start <= last_start && start <= candidate; ++start) {
+        uint64_t pos = start;
+        while (pos <= candidate) {
+            const int length = lpr_decode_cached(decoder, bytes, size, pos, cache, 0);
+            if (length <= 0) break;
+            pos += (uint64_t)length;
+        }
+        if (pos <= candidate) continue; /* not a surviving instruction stream */
+        if (pos != candidate + 1u) return 0;
+        split_paths++;
+    }
+    return split_paths != 0;
+}
+
+int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
+{
+    if (rewritten) *rewritten = 0;
+    if (bytes == 0 && size != 0) return -1;
+    ZydisDecoder decoder;
+    if (ZYAN_FAILED(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64,
+                                     ZYDIS_STACK_WIDTH_64)))
+        return -1;
+    lpr_decode_cache_t cache;
+    for (uint64_t i = 0; i < LPR_DECODE_CACHE_SLOTS; ++i) cache.summaries[i] = 0;
+    uint64_t remaining = 0;
+    for (uint64_t pos = 0; pos + 3u <= size; ++pos) {
+        if (bytes[pos] != 0x0f || bytes[pos + 1u] != 0x01 || bytes[pos + 2u] != 0xef)
+            continue;
+        if (lpr_wrpkru_split_add(&decoder, bytes, size, pos, &cache)) {
+            /* The cache describes the old bytes only around this site; the
+             * rewrite keeps every instruction length, so it stays valid. */
+            bytes[pos + 1u] = 0x03;
+            bytes[pos + 2u] = 0xfd;
+            if (rewritten) ++*rewritten;
+        } else {
+            ++remaining;
+        }
+    }
+    return remaining ? 1 : 0;
+}

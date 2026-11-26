@@ -65,7 +65,7 @@ int main(void)
 {
     lpr_entry_stack_initialize_current();
     struct lpr_entry_context *first = lpr_entry_context_head;
-    assert(first && first->tid == 1);
+    assert(first && first->tid == 1 && lpr_entry_context_index[1] == first);
     assert(lpr_entry_stack_acquire_bootstrap() == (uintptr_t)lpr_entry_bootstrap_stack + LPR_ENTRY_BOOTSTRAP_BYTES);
     uintptr_t saved = ((uintptr_t)lpr_entry_bootstrap_stack + LPR_ENTRY_BOOTSTRAP_BYTES - LPR_SYSCALL_ENTRY_RESERVE_BYTES) & ~(uintptr_t)15;
     memset((void *)saved, 0xa5, LPR_SYSCALL_ENTRY_FRAME_BYTES);
@@ -92,14 +92,15 @@ int main(void)
     assert(lpr_entry_context_head->async_base != first->async_base);
     assert(!closed && !unmapped);
     exited_fd = first->thread_fd;
-    test_tid = 3;
+    test_tid = LPR_ENTRY_INDEX_COUNT + 2;
     lpr_entry_stack_initialize_current();
     assert(closed == 1 && unmapped == 1);
     assert(lpr_entry_context_head->next->tid == 2 && !lpr_entry_context_head->next->next);
+    assert(!lpr_entry_context_index[1] && lpr_entry_context_index[2] == lpr_entry_context_head);
     /* Copied PRIVATE fd numbers are not capabilities in a fork child. */
     lpr_entry_single_stack_top = (uintptr_t)first;
     lpr_entry_stack_after_fork_child();
-    assert(!lpr_entry_single_stack_top);
+    assert(!lpr_entry_single_stack_top && !lpr_entry_context_index[2]);
     assert(!lpr_entry_context_head && closed == 1 && unmapped == 3);
     assert(!lpr_entry_context_lock && !lpr_entry_bootstrap_lock);
     puts("LPR_ENTRY_STACK: relocation, independent stacks, exited reclamation and fork cleanup PASS");

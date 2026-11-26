@@ -61,6 +61,6 @@ int netd_libuinet_perf_buffers(int large, char *reply, size_t capacity);
 struct netd_interface_snapshot {
     uint32_t mtu;
     uint8_t mac[6], carrier, admin_up, has_address;
-    uint8_t address[4], netmask[4], broadcast[4];
+    uint8_t address[4], netmask[4], broadcast[4], gateway[4];
 };
 int netd_libuinet_interface_snapshot(struct netd_interface_snapshot *out);

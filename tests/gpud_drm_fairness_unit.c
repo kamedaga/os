@@ -10,19 +10,21 @@ static int receive_request(struct gpud_drm_service *s,int fd,void *c){(void)s;(v
 int main(void){
  struct gpud_drm_service s={.endpoint_fd=16};
  prime_result=connection_result=public_result=0;
- for(int i=0;i<1000;i++)assert(!gpud_drm_service_receive(&s));
+ for(int i=0;i<1000;i++)assert(!gpud_drm_service_receive(&s, 1));
  assert(prime_calls==500&&connection_calls==250&&public_calls==250);
  prime_calls=connection_calls=public_calls=0;
  prime_result=-EAGAIN;connection_result=public_result=0;
- for(int i=0;i<1000;i++)assert(!gpud_drm_service_receive(&s));
+ for(int i=0;i<1000;i++)assert(!gpud_drm_service_receive(&s, 1));
  assert(connection_calls==500&&public_calls==500);
  prime_calls=connection_calls=public_calls=0;
  prime_result=connection_result=public_result=-EAGAIN;
- assert(gpud_drm_service_receive(&s)==-EAGAIN);
+ assert(gpud_drm_service_receive(&s, 1)==-EAGAIN);
  assert(prime_calls==1&&connection_calls==1&&public_calls==1);
+ public_calls=0;
+ assert(gpud_drm_service_receive(&s, 0)==-EAGAIN && public_calls==0);
  s.prefer_prime=1;prime_result=-EIO;prime_calls=connection_calls=public_calls=0;
- assert(gpud_drm_service_receive(&s)==-EIO&&prime_calls==1&&!connection_calls&&!public_calls);
- s.error=-EPIPE;assert(gpud_drm_service_receive(&s)==-EPIPE);
- assert(gpud_drm_service_receive(0)==-EINVAL);
+ assert(gpud_drm_service_receive(&s, 1)==-EIO&&prime_calls==1&&!connection_calls&&!public_calls);
+ s.error=-EPIPE;assert(gpud_drm_service_receive(&s, 1)==-EPIPE);
+ assert(gpud_drm_service_receive(0, 1)==-EINVAL);
  puts("actual receive: bounded PRIME/connection/public fairness, fallback, fatal error PASS");
 }

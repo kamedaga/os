@@ -52,6 +52,47 @@ int main(void)
     filed_exec_string_ref_t invalid={0,4};
     request=(filed_exec_path_t){.argv=&invalid,.argc=1,.strings=short_string,.string_bytes=3};
     assert(filed_exec_payload_encode(&request,&encoded,&size)==-22);
+
+    /* Runtime variant: carried next to flags, validated on both sides,
+     * only with FILED_EXEC_LINUX_LPR, and moved along by a script rewrite. */
+    char vstrings[]="/tmp/s\0isolated\0bad/name\0";
+    filed_exec_string_ref_t varg={0,7};
+    request=(filed_exec_path_t){.path="/tmp/s",.flags=FILED_EXEC_LINUX_LPR,.argc=1,
+        .argv=&varg,.strings=vstrings,.string_bytes=sizeof(vstrings),
+        .lpr_variant={7,9}};
+    assert(filed_exec_payload_encode(&request,&encoded,&size)==0);
+    assert(filed_exec_payload_decode(encoded,size,request.path,0,request.flags,&decoded)==0);
+    assert(strcmp(filed_exec_string(&decoded,decoded.lpr_variant),"isolated")==0);
+    assert(lpr_exec_rewrite_script_request(&decoded,"/bin/sh","","/tmp/s")==0);
+    assert(strcmp(filed_exec_string(&decoded,decoded.lpr_variant),"isolated")==0);
+    filed_exec_payload_destroy(&decoded);
+    /* Tampered wire variants: a path separator, no LPR flag, overlap. */
+    uint8_t *tampered=malloc(size);
+    assert(tampered);
+    memcpy(tampered,encoded,size);
+    const uint64_t voff=KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_OFFSET_OFFSET;
+    uint64_t at=0;
+    for(unsigned i=0;i<8;++i) at|=(uint64_t)tampered[voff+i]<<(8*i);
+    tampered[at+1]='/';
+    assert(filed_exec_payload_decode(tampered,size,request.path,0,request.flags,&decoded)==-22);
+    memcpy(tampered,encoded,size);
+    wr64(tampered+KB2_FILESYSTEM_EXEC_PAYLOAD_FLAGS_OFFSET,0);
+    assert(filed_exec_payload_decode(tampered,size,request.path,0,0,&decoded)==-22);
+    memcpy(tampered,encoded,size);
+    wr64(tampered+voff,KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE);
+    assert(filed_exec_payload_decode(tampered,size,request.path,0,request.flags,&decoded)==-22);
+    free(tampered);
+    free(encoded);
+    request.lpr_variant=(filed_exec_string_ref_t){16,9};
+    assert(filed_exec_payload_encode(&request,&encoded,&size)==-22);
+    request.lpr_variant=(filed_exec_string_ref_t){7,9};
+    request.flags=0;
+    assert(filed_exec_payload_encode(&request,&encoded,&size)==-22);
+    assert(filed_exec_lpr_variant_valid("default",7));
+    assert(filed_exec_lpr_variant_valid("a-0",3));
+    assert(!filed_exec_lpr_variant_valid("A",1) && !filed_exec_lpr_variant_valid("..",2));
+    assert(!filed_exec_lpr_variant_valid("",0));
+    assert(!filed_exec_lpr_variant_valid("0123456789012345678901234567890123",32));
     puts("filed dynamic exec ABI: PASS");
     return 0;
 }

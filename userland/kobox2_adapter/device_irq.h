@@ -5,6 +5,7 @@
 #include <pacha/abi.h>
 #include "device_irq_queue.h"
 #include <stdatomic.h>
+#include <stdbool.h>
 
 /* Current native per-device lease limit; hardware may support fewer entries. */
 #define PH_IRQ_ROUTES 16u
@@ -16,12 +17,14 @@ struct ph_irq_config {
     uint64_t native_device;
     uint64_t generation;
     uint32_t cpu_count;
+    bool allow_intx;
     uint64_t *cookie_sequence;
 };
 
 struct ph_irq_native_route {
     pacha_fd_t fd;
     unsigned int retired;
+    bool level;
     uint64_t count;
 };
 

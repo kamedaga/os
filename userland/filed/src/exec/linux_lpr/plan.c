@@ -1,5 +1,6 @@
 #include "filed/exec_linux_lpr.h"
 #include "internal.h"
+#include "runtime_variant.h"
 #include "filed/exec.h"
 
 #include <stdio.h>
@@ -27,9 +28,10 @@ static const char *lpr_exec_interpreter_namespace_path(const char *interp_path)
 }
 
 static int lpr_exec_read_runtime_image(filed_runtime_t *runtime,
-    lpr_exec_image_t *image, uint64_t *entry)
+    lpr_exec_runtime_choice_t *choice, lpr_exec_image_t *image, uint64_t *entry)
 {
-    int status = lpr_exec_read_absolute_image(runtime, LPR_IMAGE_RUNTIME_PATH, image);
+    int status = lpr_exec_read_absolute_image(runtime, choice->path, image);
+    if (!status) status = lpr_exec_apply_runtime_note(image, choice);
     if (!status) status = lpr_exec_image_find_symbol(image,
         LPR_IMAGE_SYSCALL_ENTRY_SYMBOL, entry);
     if (!status && !*entry) status = -8;
@@ -359,6 +361,7 @@ static void lpr_exec_record_one_metric(
 
 static int load_plan(
     filed_runtime_t *runtime,
+    const filed_exec_path_t *request,
     const lpr_exec_file_t *main_file,
     const lpr_exec_meta_t *main_meta,
     const struct pacha_process_fd_grant *grants, uint64_t grant_count,
@@ -394,10 +397,15 @@ static int load_plan(
         goto cleanup;
     }
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    status = lpr_exec_read_runtime_image(runtime, &owned_image, &syscall_entry_offset);
+    lpr_exec_runtime_choice_t choice;
+    status = lpr_exec_choose_runtime(runtime, request, &choice);
+    if (status == 0) {
+        status = lpr_exec_read_runtime_image(runtime, &choice, &owned_image, &syscall_entry_offset);
+    }
     LPR_EXEC_STAGE_RECORD("get_lpr_runtime", stage_start, stage_start_cycles);
     if (status != 0) {
-        fprintf(stderr, "[filed] linux-lpr: runtime missing path=%s status=%d\n", LPR_IMAGE_RUNTIME_PATH, status);
+        fprintf(stderr, "[filed] linux-lpr: runtime unusable path=%s status=%d\n",
+            choice.path[0] ? choice.path : "(none)", status);
         goto cleanup;
     }
 
@@ -412,7 +420,10 @@ static int load_plan(
         PACHA_FD_RIGHT_MAP_INTO |
         PACHA_FD_RIGHT_SET_CONTEXT;
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count);
+    /* Without PKE the kernel refuses a gated create: an isolated variant
+     * never silently degrades into an unisolated process. */
+    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants,
+        grant_count, choice.gated ? &choice.gate : NULL);
     LPR_EXEC_STAGE_RECORD("process_create", stage_start, stage_start_cycles);
     if (process_fd < 16) {
         fprintf(stderr,
@@ -422,15 +433,26 @@ static int load_plan(
         goto cleanup;
     }
     plan->process_fd = process_fd;
+    plan->pkru_gate_word = choice.gated ?
+        (uint64_t)choice.gate.mask | ((uint64_t)choice.gate.value << 32) : 0;
+    /* The gate admits SYSCALL only with the key fully open; the guest runs
+     * with both of its bits (AD, WD) set, i.e. PKRU == mask. */
+    plan->initial_pkru = choice.gated ? choice.gate.mask : 0;
 
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
+    /* An isolated runtime lives at the base of its window with its key on
+     * every segment, and the rest of the window, the guard and the tail are
+     * reserved before any thread exists (ISOLATION.md). */
     status = lpr_exec_load_image_with_low_layout_into_process(
         process_fd,
         lpr_image,
-        LPR_IMAGE_RUNTIME_BASE_VA,
+        choice.gated ? LPR_ISOLATION_WINDOW_BASE : LPR_IMAGE_RUNTIME_BASE_VA,
         0,
         syscall_entry_offset,
+        choice.pkey,
         &lpr_loaded);
+    if (status == 0 && choice.gated)
+        status = lpr_exec_reserve_isolation_layout(process_fd, lpr_loaded.end, choice.pkey);
     LPR_EXEC_STAGE_RECORD("load_lpr_runtime", stage_start, stage_start_cycles);
     if (status != 0) {
         fprintf(stderr,
@@ -453,6 +475,7 @@ static int load_plan(
         main_meta,
         LPR_IMAGE_MAIN_DYN_BASE_VA,
         1,
+        choice.gated,
         &file_map_batch,
         &main_loaded);
     LPR_EXEC_STAGE_RECORD("load_main", stage_start, stage_start_cycles);
@@ -503,6 +526,7 @@ static int load_plan(
             interp_meta,
             LPR_IMAGE_INTERP_DYN_BASE_VA,
             1,
+            choice.gated,
             &file_map_batch,
             &interp_loaded);
         LPR_EXEC_STAGE_RECORD("load_interpreter", stage_start, stage_start_cycles);
@@ -619,7 +643,8 @@ static int filed_exec_linux_lpr_handle_mode(
     pacha_fd_t bootstrap_fd,
     int start_thread,
     pacha_fd_t *out_process_fd,
-    pacha_fd_t *out_thread_fd)
+    pacha_fd_t *out_thread_fd,
+    uint64_t *out_pkru_gate_word)
 {
     lpr_exec_file_t file;
     lpr_exec_meta_t meta;
@@ -724,7 +749,7 @@ static int filed_exec_linux_lpr_handle_mode(
         return status;
     }
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    status = load_plan(runtime, &file, &meta, prepared, prepared_count, &plan);
+    status = load_plan(runtime, request, &file, &meta, prepared, prepared_count, &plan);
     LPR_EXEC_STAGE_RECORD_TO("load_plan", stage_start, stage_start_cycles, load_plan_cycles);
     lpr_exec_free_meta(&meta);
     if (script_context.owns_file) {
@@ -754,6 +779,7 @@ static int filed_exec_linux_lpr_handle_mode(
     }
     *out_process_fd = plan.process_fd;
     *out_thread_fd = plan.thread_fd;
+    if (out_pkru_gate_word != NULL) *out_pkru_gate_word = plan.pkru_gate_word;
     total_before_reply_cycles = lpr_exec_metric_span(
         "total_before_reply",
         total_start,
@@ -808,7 +834,8 @@ int filed_exec_linux_lpr_handle(
         bootstrap_fd,
         (request->flags & FILED_EXEC_DEFER_START) == 0,
         out_process_fd,
-        out_thread_fd);
+        out_thread_fd,
+        NULL);
 }
 
 int filed_exec_linux_lpr_prepare_self(
@@ -816,9 +843,10 @@ int filed_exec_linux_lpr_prepare_self(
     filed_handle_id_t handle_id,
     const filed_exec_path_t *request,
     pacha_fd_t *out_process_fd,
-    pacha_fd_t *out_thread_fd)
+    pacha_fd_t *out_thread_fd,
+    uint64_t *out_pkru_gate_word)
 {
-    if (request == NULL) {
+    if (request == NULL || out_pkru_gate_word == NULL) {
         return -22;
     }
     /* exec_self returns the manifest capability to the current process.  It
@@ -836,5 +864,6 @@ int filed_exec_linux_lpr_prepare_self(
         -1,
         0,
         out_process_fd,
-        out_thread_fd);
+        out_thread_fd,
+        out_pkru_gate_word);
 }

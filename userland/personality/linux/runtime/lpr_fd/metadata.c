@@ -80,6 +80,75 @@ int64_t lpr_linux_shared_file_vmo(
         out_file_size, 0, 0);
 }
 
+/* Fault/signal diagnostics can write stderr on the small async stack.
+ * Keep the eventfd overflow wait graph off every ordinary write's frame. */
+static __attribute__((noinline)) int64_t lpr_eventfd_write(
+    uint64_t fd, uint64_t buf, uint64_t count, unsigned *wait_not_ready)
+{
+    if (count < sizeof(uint64_t)) {
+        return -LPR_LINUX_EINVAL;
+    }
+    if (buf == 0) {
+        return -LPR_LINUX_EFAULT;
+    }
+    const uint64_t value = *(const uint64_t *)(uintptr_t)buf;
+    if (value == UINT64_MAX) return -LPR_LINUX_EINVAL;
+    lpr_event_backend_t *event = lpr_event_backend(fd);
+#if defined(LPR_GLYCIN_DIAG) && LPR_GLYCIN_DIAG
+    if (__atomic_load_n(&lpr_glycin_diag_armed, __ATOMIC_ACQUIRE) != 0u) {
+        lpr_glycin_diag_event(
+            "event.write.enter", fd, event->counter,
+            event->notify_pending, (int64_t)value);
+    }
+#endif
+    for (;;) {
+        uint64_t counter = __atomic_load_n(
+            lpr_event_counter(event), __ATOMIC_ACQUIRE);
+        while (counter <= (UINT64_MAX - 1u) - value) {
+            if (__atomic_compare_exchange_n(
+                    lpr_event_counter(event),
+                    &counter,
+                    counter + value,
+                    0,
+                    __ATOMIC_ACQ_REL,
+                    __ATOMIC_ACQUIRE))
+            {
+                /* eventfd wakes EPOLLIN on every successful write, even
+                 * while already readable (for example mio::Waker). */
+                lpr_event_counter_publish(event, 1u);
+                lpr_event_backend_notify(event);
+#if defined(LPR_GLYCIN_DIAG) && LPR_GLYCIN_DIAG
+                if (__atomic_load_n(
+                        &lpr_glycin_diag_armed,
+                        __ATOMIC_ACQUIRE) != 0u)
+                {
+                    lpr_glycin_diag_event(
+                        "event.write.exit", fd,
+                        __atomic_load_n(
+                            lpr_event_counter(event), __ATOMIC_ACQUIRE),
+                        __atomic_load_n(
+                            &event->notify_pending, __ATOMIC_ACQUIRE),
+                        (int64_t)value);
+                }
+#endif
+                return (int64_t)sizeof(uint64_t);
+            }
+        }
+        if ((event->flags & LPR_LINUX_O_NONBLOCK) != 0)
+            return -LPR_LINUX_EAGAIN;
+        lpr_wait_graph_t graph;
+        lpr_wait_deadline_t deadline;
+        lpr_wait_graph_init(&graph);
+        int64_t wait_status = lpr_wait_graph_add_fd(
+            &graph, fd, 0x0004u);
+        if (wait_status == 0)
+            wait_status = lpr_wait_deadline_init(&deadline, -1);
+        if (wait_status == 0)
+            wait_status = lpr_wait_graph_block(&graph, &deadline, wait_not_ready);
+        if (wait_status != 0) return wait_status;
+    }
+}
+
 int64_t lpr_backend_write(uint64_t fd, uint64_t buf, uint64_t count, unsigned *wait_not_ready __attribute__((unused)))
 {
     if (lpr_audio_backend(fd)) return lpr_audio_write(fd, buf, count);
@@ -99,70 +168,8 @@ int64_t lpr_backend_write(uint64_t fd, uint64_t buf, uint64_t count, unsigned *w
     if (lpr_linux_tty_fd_active(fd)) {
         return lpr_tty_io(TERMD_OP_HANDLE_WRITE, fd, buf, count, wait_not_ready);
     }
-    if (lpr_linux_eventfd_active(fd)) {
-        if (count < sizeof(uint64_t)) {
-            return -LPR_LINUX_EINVAL;
-        }
-        if (buf == 0) {
-            return -LPR_LINUX_EFAULT;
-        }
-        const uint64_t value = *(const uint64_t *)(uintptr_t)buf;
-        if (value == UINT64_MAX) return -LPR_LINUX_EINVAL;
-        lpr_event_backend_t *event = lpr_event_backend(fd);
-#if defined(LPR_GLYCIN_DIAG) && LPR_GLYCIN_DIAG
-        if (__atomic_load_n(&lpr_glycin_diag_armed, __ATOMIC_ACQUIRE) != 0u) {
-            lpr_glycin_diag_event(
-                "event.write.enter", fd, event->counter,
-                event->notify_pending, (int64_t)value);
-        }
-#endif
-        for (;;) {
-            uint64_t counter = __atomic_load_n(
-                lpr_event_counter(event), __ATOMIC_ACQUIRE);
-            while (counter <= (UINT64_MAX - 1u) - value) {
-                if (__atomic_compare_exchange_n(
-                        lpr_event_counter(event),
-                        &counter,
-                        counter + value,
-                        0,
-                        __ATOMIC_ACQ_REL,
-                        __ATOMIC_ACQUIRE))
-                {
-                    /* eventfd wakes EPOLLIN on every successful write, even
-                     * while already readable (for example mio::Waker). */
-                    lpr_event_counter_publish(event, 1u);
-                    lpr_event_backend_notify(event);
-#if defined(LPR_GLYCIN_DIAG) && LPR_GLYCIN_DIAG
-                    if (__atomic_load_n(
-                            &lpr_glycin_diag_armed,
-                            __ATOMIC_ACQUIRE) != 0u)
-                    {
-                        lpr_glycin_diag_event(
-                            "event.write.exit", fd,
-                            __atomic_load_n(
-                                lpr_event_counter(event), __ATOMIC_ACQUIRE),
-                            __atomic_load_n(
-                                &event->notify_pending, __ATOMIC_ACQUIRE),
-                            (int64_t)value);
-                    }
-#endif
-                    return (int64_t)sizeof(uint64_t);
-                }
-            }
-            if ((event->flags & LPR_LINUX_O_NONBLOCK) != 0)
-                return -LPR_LINUX_EAGAIN;
-            lpr_wait_graph_t graph;
-            lpr_wait_deadline_t deadline;
-            lpr_wait_graph_init(&graph);
-            int64_t wait_status = lpr_wait_graph_add_fd(
-                &graph, fd, 0x0004u);
-            if (wait_status == 0)
-                wait_status = lpr_wait_deadline_init(&deadline, -1);
-            if (wait_status == 0)
-                wait_status = lpr_wait_graph_block(&graph, &deadline, wait_not_ready);
-            if (wait_status != 0) return wait_status;
-        }
-    }
+    if (lpr_linux_eventfd_active(fd))
+        return lpr_eventfd_write(fd, buf, count, wait_not_ready);
     if (lpr_pipe_fd_is_active(fd)) {
         lpr_pipe_backend_t *pipe = lpr_pipe_backend(fd);
         if (pipe == 0 || !pipe->writable || pipe->native.raw < 0) {
@@ -353,6 +360,14 @@ int64_t lpr_linux_lseek(uint64_t fd, uint64_t offset, uint64_t whence)
 
     int64_t result = -LPR_LINUX_ESPIPE;
     GUI_SEEK_MARK(0);
+    if (pin.ops_id == LPR_FD_OPS_TTY) {
+        result = lpr_tty_seek(pin.state, offset, whence);
+        goto out;
+    }
+    if (pin.ops_id == LPR_FD_OPS_CGROUP) {
+        result = lpr_cgroup_seek(pin.state, offset, whence);
+        goto out;
+    }
     if (pin.ops_id == LPR_FD_OPS_INSTALL_DISK) {
         uint64_t next = 0;
         if (whence <= 1) {
@@ -642,8 +657,9 @@ int64_t lpr_linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
 }
 
 
-int64_t lpr_backend_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)))
+int64_t lpr_backend_ioctl(const lpr_fd_pin_t *pin, uint64_t request, uint64_t arg, unsigned *wait_not_ready __attribute__((unused)))
 {
+    const uint64_t fd = pin->fd;
     if (request == LPR_LINUX_FIONBIO) {
         if (arg == 0) {
             return -LPR_LINUX_EFAULT;
@@ -659,6 +675,8 @@ int64_t lpr_backend_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned 
         return lpr_linux_fcntl(fd, LPR_LINUX_F_SETFL, flags);
     }
     if (request == LPR_LINUX_FIONREAD) {
+        if (lpr_linux_inotify_active(fd))
+            return lpr_linux_inotify_fionread(fd, arg);
         const lpr_pipe_backend_t *pipe = lpr_pipe_backend(fd);
         if (pipe != 0) {
             if (arg == 0 || !lpr_user_range_plausible(arg, sizeof(int)))
@@ -673,20 +691,20 @@ int64_t lpr_backend_ioctl(uint64_t fd, uint64_t request, uint64_t arg, unsigned 
             return 0;
         }
     }
-    if (lpr_linux_dmabuf_fd_active(fd)) {
+    if (pin->ops_id == LPR_FD_OPS_DMABUF) {
         return lpr_dmabuf_ioctl(fd, request, arg);
     }
-    if (lpr_block_backend(fd)) {
+    if (pin->ops_id == LPR_FD_OPS_INSTALL_DISK) {
         return lpr_block_ioctl(fd, request, arg);
     }
-    if (lpr_audio_backend(fd)) return lpr_audio_ioctl(fd, request, arg);
-    if (lpr_linux_input_fd_active(fd)) {
+    if (pin->ops_id == LPR_FD_OPS_AUDIO) return lpr_audio_ioctl(fd, request, arg);
+    if (pin->ops_id == LPR_FD_OPS_INPUT) {
         return lpr_input_ioctl(fd, request, arg);
     }
-    if (lpr_linux_drm_fd_active(fd)) {
-        return lpr_drm_ioctl(fd, request, arg, wait_not_ready);
+    if (pin->ops_id == LPR_FD_OPS_DRM) {
+        return lpr_drm_ioctl(pin->state, request, arg, wait_not_ready);
     }
-    if (lpr_linux_tty_fd_active(fd)) {
+    if (pin->ops_id == LPR_FD_OPS_TTY) {
         return lpr_tty_ioctl(fd, request, arg);
     }
     switch (request) {
@@ -886,8 +904,22 @@ int64_t lpr_backend_fstat(uint64_t fd, uint64_t statbuf)
         return 0;
     }
     if (lpr_linux_tty_fd_active(fd)) {
+        const lpr_tty_backend_t *tty=lpr_tty_backend(fd);
+        if (tty->metadata.active) {
+            int64_t status=lpr_filed_fd_binding(fd);
+            uint8_t wire[KB2_FILESYSTEM_STATX_SIZE];
+            if (!status) status=fs_stat(tty->metadata.handle,"",LPR_LINUX_AT_EMPTY_PATH,0x7ffu,wire);
+            if (!status) lpr_write_linux_stat((void*)(uintptr_t)statbuf,wire);
+            return status;
+        }
         lpr_linux_stat_t *st = (lpr_linux_stat_t *)(uintptr_t)statbuf;
         lpr_memset(st, 0, sizeof(*st));
+        if (lpr_tty_backend(fd)->handle & TERMD_VT_ACTIVE_HANDLE_BIT) {
+            st->st_ino=0x7674616374697665ull; st->st_nlink=1;
+            st->st_mode=LPR_LINUX_S_IFREG|0444u;
+            st->st_size=4096; st->st_blksize=4096;
+            return 0;
+        }
         st->st_ino = 0x74747900ull + fd;
         st->st_nlink = 1;
         /* The virtual PTY already reports mode 0620. Expose its matching
@@ -896,6 +928,12 @@ int64_t lpr_backend_fstat(uint64_t fd, uint64_t statbuf)
         st->st_gid = 5;
         st->st_mode = LPR_LINUX_S_IFCHR | 0620u;
         st->st_rdev = 0x8800ull;
+        if (lpr_tty_backend(fd)->handle & (UINT64_C(1)<<63)) {
+            uint32_t dev = 0;
+            const int64_t result=lpr_tty_ioctl(fd,0x80045432,(uint64_t)(uintptr_t)&dev);
+            if(result) return result;
+            st->st_rdev=dev;
+        }
         st->st_blksize = 4096;
         return 0;
     }
@@ -951,6 +989,8 @@ int64_t lpr_linux_newfstatat(uint64_t dirfd, uint64_t path_raw, uint64_t statbuf
         return lpr_linux_fstat(dirfd, statbuf, wait_not_ready);
     }
     if (path[0] == '\0') return -LPR_LINUX_ENOENT;
+    int64_t cg_status;
+    if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_STAT, statbuf, &cg_status)) return cg_status;
     uint64_t proc_pid = 0;
     int64_t proc_status = 0;
     if (lpr_linux_proc_pid_directory(path, &proc_pid, &proc_status)) {
@@ -1019,7 +1059,7 @@ int64_t lpr_linux_newfstatat(uint64_t dirfd, uint64_t path_raw, uint64_t statbuf
     }
     /* Virtual proc/device descriptors belong to LPR, not the FileD namespace.
      * Keep their existing handling; regular filesystem paths need no Linux FD. */
-    const int virtual_path =
+    const int virtual_path = !lpr_strcmp(path,"/sys/class/tty/tty0/active") ||
         (lpr_strncmp(path, "/proc", 5) == 0 && (path[5] == '/' || path[5] == '\0')) ||
         (lpr_strncmp(path, "/dev", 4) == 0 && (path[4] == '/' || path[4] == '\0'));
     const int device_path = lpr_strncmp(path, "/dev", 4) == 0 &&
@@ -1113,7 +1153,8 @@ int64_t lpr_linux_statx(
     if (!path) return -LPR_LINUX_EFAULT;
     const int native_descriptor = (flags & LPR_LINUX_AT_EMPTY_PATH) && !path[0] &&
         !lpr_fd_is_filed(dirfd);
-    const int virtual_path = native_descriptor || (lpr_strncmp(path, "/proc", 5) == 0 &&
+    const int virtual_path = native_descriptor || !lpr_strcmp(path,"/sys/class/tty/tty0/active") || lpr_cgroup_active(dirfd) ||
+        (lpr_strncmp(path, "/sys/fs/cgroup", 14) == 0 && (!path[14] || path[14] == '/')) || (lpr_strncmp(path, "/proc", 5) == 0 &&
         (path[5] == '/' || !path[5])) || (lpr_strncmp(path, "/dev", 4) == 0 &&
         (path[4] == '/' || !path[4]));
     const int device_path = lpr_strncmp(path, "/dev", 4) == 0 &&
@@ -1188,6 +1229,8 @@ int64_t lpr_linux_faccessat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, ui
 {
     const char *path = (const char *)(uintptr_t)path_raw;
     int64_t proc_status;
+    if ((mode & ~7u) || (flags & ~(0x100u | 0x200u | 0x1000u))) return -LPR_LINUX_EINVAL;
+    if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_ACCESS, mode, &proc_status)) return proc_status;
     if (lpr_linux_proc_snapshot_access(path, mode, flags, &proc_status))
         return proc_status;
     uint64_t handle;
@@ -1196,7 +1239,36 @@ int64_t lpr_linux_faccessat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, ui
     kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_FACCESSAT2,
         .handle = handle, .mode = mode, .flags = flags};
     kb2_fs_response_t response;
-    return lpr_fs_call(&request, path, 0, 0, 0, 0, 0, &response, -1, 0);
+    status = lpr_fs_call(&request, path, 0, 0, 0, 0, 0, &response, -1, 0);
+    /* FileD has no inode for the foreground-VT alias before the first open.
+     * Use the same virtual descriptor resolution as stat, without acquiring
+     * a controlling terminal. Never hide an existing inode's access denial. */
+    if (status != -LPR_LINUX_ENOENT ||
+        (lpr_strcmp(path,"/dev/tty0") &&
+         lpr_strcmp(path,"/sys/class/tty/tty0/active"))) return status;
+    lpr_linux_stat_t st;
+    unsigned wait=0;
+    status=lpr_linux_newfstatat(dirfd,path_raw,(uint64_t)(uintptr_t)&st,
+        flags & LPR_LINUX_AT_SYMLINK_NOFOLLOW,&wait);
+    if(status || !mode) return status;
+    const int64_t uid=(flags & 0x200u) ? lpr_linux_geteuid() : lpr_linux_getuid();
+    const int64_t gid=(flags & 0x200u) ? lpr_linux_getegid() : lpr_linux_getgid();
+    if(uid<0) return uid;
+    if(gid<0) return gid;
+    if(!uid) return (mode&1u) && !(st.st_mode&0111u) ? -LPR_LINUX_EACCES : 0;
+    unsigned shift=0;
+    if((uint64_t)uid==st.st_uid) shift=6;
+    else {
+        int member=(uint64_t)gid==st.st_gid;
+        if(!member) {
+            uint32_t groups[LPRS_MAX_GROUPS];
+            int64_t count=lpr_linux_getgroups(LPRS_MAX_GROUPS,(uint64_t)(uintptr_t)groups);
+            if(count<0) return count;
+            for(int64_t i=0;i<count;i++) if(groups[i]==st.st_gid) member=1;
+        }
+        if(member) shift=3;
+    }
+    return (((st.st_mode>>shift)&mode)==mode) ? 0 : -LPR_LINUX_EACCES;
 }
 
 
@@ -1219,20 +1291,31 @@ int64_t lpr_linux_open_metadata(uint64_t dirfd, uint64_t path_raw, uint64_t flag
 
 int64_t lpr_linux_fchmod(uint64_t fd, uint64_t mode)
 {
-    const int64_t binding_status = lpr_filed_fd_binding(fd);
+    const int64_t binding_status=lpr_filed_fd_binding(fd);
     if (binding_status) return binding_status;
-    const lpr_filed_backend_t *file = lpr_filed_backend(fd);
-    if (!file) return -LPR_LINUX_EBADF;
-    kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_FCHMODAT,
-        .handle = file->handle, .mode = mode, .flags = LPR_LINUX_AT_EMPTY_PATH};
+    lpr_fd_pin_t pin;
+    if (fd>LPR_LINUX_FD_MAX || lpr_fd_table_pin(&lpr_control_fd_table,(uint32_t)fd,&pin))
+        return -LPR_LINUX_EBADF;
+    const lpr_filed_backend_t *file=pin.ops_id==LPR_FD_OPS_FILED ? pin.state :
+        pin.ops_id==LPR_FD_OPS_TTY ? &((lpr_tty_backend_t*)pin.state)->metadata : NULL;
+    if (!file || !file->active) { lpr_fd_unpin(&pin); return -LPR_LINUX_EBADF; }
+    kb2_fs_request_t request={.opcode=KB2_FILESYSTEM_OP_FCHMODAT,
+        .handle=file->handle,.mode=mode,.flags=LPR_LINUX_AT_EMPTY_PATH};
     kb2_fs_response_t response;
-    return lpr_fs_call(&request, "", 0, 0, 0, 0, 0, &response, -1, 0);
+    int64_t status=lpr_fs_call(&request,"",0,0,0,0,0,&response,-1,0);
+    lpr_fd_unpin(&pin);
+    return status;
 }
 
 
 int64_t lpr_linux_fchmodat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, uint64_t flags)
 {
     const char *path = (const char *)(uintptr_t)path_raw;
+    uint64_t source_fd;
+    if (!flags && lpr_linux_proc_self_fd_number(path,&source_fd)) {
+        int64_t status=lpr_linux_fchmod(source_fd,mode);
+        return status==-LPR_LINUX_EBADF ? -LPR_LINUX_ENOENT : status;
+    }
     uint64_t handle;
     const int64_t status = lpr_dir_handle_for(dirfd, path, &handle);
     if (status) return status;
@@ -1360,6 +1443,15 @@ uint16_t lpr_dirent_reclen(uint64_t name_len)
 
 int64_t lpr_linux_getdents64(uint64_t fd, uint64_t buf, uint64_t count)
 {
+    lpr_fd_pin_t cg_pin;
+    if (fd <= LPR_LINUX_FD_MAX && !lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, &cg_pin)) {
+        if (cg_pin.ops_id == LPR_FD_OPS_CGROUP) {
+            int64_t status = (cg_pin.effective_rights & LPR_FD_RIGHT_READ) ?
+                lpr_cgroup_getdents(&cg_pin, buf, count) : -LPR_LINUX_EBADF;
+            lpr_fd_unpin(&cg_pin); return status;
+        }
+        lpr_fd_unpin(&cg_pin);
+    }
     if (!lpr_fd_is_filed(fd)) return -LPR_LINUX_EBADF;
     if (!buf && count) return -LPR_LINUX_EFAULT;
     const int64_t proc_status = lpr_linux_proc_getdents64(fd, buf, count);

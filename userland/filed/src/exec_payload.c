@@ -39,6 +39,11 @@ int filed_exec_payload_encode(const filed_exec_path_t *r, uint8_t **out,
         (r->inherit_fd_count && !r->fd_grants) ||
         (r->inherit_handle_count && !r->inherit_handles) ||
         (r->fd_patch_count && !r->fd_patches)) return -22;
+    const int has_variant = !filed_exec_string_ref_empty(r->lpr_variant);
+    if (has_variant && (!(r->flags & FILED_EXEC_LINUX_LPR) ||
+        !filed_exec_string_ref_valid(r, r->lpr_variant) ||
+        !filed_exec_lpr_variant_valid(r->strings + r->lpr_variant.offset,
+            r->lpr_variant.length - 1))) return -22;
     *out = NULL;
     *out_size = 0;
     size_t size = KB2_FILESYSTEM_EXEC_PAYLOAD_SIZE;
@@ -54,6 +59,10 @@ int filed_exec_payload_encode(const filed_exec_path_t *r, uint8_t **out,
         if (status) return status;
     }
     size_t string_offset = size;
+    if (has_variant) {
+        int status = charge(&size, r->lpr_variant.length, 1);
+        if (status) return status;
+    }
     for (unsigned list = 0; list < 2; ++list) {
         uint64_t count = list ? r->envc : r->argc;
         const filed_exec_string_ref_t *refs = list ? r->envp : r->argv;
@@ -66,6 +75,13 @@ int filed_exec_payload_encode(const filed_exec_path_t *r, uint8_t **out,
     uint8_t *p = calloc(1, size);
     if (!p) return -12;
     wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_FLAGS_OFFSET, r->flags);
+    if (has_variant) {
+        wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_OFFSET_OFFSET, string_offset);
+        wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_LENGTH_OFFSET, r->lpr_variant.length);
+        memcpy(p + string_offset, r->strings + r->lpr_variant.offset,
+               (size_t)r->lpr_variant.length);
+        string_offset += (size_t)r->lpr_variant.length;
+    }
     wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_ARGC_OFFSET, r->argc);
     wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_ENVC_OFFSET, r->envc);
     wr64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_INHERIT_FD_COUNT_OFFSET, r->inherit_fd_count);
@@ -179,6 +195,17 @@ int filed_exec_payload_decode(const uint8_t *p, size_t size, const char *path,
                 if (lengths[j] && refs[i].offset < offsets[j] + lengths[j] &&
                     offsets[j] < refs[i].offset + refs[i].length) goto invalid;
         }
+    }
+    r->lpr_variant.offset = rd64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_OFFSET_OFFSET);
+    r->lpr_variant.length = rd64(p + KB2_FILESYSTEM_EXEC_PAYLOAD_LPR_VARIANT_LENGTH_OFFSET);
+    if (!filed_exec_string_ref_empty(r->lpr_variant)) {
+        if (!(flags & FILED_EXEC_LINUX_LPR) ||
+            !string_region(r->lpr_variant.offset, r->lpr_variant.length, p, size) ||
+            !filed_exec_lpr_variant_valid((const char *)p + r->lpr_variant.offset,
+                r->lpr_variant.length - 1)) goto invalid;
+        for (unsigned j = 0; j < 5; ++j)
+            if (lengths[j] && r->lpr_variant.offset < offsets[j] + lengths[j] &&
+                offsets[j] < r->lpr_variant.offset + r->lpr_variant.length) goto invalid;
     }
     for (uint64_t i = 0; i < counts[2]; ++i) {
         const uint8_t *q = p + offsets[2] + i * KB2_FILESYSTEM_EXEC_GRANT_SIZE;

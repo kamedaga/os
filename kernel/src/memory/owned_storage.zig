@@ -206,6 +206,13 @@ pub const Owner = struct {
     /// all retired grants to the independent queue, including rejected returns:
     /// PMM may retry them during OOM without reentering this live owner or K.
     pub fn transferRetiredAfterBorrowExclusion(self: *Owner, queue: *RetiredQueue) Error!void {
+        try self.transferRetiredDeferred(queue);
+        _ = queue.reclaim();
+    }
+
+    /// The independent queue owns every grant on return; this variant never
+    /// invokes the allocator while the caller still owns publication locks.
+    pub fn transferRetiredDeferred(self: *Owner, queue: *RetiredQueue) Error!void {
         try self.bind();
         while (self.retired) |record| {
             self.retired = record.next;
@@ -218,7 +225,6 @@ pub const Owner = struct {
             self.pending = record.next;
             queue.push(record);
         }
-        _ = queue.reclaim();
     }
 
     /// Only after EVERY retired reference has been excluded by the caller's
@@ -361,6 +367,22 @@ pub const Transaction = struct {
                 record.next = self.owner.pending;
                 self.owner.pending = record;
             }
+            cursor = next;
+        }
+    }
+
+    /// Publication exclusion still validates the owner, but allocator returns
+    /// belong to a later lock-free completion boundary (not a futex hold).
+    pub fn rollbackDeferred(self: *Transaction, queue: *RetiredQueue) Error!void {
+        try self.check();
+        try self.owner.bind();
+        var cursor = self.head;
+        self.head = null;
+        self.finished = true;
+        while (cursor) |record| {
+            const next = record.next;
+            record.life = .retired;
+            queue.push(record);
             cursor = next;
         }
     }
@@ -611,4 +633,32 @@ test "owned storage invocation u64 workspace exceeds legacy count and retains fa
         try std.testing.expect(owner.pending == null);
         try std.testing.expectEqual(@as(usize, 0), backend.active());
     }
+}
+
+test "futex S3 deferred storage rollback and retirement invoke no allocator under publication" {
+    var backend = TestAllocator{};
+    defer backend.deinit();
+    var owner = Owner{};
+    var queue = RetiredQueue{};
+    var draft = Transaction.init(&owner, backend.interface());
+    _ = try draft.reserve(u64, 32, .stable);
+    try draft.rollbackDeferred(&queue);
+    try std.testing.expectEqual(@as(usize, 0), backend.returns);
+    try std.testing.expectEqual(@as(usize, 1), backend.active());
+    _ = queue.reclaim();
+    try std.testing.expectEqual(@as(usize, 0), backend.active());
+    var published = Transaction.init(&owner, backend.interface());
+    _ = try published.reserve(u64, 32, .stable);
+    try published.commitAdditionalStable();
+    try owner.retireAll();
+    const before = backend.returns;
+    try owner.transferRetiredDeferred(&queue);
+    try std.testing.expectEqual(before, backend.returns);
+    backend.fail_return = true;
+    var registry: @import("reclaim_cache.zig").Registry = .{ .futex_retired = &queue };
+    _ = registry.reclaim();
+    try std.testing.expectEqual(@as(usize, 1), backend.active());
+    backend.fail_return = false;
+    _ = registry.reclaim();
+    try std.testing.expectEqual(@as(usize, 0), backend.active());
 }

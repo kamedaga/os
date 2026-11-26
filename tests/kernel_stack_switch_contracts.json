@@ -25,6 +25,15 @@
             "reason": "stack-high-water: unused BSP painting completes on Limine stack before ring0StackTop RSP switch (lock checks on; reviewed absolute table relocation)"
           }
         }
+      },
+      {
+        "sha256": "d1e3b66170fe0c439971386398192c72737d8c8806af67192e13d6e25c0f4b39",
+        "switches": {
+          "8": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Switch to BSP ring0StackTop, independent of the old RSP."
+          }
+        }
       }
     ]
   },
@@ -79,6 +88,19 @@
             "reason": "Main release first user entry: the saved five-word IRET frame is selected after the user CR3 load; IRET follows immediately without any call or push."
           }
         }
+      },
+      {
+        "sha256": "501f2c8550046106fc0edaa61d8a1eb4d7b84b54a1cd1e685da8688eac8bd972",
+        "switches": {
+          "42": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Identity/CR3 preparation and XState restoration finish before selecting the BSP kernel stack."
+          },
+          "45": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Select saved five-word IRET frame after user CR3; no further call/push before IRET."
+          }
+        }
       }
     ]
   },
@@ -97,6 +119,15 @@
           "65": {
             "initial_bytes": 0,
             "reason": "TLB lazy entry/checked return: existing validated CPU kernel stack or saved user/IRET frame; scalar helper calls precede final frame switch"
+          }
+        }
+      },
+      {
+        "sha256": "e65e2ca737dabe4fdcc2f095c37e16903b70a25a655fa59e4d545ea699285f91",
+        "switches": {
+          "65": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Bounded CPU slot selects kernel stack before pushing the work-frame pointer."
           }
         }
       }
@@ -119,6 +150,15 @@
             "reason": "TLB lazy entry/checked return: existing validated CPU kernel stack or saved user/IRET frame; scalar helper calls precede final frame switch"
           }
         }
+      },
+      {
+        "sha256": "8c76dcbc7b3baf4e3dccdd677b3bdbca688719560ceb40353600b4a0649f4bff",
+        "switches": {
+          "65": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Bounded CPU slot selects kernel stack before pushing the work-frame pointer."
+          }
+        }
       }
     ]
   },
@@ -137,6 +177,15 @@
           "65": {
             "initial_bytes": 0,
             "reason": "TLB lazy entry/checked return: existing validated CPU kernel stack or saved user/IRET frame; scalar helper calls precede final frame switch"
+          }
+        }
+      },
+      {
+        "sha256": "283f2c8a4d73e4e9c3ebafd1e3921e21ac42b9120c3f645ee482eb1b3d46c901",
+        "switches": {
+          "65": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Bounded CPU slot selects kernel stack before pushing the work-frame pointer."
           }
         }
       }
@@ -226,6 +275,15 @@
             "reason": "TLB lazy entry/checked return: existing validated CPU kernel stack or saved user/IRET frame; scalar helper calls precede final frame switch"
           }
         }
+      },
+      {
+        "sha256": "2664538bb1baf1c000a8b15d885a427e093895d17143fa508c764a4b958da445",
+        "switches": {
+          "38": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Helpers complete before selecting saved IRET frame; no further call/push."
+          }
+        }
       }
     ]
   },
@@ -293,6 +351,19 @@
             "reason": "NECPI debug-off direct IPC: admitted user RSP is restored after the return helper and user CR3 load; three GPR loads then SYSRET use no stack."
           }
         }
+      },
+      {
+        "sha256": "d53beb304c687eb5b2df069c7837583f35fe6f02c7580acb4cfe4c17d5d067df",
+        "switches": {
+          "4": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Boot-published CPU slot selects kernel stack before the first push/call."
+          },
+          "62": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Restore admitted user RSP; only GPR restoration precedes SYSRET."
+          }
+        }
       }
     ]
   },
@@ -313,12 +384,27 @@
             "reason": "TLB lazy entry/checked return: existing validated CPU kernel stack or saved user/IRET frame; scalar helper calls precede final frame switch"
           }
         }
+      },
+      {
+        "sha256": "9f1f6e88017484eb0fcade054ef67819f5686d68794a323e104683d94c567920",
+        "switches": {
+          "23": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast, independently reviewed 2026-11-11: Select saved IRET frame; only GPR restoration precedes IRET."
+          }
+        }
       }
     ]
   },
   "syscallEntryCommonFromKernel": {
     "sha256": "37ca61ff8392fba4ce8795ac04b1e4fb6953fcddb33b5acee2db3f936cf65477",
-    "switches": {}
+    "switches": {},
+    "variants": [
+      {
+        "sha256": "7cf5004dafa2966e4df91cdbe2417aadae10ca508bd4ea99caaedb5798c37058",
+        "switches": {}
+      }
+    ]
   },
   "syscallEntryCommonKernelReady": {
     "sha256": "eaf85c7b3fc2cf20f056edfc76d38525f639c636085f70f65cb9234a8d29acdb",

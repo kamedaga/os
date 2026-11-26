@@ -8,8 +8,28 @@
 lpr_state_t lpr_state;
 static unsigned live[256], cancelled, unmapped;
 static unsigned fail_install_stage;
+static _Alignas(4096) unsigned char exec_values_page[4096];
+static int exec_values_mapped;
+const struct personality_lpr_note lpr_personality_note = {.variant = "default"};
 
 void *lpr_memset(void *p, int value, size_t bytes) { return memset(p, value, bytes); }
+void *lpr_memcpy(void *d, const void *s, size_t bytes) { return memcpy(d, s, bytes); }
+size_t lpr_strnlen(const char *s, size_t limit)
+{ size_t n = 0; while (n < limit && s[n]) ++n; return n; }
+int lpr_user_range_plausible(uint64_t ptr, uint64_t bytes)
+{ return ptr >= 4096 && ptr < (UINT64_C(1) << 47) && bytes == 1; }
+uint64_t lpr_page_align_up(uint64_t bytes) { return lpr_align_up_4096(bytes); }
+
+int64_t lpr_pacha_syscall6(uint64_t nr, uint64_t a, uint64_t b, uint64_t length,
+    uint64_t prot, uint64_t flags, uint64_t offset)
+{
+    assert(nr == PACHAOS_SYSCALL_MMAP && !a && !b && !offset);
+    assert(length == sizeof(exec_values_page) && !exec_values_mapped);
+    assert(prot == (PACHAOS_PROT_READ | PACHAOS_PROT_WRITE));
+    assert(flags == (PACHAOS_MMAP_PRIVATE | PACHAOS_MMAP_ANONYMOUS));
+    exec_values_mapped = 1;
+    return (int64_t)(uintptr_t)exec_values_page;
+}
 
 int64_t lpr_pacha_status_to_errno(int64_t status)
 {
@@ -33,6 +53,11 @@ int64_t lpr_pacha_syscall1(uint64_t nr, uint64_t fd)
 
 int64_t lpr_pacha_syscall2(uint64_t nr, uint64_t address, uint64_t bytes)
 {
+    if (nr == PACHAOS_SYSCALL_MUNMAP && address == (uintptr_t)exec_values_page) {
+        assert(exec_values_mapped && bytes == sizeof(exec_values_page));
+        exec_values_mapped = 0;
+        return 0;
+    }
     if (nr == PACHA_FD_SYSCALL_GET_INFO) {
         assert(address >= 16 && address < 256 && live[address]);
         struct pacha_fd_info *info = (struct pacha_fd_info *)(uintptr_t)bytes;
@@ -85,8 +110,45 @@ int64_t lpr_backend_finish_drop(const lpr_fd_drop_t *drop)
     return -1;
 }
 
+static void test_exec_variant_snapshot(void)
+{
+    filed_exec_path_t exec = {0};
+    char variant[] = "abcdefghijklmnopqrstuvwxyz-1234";
+    const char *const argv[] = {"tool", "arg", NULL};
+    const char *const envp[] = {"TEST=value", NULL};
+    const uint64_t args = (uintptr_t)argv, env = (uintptr_t)envp;
+    const char *selected;
+    uint64_t bytes;
+
+    assert(lpr_exec_values_prepare(&exec, "/bin/tool", args, env, (uintptr_t)variant) == 0);
+    variant[0] = 'X';
+    assert(exec_variant(&exec, &selected, &bytes) == 0 && bytes == 32);
+    assert(!strcmp(selected, "abcdefghijklmnopqrstuvwxyz-1234"));
+    assert(!strcmp(exec.path, "/bin/tool"));
+    assert(!strcmp(filed_exec_string(&exec, exec.argv[1]), "arg"));
+    assert(!strcmp(filed_exec_string(&exec, exec.envp[0]), "TEST=value"));
+    lpr_exec_values_destroy(&exec);
+    assert(!exec_values_mapped);
+
+    assert(lpr_exec_values_prepare(&exec, "/bin/tool", args, env,
+        (uintptr_t)variant) == -LPR_LINUX_EINVAL);
+    char too_long[FILED_EXEC_LPR_VARIANT_MAX_BYTES];
+    memset(too_long, 'a', sizeof(too_long));
+    assert(lpr_exec_values_prepare(&exec, "/bin/tool", args, env,
+        (uintptr_t)too_long) == -LPR_LINUX_EINVAL);
+    assert(lpr_exec_values_prepare(&exec, "/bin/tool", args, env, 1) == -LPR_LINUX_EFAULT);
+    assert(!exec_values_mapped);
+
+    assert(lpr_exec_values_prepare(&exec, "/bin/tool", args, env, 0) == 0);
+    assert(filed_exec_string_ref_empty(exec.lpr_variant));
+    assert(exec_variant(&exec, &selected, &bytes) == 0 && !strcmp(selected, "default"));
+    lpr_exec_values_destroy(&exec);
+    assert(!exec_values_mapped);
+}
+
 int main(void)
 {
+    test_exec_variant_snapshot();
     lpr_filed_backend_t old_file = { .lease_fd.raw = 60 };
     lpr_filed_backend_t new_file = { .lease_fd.raw = 61 };
     live[60] = live[61] = 1;
@@ -144,7 +206,7 @@ int main(void)
         } else assert(status == 0 && !live[40]);
         lpr_pacha_syscall1(PACHAOS_SYSCALL_FD_CLOSE, LPR_BOOTSTRAP_FD);
     }
-    puts("lpr exec control lifetime: cancellation ownership, fork isolation, handoff retained until exec, repeated cleanup passed");
+    puts("lpr exec control lifetime: variant snapshot, cancellation ownership, fork isolation and cleanup PASS");
 }
 
 #include "lpr_ipc_mock.h"

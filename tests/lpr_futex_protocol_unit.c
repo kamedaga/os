@@ -157,6 +157,16 @@ int main(void)
         native_status = counts[i];
         assert(lpr_sys_futex(0x1000, 1 | 128, 7, 0, 0, 0, NULL) == counts[i]);
         assert(captured[0] == PACHAOS_SYSCALL_FUTEX_WAKE && captured[2] == 7);
+        for (unsigned private = 0; private < 2; ++private) {
+            const uint64_t limits[] = {0, 1, 2, UINT32_MAX};
+            for (unsigned j = 0; j < sizeof(limits)/sizeof(*limits); ++j) {
+                unsigned prior = calls;
+                assert(lpr_sys_futex(0x1000, 1 | (private ? 128 : 0),
+                    limits[j], 0, 0, 0, NULL) == counts[i]);
+                assert(calls == prior + 1 && captured[0] == PACHAOS_SYSCALL_FUTEX_WAKE);
+                assert(captured[1] == 0x1000 && captured[2] == limits[j]);
+            }
+        }
         assert(lpr_sys_futex(0x1000, 3 | 128, 2, 5, 0x2000, 0, NULL) == counts[i]);
         assert(captured[0] == PACHAOS_SYSCALL_FUTEX_REQUEUE && captured[1] == 0x1000);
         assert(captured[2] == 2 && captured[3] == 5 && captured[4] == 0x2000);

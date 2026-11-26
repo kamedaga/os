@@ -80,19 +80,29 @@ static int config_read_raw(struct ph_pci *pci, uint32_t offset, uint32_t width,
     return result;
 }
 
-static int hidden_io_bar(const struct ph_pci *pci, uint32_t offset) {
-    return offset >= 0x10 && offset < 0x28 &&
-        (pci->hidden_io_bars & (1u << ((offset - 0x10) / 4)));
+static bool bar_access(uint32_t offset) {
+    return offset >= 0x10 && offset < 0x28;
+}
+
+static uint32_t access_mask(uint32_t width) {
+    return width == 4 ? UINT32_MAX : (UINT32_C(1) << (width * 8)) - 1;
 }
 
 static int config_read(void *context, uint32_t offset, uint32_t width, uint32_t *out) {
     struct ph_pci *pci = context;
+    if (!pci->admitted) return -ENODEV;
+    if (!out || !config_range(offset, width)) return -EINVAL;
+    if (bar_access(offset)) {
+        unsigned i = (offset - 0x10) / 4;
+        uint32_t word = (pci->sizing_bars & (1u << i)) ? pci->bar_mask[i] : pci->bar_value[i];
+        *out = (word >> ((offset & 3) * 8)) & access_mask(width);
+        return 0;
+    }
     int result = config_read_raw(pci, offset, width, out);
     if (result) return result;
     /* BAR resources remain MMIO-only. The VGA legacy alias is independent;
      * hide optional I/O BARs, including all-ones sizing probes, so Linux
      * cannot claim ports absent from its granted resource interface. */
-    if (hidden_io_bar(pci, offset)) *out = 0;
     if (offset == 0x04 && pci->hidden_io_bars && !pci->legacy_vga_io) *out &= ~1u;
     return 0;
 }
@@ -105,7 +115,19 @@ static int config_write(void *context, uint32_t offset, uint32_t width, uint32_t
     /* Ordinary MMIO profiles cannot re-enable I/O decode. A root VGA must
      * retain its separately checked implicit legacy alias; its optional I/O
      * BAR still stays immutable and hidden from Linux's resource scan. */
-    if (hidden_io_bar(pci, offset)) return 0;
+    if (bar_access(offset)) {
+        unsigned i = (offset - 0x10) / 4;
+        if (pci->hidden_io_bars & (1u << i)) return 0;
+        unsigned shift = (offset & 3) * 8;
+        if (width == 4 && value == UINT32_MAX) {
+            pci->sizing_bars |= 1u << i;
+            return 0;
+        }
+        if ((value & access_mask(width)) != ((pci->bar_value[i] >> shift) & access_mask(width)))
+            return -EACCES;
+        pci->sizing_bars &= ~(1u << i);
+        return 0;
+    }
     if (offset == 0x04 && pci->hidden_io_bars && !pci->legacy_vga_io) value &= ~1u;
     return native_status(pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_CONFIG_WRITE,
         pci->config.device_fd, offset, (uintptr_t)&value, width));
@@ -226,10 +248,15 @@ static int discover_bars(struct ph_pci *pci) {
             if (other->size && other->start <= info->end && info->start <= other->end)
                 return -EPROTO;
         }
+        uint64_t mask = ~(info->size - 1);
+        pci->bar_value[bar] = raw;
+        pci->bar_mask[bar] = ((uint32_t)mask & ~15u) | (raw & 15u);
         pci->host.windows[pci->host.window_count++] =
             (struct kobox_linux_pci_window){.start = info->start, .length = info->size};
         if (raw & 4) {
             if (++bar == KOBOX_PCI_MEMORY_WINDOWS) return -EPROTO;
+            pci->bar_value[bar] = info->start >> 32;
+            pci->bar_mask[bar] = mask >> 32;
         }
     }
     if (!pci->host.window_count)

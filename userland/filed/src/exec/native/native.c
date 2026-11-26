@@ -616,7 +616,7 @@ static int filed_exec_load_image(
         PACHA_FD_RIGHT_SPAWN |
         PACHA_FD_RIGHT_MAP_INTO |
         PACHA_FD_RIGHT_SET_CONTEXT;
-    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count);
+    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants, grant_count, NULL);
     if (process_fd < 16) {
         return -12;
     }

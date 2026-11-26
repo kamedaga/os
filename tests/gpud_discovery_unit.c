@@ -16,6 +16,7 @@ static kb2_fs_response_t last_reply;
 static uint64_t identity = UINT64_C(0x50434900002d0000);
 static int failure_at, calls, live, maps, closed_handles, fail_config;
 static char paths[40][160];
+static char first_owned[160];
 static int nodes;
 int pacha_capsule_query(pacha_fd_t fd, struct pacha_capsule_info *out)
 { assert(fd == 42); *out = (struct pacha_capsule_info){.kind=PACHA_CAPSULE_KIND_DEVICE, .device=identity}; return 0; }
@@ -65,7 +66,7 @@ static void operate(void)
     default: assert(0);
     }
     /* Shared directories belong to somebody else. */
-    if(r->opcode==KB2_FILESYSTEM_OP_MKDIRAT && live==0 && strcmp(path,"/sys/dev/char/226:128"))
+    if(r->opcode==KB2_FILESYSTEM_OP_MKDIRAT && live==0 && strcmp(path,first_owned))
         last_reply.result=-EEXIST;
     else { assert(live<40); strcpy(paths[live++],path); }
 }
@@ -89,22 +90,34 @@ int pacha_ipc_call(pacha_fd_t fd, const struct pacha_ipc_msg *req, struct pacha_
     reply->word3=last_reply.sequence;
     return 0;
 }
+static const struct gpud_discovery_entry *entry(const struct gpud_discovery *d, const char *path)
+{
+    for (size_t i = 0; i < d->count; ++i)
+        if (!strcmp(d->entries[i].path, path)) return &d->entries[i];
+    assert(0 && "missing discovery entry");
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     struct gpud_discovery d;
     assert(!gpud_discovery_prepare(&d,42,0));
-    assert(d.count==27 && d.ancestor_count==10);
+    assert(d.count==31 && d.ancestor_count==12);
+    strcpy(first_owned,d.entries[d.ancestor_count].path);
     assert(!strcmp(d.entries[3].path,"/sys/dev/block") && d.entries[3].kind==GPUD_DISC_DIR);
-    assert(!strcmp(d.entries[15].value,"PCI_SLOT_NAME=0000:2d:00.0\nPCI_ID=5678:1234\n"));
-    assert(!strcmp(d.entries[16].value,"0x5678\n"));
-    assert(!strcmp(d.entries[24].path,"/sys/dev/char/226:128/uevent"));
-    assert(!strcmp(d.entries[24].value,"MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n"));
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:2d/0000:2d:00.0/uevent")->value,
+        "PCI_SLOT_NAME=0000:2d:00.0\nPCI_ID=5678:1234\n"));
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:2d/0000:2d:00.0/vendor")->value,"0x5678\n"));
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:2d/0000:2d:00.0/drm/renderD128/uevent")->value,
+        "MAJOR=226\nMINOR=128\nDEVNAME=dri/renderD128\n"));
     assert(!strcmp(d.entries[9].path,"/sys/bus/pci/devices") && d.entries[9].kind==GPUD_DISC_DIR);
-    assert(!strcmp(d.entries[21].path,"/sys/dev/char/226:128/device/class") &&
-        !strcmp(d.entries[21].value,"0x030200\n"));
-    assert(!strcmp(d.entries[22].path,"/sys/bus/pci/devices/0000:2d:00.0") &&
-        !strcmp(d.entries[22].value,"/sys/dev/char/226:128/device"));
-    assert(!gpud_discovery_publish(&d,43) && nodes==1 && live==17 && maps==0);
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:2d/0000:2d:00.0/class")->value,"0x030200\n"));
+    assert(!strcmp(entry(&d,"/sys/bus/pci/devices/0000:2d:00.0")->value,
+        "../../../devices/pci0000:2d/0000:2d:00.0"));
+    assert(entry(&d,"/sys/dev/char/226:128")->kind==GPUD_DISC_LINK);
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:2d/0000:2d:00.0/drm/renderD128/subsystem")->value,
+        "../../../../../class/drm"));
+    assert(!gpud_discovery_publish(&d,43) && nodes==1 && live==19 && maps==0);
     int total=calls;
     assert(gpud_discovery_publish(&d,43)==-EINVAL);
     assert(!gpud_discovery_remove(&d,43) && !live && !maps && !d.owned);
@@ -118,13 +131,14 @@ int main(int argc, char **argv)
     fail_config=0; identity=1;
     assert(gpud_discovery_prepare(&d,42,0)==-ENODEV);
     identity=UINT64_C(0x5043490000010301);
-    assert(!gpud_discovery_prepare(&d,42,1) && d.count==34);
-    assert(!strcmp(d.entries[30].path,"/sys/dev/char/226:0/uevent"));
-    assert(!strcmp(d.entries[30].value,"MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\n"));
-    assert(!strcmp(d.entries[33].path,"/dev/dri/card0") && d.entries[33].dev==0xe200);
+    assert(!gpud_discovery_prepare(&d,42,1) && d.count==39);
+    strcpy(first_owned,d.entries[d.ancestor_count].path);
+    assert(!strcmp(entry(&d,"/sys/devices/pci0000:01/0000:01:03.1/drm/card0/uevent")->value,
+        "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\n"));
+    assert(entry(&d,"/dev/dri/card0")->dev==0xe200);
     int before_nodes=nodes;
     calls=0;
-    assert(!gpud_discovery_publish(&d,43) && nodes==before_nodes+2 && live==24);
+    assert(!gpud_discovery_publish(&d,43) && nodes==before_nodes+2 && live==27);
     total=calls;
     assert(!gpud_discovery_remove(&d,43) && !live && !d.owned);
     for (int i=1;i<=total;++i) {

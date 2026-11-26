@@ -26,7 +26,8 @@ static int notify_drm_event(void *context, uint32_t slot, uint64_t cookie) {
     return -EIO;
 }
 
-static int drain_event_doorbell(struct ph_gpu_queue *queue) {
+static int drain_event_doorbell(void *context) {
+    struct ph_gpu_queue *queue = context;
     uint64_t count;
     const long read = pacha_syscall3(PACHA_FD_SYSCALL_READ,
         queue->event_fd, (uintptr_t)&count, sizeof(count));
@@ -89,9 +90,6 @@ static int stop(void *context) {
 
 static int next_event(struct ph_gpu_queue *queue) {
     int error = atomic_load_explicit(&queue->event_error, memory_order_acquire);
-    if (error)
-        return error;
-    error = drain_event_doorbell(queue);
     if (error)
         return error;
     if (atomic_exchange_explicit(&queue->fence_pending, 0, memory_order_acq_rel)) {
@@ -176,9 +174,30 @@ static int next_event(struct ph_gpu_queue *queue) {
     }
 }
 
+static int poll_ready(void *context) {
+    struct ph_gpu_queue *queue = context;
+    /* The opening task peeks while it still owns the request queue.
+     * The receiver resumes control IPC and drains stale doorbells on idle. */
+    if (!queue->mapping || !queue->bound)
+        return 0;
+    if (atomic_load_explicit(&queue->event_error, memory_order_acquire) ||
+        atomic_load_explicit(&queue->event_pending, memory_order_acquire) ||
+        atomic_load_explicit(&queue->fence_pending, memory_order_acquire))
+        return 1;
+    const uint64_t generation = queue->service.query.generation;
+    for (unsigned int lane = GPUD_GPU_QUEUE_CONTROL; lane < GPUD_GPU_QUEUE_COUNT; ++lane) {
+        int pending;
+        if (kb2_vq_peek_available(&queue->channel.lanes[lane], generation, &pending))
+            return channel_fault(queue);
+        if (pending)
+            return 1;
+    }
+    return 0;
+}
+
 static int next_request(void *context) {
     struct ph_gpu_queue *queue = context;
-    if (!queue->mapping || queue->release_mapping_id)
+    if (!queue->mapping || queue->release_mapping_id || queue->backlight_correlation)
         return PH_LIFECYCLE_SERVICE_IDLE;
     struct ph_gpu_query *query = &queue->service.query;
     if (query->terminal_after_completion)
@@ -198,16 +217,23 @@ static int next_request(void *context) {
             GPUD_GPU_QUEUE_DISPLAY : queue->next_lane == GPUD_GPU_QUEUE_DISPLAY ?
             GPUD_GPU_QUEUE_EXECUTION : GPUD_GPU_QUEUE_CONTROL;
         lane = &queue->channel.lanes[queue->active_lane];
+        const unsigned int bit = 1u << queue->active_lane;
         status = kb2_vq_take_available(lane, generation, &queue->request);
-        if (status == KB2_VQ_EMPTY) {
+        if (status == KB2_VQ_EMPTY && !(queue->armed_lanes & bit)) {
             int ready;
             if (kb2_vq_arm(lane, generation, &ready))
                 return channel_fault(queue);
             if (ready)
                 status = kb2_vq_take_available(lane, generation, &queue->request);
+            else
+                queue->armed_lanes |= bit;
         }
-        if (status != KB2_VQ_EMPTY)
+        /* Only this consumer advances the event index. An idle lane stays
+         * armed at the same index until a descriptor is actually taken. */
+        if (status != KB2_VQ_EMPTY) {
+            queue->armed_lanes &= ~bit;
             break;
+        }
     }
     if (status == KB2_VQ_EMPTY)
         return PH_LIFECYCLE_SERVICE_IDLE;
@@ -295,6 +321,14 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
     struct ph_gpu_queue *queue = context;
     if (packet->generation != queue->service.query.generation)
         return channel_fault(queue);
+    if (packet->operation == PH_GPU_BACKLIGHT) {
+        if (!queue->mapping || !packet->correlation || packet->fd_count ||
+            queue->backlight_correlation || packet->value >> 32 > 3)
+            return channel_fault(queue);
+        queue->backlight_correlation = packet->correlation;
+        queue->backlight_request = packet->value;
+        return 0;
+    }
     if (packet->operation == PH_GPU_MAPPING_RELEASE) {
         if (!queue->mapping || queue->release_mapping_id || !packet->correlation ||
             packet->correlation <= queue->service.query.correlation ||
@@ -337,6 +371,7 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
                                          &queue->atomics);
         if (result)
             return result;
+        queue->armed_lanes = 0;
         queue->bound = 1;
     } else if (packet->operation == PH_GPU_QUEUE_NOTIFY) {
         if (!queue->mapping || packet->fd_count ||
@@ -358,6 +393,15 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
 static int dispatch(void *context, void *linux_service) {
     struct ph_gpu_queue *queue = context;
     queue->active_service = linux_service;
+    if (queue->backlight_correlation) {
+        int (*level)(unsigned, bool, unsigned);
+        void *symbol = ph_image_lookup(&ph_core, "kobox_linux_backlight_level");
+        memcpy(&level, &symbol, sizeof(level));
+        unsigned op = queue->backlight_request >> 32;
+        queue->backlight_result = level && linux_service ?
+            level(op == 3 ? 0 : op, op == 3, (uint32_t)queue->backlight_request) : -ENODEV;
+        return 0;
+    }
     if (queue->event_active) {
         if (!linux_service)
             return -ENODEV;
@@ -430,6 +474,12 @@ static int dispatch(void *context, void *linux_service) {
 
 static int complete(void *context, struct ph_ipc *ipc) {
     struct ph_gpu_queue *queue = context;
+    if (queue->backlight_correlation) {
+        struct ph_ipc_packet reply = {.operation = PH_GPU_BACKLIGHT,
+            .generation = queue->service.query.generation, .correlation = queue->backlight_correlation,
+            .value = (uint64_t)(int64_t)queue->backlight_result};
+        return ph_ipc_send(ipc, &reply);
+    }
     if (queue->event_active) {
         if (queue->event_sequence == UINT64_MAX ||
             ph_gpu_event_encode(queue->event_message,
@@ -498,10 +548,17 @@ static int complete(void *context, struct ph_ipc *ipc) {
                                                queue->service.unmap);
     if (result)
         return result;
-    if (!queue->cpu_sync_token && !queue->sync_file.opcode && queue->active_lane != GPUD_GPU_QUEUE_CONTROL)
-        memcpy((unsigned char *)queue->mapping + GPUD_GPU_OUTPUT_OFFSET,
-               query->output,
-               sizeof(query->output));
+    if (!queue->cpu_sync_token && !queue->sync_file.opcode &&
+        queue->active_lane != GPUD_GPU_QUEUE_CONTROL && !queue->service.status) {
+        /* Only the validated output spans belong to this completion. Inline
+         * replies and auxiliary transfers have no shared output-page bytes. */
+        size_t bytes = query->plan.output_size;
+        if (bytes > sizeof(query->output))
+            return channel_fault(queue);
+        if (bytes)
+            memcpy((unsigned char *)queue->mapping + GPUD_GPU_OUTPUT_OFFSET,
+                   query->output, bytes);
+    }
     if (!queue->cpu_sync_token && !queue->sync_file.opcode && query->aux_size && query->plan.aux_output) {
         if (!query->aux || query->aux_size > GPUD_GPU_AUX_CAPACITY)
             return channel_fault(queue);
@@ -529,6 +586,10 @@ static int release_request(void *context) {
      * terminal channel retirement; never drop it and admit more work. */
     struct ph_gpu_queue *queue = context;
     queue->active_service = NULL;
+    if (queue->backlight_correlation) {
+        queue->backlight_correlation = 0;
+        return 0;
+    }
     if (queue->event_active) {
         int result = queue->event_fences ? 0 : ph_gpu_session_release(queue->service.sessions,
             queue->service.query.generation, queue->service.client_id,
@@ -613,8 +674,10 @@ int ph_gpu_queue_init_profile(struct ph_gpu_queue *queue,
                                              .complete = complete,
                                              .release = release_request,
                                              .next = next_request,
+                                             .poll_ready = poll_ready,
                                              .stop = stop,
-                                             .wake_fd = queue->event_fd};
+                                             .wake_fd = queue->event_fd,
+                                             .consume_wake = drain_event_doorbell};
     return 0;
 }
 

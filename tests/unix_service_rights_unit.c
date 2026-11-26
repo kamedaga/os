@@ -117,7 +117,7 @@ int main(void)
         struct pacha_ipc_fd caps[12];
         for (unsigned i = 0; i < 4; i++) request.rights.items[i] = (struct unix_transfer_item){
             .provider = 1, .object = 100 + offset + i, .capability_first = (uint16_t)(3 * i),
-            .capability_count = 3, .rights = 5 };
+            .capability_count = 3, .rights = 5, .metadata_object=200+offset+i };
         for (unsigned i = 0; i < 12; i++) caps[i] = new_cap();
         if (!offset) {
             /* A late invalid capability must unwind earlier captured items. */
@@ -162,6 +162,7 @@ int main(void)
     assert(request.credentials.pid == 10 && request.result == attachment.generation);
     for (unsigned i = 0; i < 6; i++) {
         assert(request.rights.items[i].object == 100 + i);
+        assert(request.rights.items[i].metadata_object == 200 + i);
         assert(request.rights.items[i].capability_first == 3 * i);
     }
     for (unsigned i = 0; i < response.count; i++)

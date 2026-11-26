@@ -10,7 +10,7 @@ pub const MappedExtent = storage.MappedExtent;
 pub const PhysicalExtent = storage.PhysicalExtent;
 pub const checks_enabled = if (@hasDecl(@import("root"), "kernel_reference_checks_enabled")) @import("root").kernel_reference_checks_enabled else false;
 
-pub const Kind = enum { vma, fd_object, child, fd_entry, ipc, pinned_object, kernel };
+pub const Kind = enum { vma, fd_object, anchor_view, child, fd_entry, ipc, pinned_object, kernel };
 pub const Identity = struct {
     kind: Kind = .vma,
     owner: u32 = 0,

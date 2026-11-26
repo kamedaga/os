@@ -222,6 +222,7 @@ pub fn collectMemoryStatsOrHalt(
 
                 // Preserve provenance for scoped firmware DMA grants. Merely
                 // being absent from usable RAM must not authorize DMA to modules.
+                .acpi_nvs = !in_image and item.kind == .acpi_nvs,
                 .firmware_reserved = !in_image and (item.kind == .reserved or item.kind == .acpi_nvs) };
             used += 1;
             cursor = stop;

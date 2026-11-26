@@ -889,11 +889,17 @@ pub fn setBootstrapOwner(self: anytype, principal: PrincipalId, enabled: bool) K
     desc.bootstrap_owner = enabled;
 }
 
+fn releaseProcessResources(self: anytype, index: usize, principal: PrincipalId) void {
+    const exiting = self.processDescriptorSlotConst(index) orelse vmaStorageInvariantFailure();
+    @import("../pci.zig").releaseIntelOutputs(@intFromEnum(principal), exiting.generation);
+    releaseProcessTimer(self, index);
+    self.releaseFdTableForProcessIndex(index);
+}
+
 pub fn markProcessFaulted(self: anytype, principal: PrincipalId, fault_vector: u8) bool {
     const index = processIndexFromPrincipal(principal) orelse return false;
     if (!self.isActiveProcess(principal)) return false;
-    releaseProcessTimer(self, index);
-    self.releaseFdTableForProcessIndex(index);
+    releaseProcessResources(self, index, principal);
     const interrupts = lockDescriptors(self);
     const desc = descriptorSlotLocked(self, index) orelse vmaStorageInvariantFailure();
     desc.active = false;
@@ -910,8 +916,7 @@ pub fn markProcessFaulted(self: anytype, principal: PrincipalId, fault_vector: u
 pub fn markProcessExited(self: anytype, principal: PrincipalId) bool {
     const index = processIndexFromPrincipal(principal) orelse return false;
     if (!self.isActiveProcess(principal)) return false;
-    releaseProcessTimer(self, index);
-    self.releaseFdTableForProcessIndex(index);
+    releaseProcessResources(self, index, principal);
     const interrupts = lockDescriptors(self);
     const desc = descriptorSlotLocked(self, index) orelse vmaStorageInvariantFailure();
     desc.active = false;
@@ -928,8 +933,7 @@ pub fn markProcessExited(self: anytype, principal: PrincipalId) bool {
 pub fn removeProcessDescriptor(self: anytype, principal: PrincipalId) bool {
     const index = processIndexFromPrincipal(principal) orelse return false;
     if (!self.isActiveProcess(principal)) return false;
-    releaseProcessTimer(self, index);
-    self.releaseFdTableForProcessIndex(index);
+    releaseProcessResources(self, index, principal);
     const interrupts = lockDescriptors(self);
     const desc = descriptorSlotLocked(self, index) orelse vmaStorageInvariantFailure();
     const generation = desc.generation;
@@ -943,6 +947,7 @@ pub fn removeProcessDescriptor(self: anytype, principal: PrincipalId) bool {
 // Fresh, unpublished KernelState initialization only; this is not live reset.
 // Runtime teardown resets one slot inside its A/S transaction while holding K.
 pub fn clearPrincipalState(self: anytype) void {
+    @import("vm_reset.zig").assertQueuesEmpty();
     var i: usize = 0;
     while (i < self.process_capacity) : (i += 1) {
         releaseProcessTimer(self, i);
@@ -970,11 +975,33 @@ pub fn initPrincipalState(self: anytype) void {
     }
 }
 
+// K protects descriptor generation and slot lifetime. The caller must retain
+// a scheduler borrow before publishing a pointer beyond this K transaction.
+pub fn processCpuAccounting(self: anytype, principal: PrincipalId) ?*@import("../resource_accounting.zig").Process {
+    const descriptor = self.processDescriptor(principal) orelse return null;
+    const record = self.process_timers.records.resolve(descriptor.signal_timer orelse return null) orelse return null;
+    if (record.generation != descriptor.generation) return null;
+    return &record.cpu;
+}
+
 fn releaseProcessTimer(self: anytype, index: usize) void {
     const descriptor = self.processDescriptorSlotConst(index) orelse return;
     const ref = descriptor.signal_timer orelse return;
     // K excludes expiry, reset and reuse; detach the node before the stable
     // record can be returned. Allocator callbacks never run under the leaf.
+    const account = &(self.process_timers.records.resolve(ref) orelse unreachable).cpu;
+    account.assertUnborrowed();
+    // Existing exit publishers may run after this record is freed. Preserve
+    // the final scalar in every capability before relinquishing its owner.
+    for (0..self.fd_objects.capacity) |i| {
+        const slot = self.fd_objects.get(@intCast(i)) orelse continue;
+        if (slot.kind != .process) continue;
+        var object = @TypeOf(self.*).processFromPayload(&slot.payload) orelse continue;
+        if (object.principal_raw != @intFromEnum(descriptor.principal) or
+            object.generation != descriptor.generation) continue;
+        object.cpu_time_ns = account.read();
+        slot.payload = .{ .process = object };
+    }
     self.process_timers.release(ref);
     const interrupts = lockDescriptors(self);
     defer unlockDescriptors(self, interrupts);

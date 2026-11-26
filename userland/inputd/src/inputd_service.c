@@ -20,6 +20,9 @@ _Static_assert(INPUTD_INPUT_CAP_RELATIVE == NETD_INPUT_CAP_RELATIVE,
 _Static_assert(INPUTD_INPUT_CAP_ABSOLUTE == NETD_INPUT_CAP_ABSOLUTE,
     "input absolute capability ABI");
 
+_Static_assert(INPUTD_INPUT_CAP_TOUCHPAD == NETD_INPUT_CAP_TOUCHPAD,
+    "input touchpad capability ABI");
+
 struct inputd_uevent {
     struct inputd_uevent *next;
     uint64_t device;
@@ -204,6 +207,17 @@ static int dispatch_source_page(inputd_service_t *service,
         if (!state->syncing || page->count != 1) return -22;
         const struct kobox_linux_input_device_info *info =
             (const void *)page->payload;
+        struct kobox_linux_input_device_info expanded;
+        if (!page->device_info_bytes) {
+            /* Older producers sent a contiguous value array and cleared the
+             * rest of their transfer page. They have no axis calibration. */
+            size_t prefix = offsetof(struct kobox_linux_input_device_info, abs);
+            memset(&expanded, 0, sizeof(expanded));
+            memcpy(&expanded, info, prefix);
+            for (unsigned axis = 0; axis < 64; ++axis)
+                memcpy(&expanded.abs[axis].value, page->payload + prefix + axis * sizeof(int32_t), sizeof(int32_t));
+            info = &expanded;
+        } else if (page->device_info_bytes != sizeof(*info)) return -22;
         struct inputd_public_device published;
         int result = inputd_input_source_device(service->input,
             page->source_id, page->generation, page->source_kind, page->platform_id, page->pci_segment,

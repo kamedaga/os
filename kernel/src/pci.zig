@@ -99,9 +99,49 @@ const DeviceApertures = struct {
     subsystem_id: u16 = 0,
     class_code: u32 = 0,
     claimed: bool = false,
+    bar_assignment_failed: bool = false,
+    sizing_slots: u8 = 0,
+    intel_asls: ?u32 = null,
     bars: [6]?BarAperture = [_]?BarAperture{null} ** 6,
 };
 var device_apertures: []DeviceApertures = &.{};
+pub const PlatformWindow = @import("kernel_abi_root").fd_abi.PlatformWindow;
+const max_gpio_windows = 5;
+var gpio_windows: [max_gpio_windows]PlatformWindow = undefined;
+var gpio_window_count: usize = 0;
+
+// The boot owner declares fixed platform decoding before distributing device
+// capabilities. Keep the reservation across individual driver lifetimes:
+// closing a mapping does not disable the chipset's physical decoder.
+pub fn reserveGpioWindows(windows: []const PlatformWindow) bool {
+    if (windows.len == 0 or windows.len > max_gpio_windows) return false;
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    if (gpio_window_count != 0) return false;
+    for (windows, 0..) |w, i| {
+        if (w.bytes == 0 or w.bytes > 65536 or (w.start | w.bytes) % 4096 != 0) return false;
+        const end = std.math.add(u64, w.start, w.bytes) catch return false;
+        for (windows[0..i]) |previous| {
+            if (previous.start < end and w.start < previous.start + previous.bytes) return false;
+        }
+        if (!pciDecodeRangeFreeLocked(w.start, end)) return false;
+        var page = w.start;
+        while (page < end) : (page += 4096) {
+            if (!@import("user_copy.zig").firmwareRegisterPageAllowed(page)) return false;
+        }
+    }
+    @memcpy(gpio_windows[0..windows.len], windows);
+    gpio_window_count = windows.len;
+    return true;
+}
+
+pub fn gpioWindow(index: usize) ?PlatformWindow {
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    return if (index < gpio_window_count) gpio_windows[index] else null;
+}
+
+var root_bar_assigned = false;
 
 pub const BootFunction = struct {
     resource_id: u64,
@@ -289,7 +329,7 @@ test "PCI legacy VGA byte IO proves ownership identity decode and global conflic
 }
 
 pub fn bootFunctionClaimed(index: usize) bool {
-    return index >= device_apertures.len or device_apertures[index].claimed;
+    return index >= device_apertures.len or device_apertures[index].claimed or device_apertures[index].bar_assignment_failed;
 }
 
 pub fn markBootFunctionClaimed(index: usize) void {
@@ -603,6 +643,74 @@ fn dmaBridgeWindowEnd(start: u64, end: u64, low: u32, base_high: u32, last_high:
     return @import("iova.zig").exclude(start, end, base, last);
 }
 
+// A motherboard resource may share a page with other motherboard bytes,
+// but never with an endpoint capability or a forwarded PCI window. The
+// caller holds K; config_lock pins active decoding through the scalar read.
+pub fn accessFirmwareMmio(addr: u64, width: u64, store: ?@import("user_copy.zig").FirmwareStore) ?u64 {
+    const page = addr & ~@as(u64, 4095);
+    const end = std.math.add(u64, page, 4096) catch return null;
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    if (!pciDecodeRangeFreeLocked(page, end)) return null;
+    return @import("user_copy.zig").accessFirmwareRegister(addr, width, store);
+}
+
+// The caller holds config_lock across both validation and its use of the
+// range. A later BAR write or bridge reconfiguration invalidates this answer.
+// The end is exclusive, including for a sub-page aperture.
+fn pciDecodeRangeFreeLocked(page: u64, end: u64) bool {
+    if (page < 4096 or page >= end) return false;
+    for (gpio_windows[0..gpio_window_count]) |w| {
+        if (w.start < end and page < w.start + w.bytes) return false;
+    }
+    var windows = ecam_windows.head;
+    while (windows) |n| : (windows = n.next) {
+        const w = n.window;
+        if (page < w.base + ((@as(u64, w.bus_end) + 1) << 20) and
+            w.base + (@as(u64, w.bus_start) << 20) < end) return false;
+    }
+    const io = NativeLegacyVgaIo{};
+    for (device_apertures) |entry| {
+        const loc = locationFromResourceId(entry.resource_id) orelse return false;
+        if (io.readConfig(loc, 0, 4) != entry.vendor_device or io.readConfig(loc, 8, 4) >> 8 != entry.class_code) return false;
+        const header = io.readConfig(loc, 0x0e, 1) & 0x7f;
+        const slots: u32 = switch (header) { 0 => 6, 1 => 2, else => return false };
+        var i: u32 = 0;
+        while (i < slots) : (i += 1) {
+            const raw = io.readConfig(loc, 0x10 + 4*i, 4);
+            const captured = entry.bars[i];
+            if (raw & 1 != 0) {
+                if (captured) |bar| if (bar.low != raw) return false;
+                continue;
+            }
+            if (raw == 0 and captured == null) continue;
+            const is64 = raw & 6 == 4;
+            if (raw & 6 != 0 and !is64) return false;
+            if (is64 and i+1 >= slots) return false;
+            const high = if (is64) io.readConfig(loc, 0x14 + 4*i, 4) else 0;
+            if (is64) i += 1;
+            if (captured) |bar| {
+                if (!apertureMatches(bar, raw, high)) return false;
+                const last = bar.info.end() orelse return false;
+                if (bar.info.start < end and last >= page) return false;
+            } else {
+                // An unprobed bridge BAR has no reliable size. Only addresses
+                // strictly below its current base are demonstrably disjoint.
+                const base = (@as(u64, high) << 32) | (raw & 0xfffffff0);
+                if ((is64 or page < (@as(u64, 1) << 32)) and base < end) return false;
+            }
+        }
+        const rom = io.readConfig(loc, if (header == 0) 0x30 else 0x38, 4) & 0xfffff800;
+        // Expansion ROMs decode only the low 32-bit address space. An
+        // unknown ROM size cannot exclude an entire 64-bit root window.
+        if (rom != 0 and page < (@as(u64, 1) << 32) and rom < end) return false;
+        if (header == 1 and (dmaBridgeWindowEnd(page, end, io.readConfig(loc, 0x20, 4), 0, 0, false) != end or
+            dmaBridgeWindowEnd(page, end, io.readConfig(loc, 0x24, 4), io.readConfig(loc, 0x28, 4),
+                io.readConfig(loc, 0x2c, 4), true) != end)) return false;
+    }
+    return true;
+}
+
 /// Called once while boot owns the device, before exposing any device FD.
 /// The capability grants these firmware-assigned apertures, not later BAR
 /// addresses a client writes. There is no allocator or resource policy here.
@@ -636,6 +744,11 @@ fn captureBarAperturesIntoWith(comptime Io: type, entries: []DeviceApertures, re
         entries[device_index] = captured;
         return true;
     }
+    // ASLS names firmware-owned NVS outside PCI BAR decode. Preserve even a
+    // zero boot value so a client cannot manufacture a mailbox after claim.
+    if (captured.vendor_device == 0x9a498086 and captured.class_code == 0x030000 and
+        loc.bus == 0 and loc.device == 2 and loc.function == 0)
+        captured.intel_asls = Io.read32(loc, 0xfc);
     for (&captured.bars, 0..) |*entry, index| {
         const bar_index: u8 = @intCast(index);
         const info = Io.probe(loc, bar_index) orelse continue;
@@ -705,6 +818,244 @@ test "PCI boot bridge catalog captures host ISA and PCI bridges without configur
     try std.testing.expectEqual(@as(usize, 6), Reader.probes[3]);
     try std.testing.expect(device_apertures[3].bars[0] != null);
     try owner.seal();
+}
+
+/// Prefer the upper aligned end of a 64-bit root window, above native DMA
+/// apertures. Never reposition a firmware-assigned function on a retry.
+pub fn prepareClaimWindow(index: usize, bar_index: u8, start: u64, bytes: u64) bool {
+    if (bootFunctionClaimed(index) or bar_index >= 5 or start < (@as(u64, 1) << 32)) return false;
+    const end = std.math.add(u64, start, bytes) catch return false;
+    const bar = device_apertures[index].bars[bar_index] orelse return false;
+    if (bar.info.start != 0) return true;
+    const size = bar.info.size;
+    if (size < 4096 or !std.math.isPowerOfTwo(size) or size > bytes) return false;
+    const base = (end - size) & ~(size - 1);
+    return base >= start and assignUnclaimedBar64(index, bar_index, base);
+}
+
+const AssignmentConfig = struct {
+    loc: Location,
+
+    pub fn read(self: @This(), offset: u8, width: u8) u32 {
+        return readLegacyConfig(NativeConfigIo{}, self.loc, offset, width);
+    }
+
+    pub fn write(self: @This(), offset: u8, width: u8, value: u32) void {
+        writeLegacyConfig(NativeConfigIo{}, self.loc, offset, width, value);
+    }
+};
+
+/// Called by the trusted root-resource owner before a device FD is issued.
+/// The caller must own and reserve the candidate inside its validated host
+/// bridge window, excluding firmware reservations and outstanding leases.
+/// K serializes claims. config_lock pins the final PCI decode check through
+/// readback and publication. A failed rollback permanently excludes claims.
+pub fn assignUnclaimedBar64(index: usize, bar_index: u8, base: u64) bool {
+    if (bootFunctionClaimed(index) or bar_index >= 5) return false;
+    // A device whose rollback failed may still respond at a partly written
+    // address. No further allocations are provably disjoint this boot.
+    for (device_apertures) |entry| if (entry.bar_assignment_failed) return false;
+    const device = &device_apertures[index];
+    const loc = locationFromResourceId(device.resource_id) orelse return false;
+    const bar = if (device.bars[bar_index]) |*b| b else return false;
+    if (loc.bus != 0 or bar.info.start != 0 or (bar.info.flags & (bar_flag_mem | bar_flag_64bit)) !=
+        (bar_flag_mem | bar_flag_64bit)) return false;
+    const end = std.math.add(u64, base, bar.info.size) catch return false;
+    if (!@import("arch/x86_64/platform.zig").pciAssignmentRangeFree(base, bar.info.size)) return false;
+    const dma = @import("iommu.zig");
+    if (dma.deviceQuarantined(device.resource_id) or
+        dma.physicalRangeQuarantined(base, @intCast(bar.info.size / 4096))) return false;
+    // K excludes claims. Drain the translated domain before taking
+    // config_lock: the IOMMU implementation acquires its own hardware lock.
+    // Leave DMA disabled for the driver's normal admission sequence.
+    const command = readConfigU16(loc, 4);
+    if (command & 3 != 0) return false;
+    if (command & 4 != 0) {
+        dma.setDeviceDmaEnabled(device.resource_id, false) catch return false;
+        writeConfigU16(loc, 4, command & ~@as(u16, 4));
+        if (readConfigU16(loc, 4) != command & ~@as(u16, 4)) return false;
+    }
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    const io = AssignmentConfig{ .loc = loc };
+    const offset = 0x10 + bar_index * 4;
+    if (io.read(0, 4) != device.vendor_device or io.read(0x0e, 1) & 0x7f != 0 or
+        io.read(offset, 4) != bar.low or io.read(offset + 4, 4) != bar.high or
+        !pciDecodeRangeFreeLocked(base, end)) return false;
+    @import("pci_bar_assignment.zig").program64(io, offset, bar.info.size, base) catch |err| {
+        if (err == error.QuarantineRequired) device.bar_assignment_failed = true;
+        return false;
+    };
+    bar.low = io.read(offset, 4);
+    bar.high = io.read(offset + 4, 4);
+    bar.info.start = base;
+    root_bar_assigned = true;
+    return true;
+}
+
+// After a root allocation all endpoint BARs must stay at their catalogued
+// addresses. Linux probes all slots (including absent slots) before binding.
+// Emulate the size readback without ever moving hardware decode. K serializes
+// grant syscalls, the per-function probe latch, and initial publication.
+fn clientBarMask(entry: *const DeviceApertures, slot: u3) u32 {
+    if (entry.bars[slot]) |bar| {
+        const attr: u32 = if (bar.info.flags & bar_flag_io != 0) 3 else 15;
+        return (@as(u32, @truncate(~(bar.info.size - 1))) & ~attr) | (bar.low & attr);
+    }
+    if (slot > 0) {
+        if (entry.bars[slot - 1]) |bar| {
+            if (bar.info.flags & bar_flag_64bit != 0) return @truncate(~(bar.info.size - 1) >> 32);
+        }
+    }
+    return 0;
+}
+
+/// A firmware pointer is not a BAR. The caller may copy the OpRegion bytes
+/// only after proving each touched page is NVS and no device decodes it.
+fn intelOpregionBaseLocked(resource: u64) ?u64 {
+    const loc = locationFromResourceId(resource) orelse return null;
+    const io = NativeLegacyVgaIo{};
+    var base: u64 = 0;
+    for (device_apertures) |entry| {
+        if (entry.resource_id != resource or !entry.claimed) continue;
+        base = entry.intel_asls orelse return null;
+        if (io.readConfig(loc, 0, 4) != entry.vendor_device or
+            io.readConfig(loc, 8, 4) >> 8 != entry.class_code or
+            io.readConfig(loc, 0xfc, 4) != base) return null;
+        break;
+    }
+    if (base == 0 or base & 3 != 0 or base + 8192 > 1 << 32) return null;
+    const first_page = base & ~@as(u64, 4095);
+    const pages_end = std.mem.alignForward(u64, base + 8192, 4096);
+    if (!pciDecodeRangeFreeLocked(first_page, pages_end)) return null;
+    return if (user_copy.validIntelOpregion(base)) base else null;
+}
+
+pub fn readIntelOpregion(resource: u64, offset: usize, bytes: []u8) bool {
+    const size = @import("kernel_abi_root").fd_abi.intel_opregion_bytes;
+    if (offset >= size or bytes.len > size - offset) return false;
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    const base = intelOpregionBaseLocked(resource) orelse return false;
+    var done: usize = 0;
+    while (done < bytes.len) {
+        const addr = base + offset + done;
+        const count = @min(bytes.len - done, 4096 - (addr & 4095));
+        if (!user_copy.readPhysicalBytes(addr, bytes[done..][0..count])) return false;
+        done += count;
+    }
+    return true;
+}
+
+// The sandbox publishes on its own process identity, even when gpud retains
+// a duplicate device descriptor. K serializes the publication and exit paths.
+const IntelPublisher = struct { principal: u32, generation: u32, resource: u64 };
+var intel_publisher: ?IntelPublisher = null;
+var withdrawal_pending = false;
+
+fn withdrawIntelOutputsLocked(resource: u64) bool {
+    const base = intelOpregionBaseLocked(resource) orelse return false;
+    if (!user_copy.publishIntelOutputs(base, std.mem.zeroes(IntelOutputs))) return false;
+    intel_publisher = null;
+    withdrawal_pending = false;
+    return true;
+}
+const IntelOutputs = @import("kernel_abi_root").fd_abi.IntelOpregionOutputs;
+
+pub fn publishIntelOutputs(resource: u64, principal: u32, generation: u32, outputs: IntelOutputs) bool {
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    const owner = IntelPublisher{ .principal = principal, .generation = generation, .resource = resource };
+    if (withdrawal_pending and !withdrawIntelOutputsLocked(intel_publisher.?.resource)) return false;
+    if (intel_publisher) |current| {
+        if (!std.meta.eql(owner, current)) return false;
+    } else if (outputs.ready == 0) return true;
+    const base = intelOpregionBaseLocked(resource) orelse return false;
+    if (!user_copy.publishIntelOutputs(base, outputs)) return false;
+    intel_publisher = if (outputs.ready != 0) owner else null;
+    return true;
+}
+
+pub fn releaseIntelOutputs(principal: u32, generation: u32) void {
+    const owner = intel_publisher orelse return;
+    if (owner.principal != principal or owner.generation != generation) return;
+    const flags = lockConfig();
+    defer unlockConfig(flags);
+    if (!withdrawIntelOutputsLocked(owner.resource)) {
+        withdrawal_pending = true;
+        @import("kernel_log.zig").write("pci: Intel OpRegion readiness withdrawal pending\n");
+    }
+}
+
+pub fn readDeviceConfig(resource: u64, offset: u32, width: u32) ?u32 {
+    const loc = locationFromResourceId(resource) orelse return null;
+    if (!configAccessValid(loc, offset, width)) return null;
+    if ((root_bar_assigned or gpio_window_count != 0) and offset >= 0x10 and offset < 0x28) {
+        const slot: u3 = @intCast((offset - 0x10) / 4);
+        for (device_apertures) |*entry| {
+            if (entry.resource_id != resource) continue;
+            if (entry.sizing_slots & (@as(u8, 1) << slot) != 0) {
+                const mask = clientBarMask(entry, slot) >> @intCast((offset & 3) * 8);
+                return switch (width) { 1 => mask & 255, 2 => mask & 65535, else => mask };
+            }
+            break;
+        }
+    }
+    return readConfig(loc, offset, width);
+}
+
+fn preservesIntelAsls(boot: u32, live: u32, offset: u32, width: u32, value: u32) bool {
+    const mask: u32 = switch (width) { 1 => 0xff, 2 => 0xffff, 4 => 0xffffffff, else => return false };
+    return live == boot and ((boot >> @intCast((offset - 0xfc) * 8)) & mask) == (value & mask);
+}
+
+test "PCI Intel ASLS cannot be redirected through partial configuration writes" {
+    const sample: u32 = 0x12345018;
+    try std.testing.expect(preservesIntelAsls(sample, sample, 0xfc, 4, sample));
+    try std.testing.expect(preservesIntelAsls(sample, sample, 0xfd, 1, 0x50));
+    try std.testing.expect(!preservesIntelAsls(sample, sample, 0xfe, 2, 0));
+    try std.testing.expect(!preservesIntelAsls(sample, sample ^ 1, 0xff, 1, 0x12));
+}
+
+pub fn writeDeviceConfig(resource: u64, offset: u32, width: u32, value: u32) bool {
+    const loc = locationFromResourceId(resource) orelse return false;
+    if (!configAccessValid(loc, offset, width)) return false;
+    if (offset >= 0xfc and offset < 0x100) {
+        for (device_apertures) |entry| {
+            if (entry.resource_id != resource) continue;
+            if (entry.intel_asls) |boot_asls| {
+                const live = readConfig(loc, 0xfc, 4) orelse return false;
+                return preservesIntelAsls(boot_asls, live, offset, width, value);
+            }
+            break;
+        }
+    }
+    if (gpio_window_count != 0) {
+        const header = readHeaderType(loc) & 0x7f;
+        // Firmware reservations also exclude bridge forwarding and ROM
+        // decode. A client may restore existing values but cannot redirect
+        // an aperture into a live platform mapping.
+        const rom: u32 = if (header == 1) 0x38 else 0x30;
+        if ((header == 1 and offset < 0x34 and offset + width > 0x18) or
+            (offset < rom + 4 and offset + width > rom))
+            return (readConfig(loc, offset, width) orelse return false) == value;
+    }
+    if ((root_bar_assigned or gpio_window_count != 0) and offset >= 0x10 and offset < 0x28) {
+        const slot: u3 = @intCast((offset - 0x10) / 4);
+        const bit = @as(u8, 1) << slot;
+        for (device_apertures) |*entry| {
+            if (entry.resource_id != resource) continue;
+            if (width == 4 and value == std.math.maxInt(u32)) {
+                entry.sizing_slots |= bit;
+                return true;
+            }
+            if ((readConfig(loc, offset, width) orelse return false) != value) return false;
+            entry.sizing_slots &= ~bit;
+            return true;
+        }
+        return false;
+    }
+    return writeConfig(loc, offset, width, value);
 }
 
 /// Live queries do not size-probe or temporarily disable a running device.
@@ -1128,6 +1479,14 @@ pub fn registerInterruptRoute(resource_id: u64, device_index: usize) bool {
     return true;
 }
 
+/// Bootstrap holds K across lookup and commit. The caller never publishes
+/// or drives a new interrupt during preflight; a failed preflight costs no slot.
+pub fn unusedInterruptBlock(resource_id: u64) ?usize {
+    if (interruptVectorBaseForResourceId(resource_id) != null) return null;
+    for (interrupt_route_devices, 0..) |device, index| if (device == 0) return index;
+    return null;
+}
+
 /// Assign a vector block only when a device actually derives an IRQ. PCI
 /// discovery and Device FD creation must not consume this finite APIC budget.
 pub fn ensureInterruptRoute(resource_id: u64) bool {
@@ -1396,7 +1755,14 @@ fn prepareInterruptLease(io: anytype, resource_id: u64, kind: InterruptKind, ent
 
 /// Returns whether the source was unmasked before registration. The caller
 /// restores that state only after publishing the actual IRQ object.
+const wired_platform = @import("platform_device.zig");
+
 pub fn acquireInterruptRoute(resource_id: u64, kind: u2, entry: u32) InterruptLeaseError!bool {
+    if (kind == @intFromEnum(InterruptKind.intx)) {
+        if (entry != 0 or !wired_platform.acquireWired(resource_id)) return error.NotReady;
+        return false;
+    }
+    if (wired_platform.wiredLine(resource_id) != null) return error.Unsupported;
     return prepareInterruptLease(NativeInterruptIo{}, resource_id, @enumFromInt(kind), entry);
 }
 
@@ -1436,12 +1802,20 @@ fn quiesceInterruptLease(io: anytype, resource_id: u64, kind: InterruptKind, ent
 }
 
 pub fn quiesceInterruptRoute(resource_id: u64, kind: u2, entry: u32) InterruptLeaseError!void {
+    if (kind == @intFromEnum(InterruptKind.intx)) {
+        if (entry != 0 or !wired_platform.quiesceWired(resource_id)) return error.NotReady;
+        return;
+    }
     return quiesceInterruptLease(NativeInterruptIo{}, resource_id, @enumFromInt(kind), entry);
 }
 
 /// No-fail commit after quiesce, with the global kernel-state lock retained.
 /// The caller unpublishes and marks the shared object retired before this call.
 pub fn commitInterruptRouteRetirement(resource_id: u64, kind: u2, entry: u32) void {
+    if (kind == @intFromEnum(InterruptKind.intx)) {
+        if (!wired_platform.releaseWired(resource_id, true)) unreachable;
+        return;
+    }
     std.debug.assert(interruptRouteLeased(resource_id, kind, entry));
     const mask = interruptEntryMask(@enumFromInt(kind), entry).?;
     const first = interruptVectorBaseForResourceId(resource_id).?;
@@ -1465,6 +1839,8 @@ fn releaseInterruptLease(io: anytype, resource_id: u64, kind: InterruptKind, ent
 }
 
 pub fn releaseInterruptRoute(resource_id: u64, kind: u2, entry: u32) bool {
+    if (kind == @intFromEnum(InterruptKind.intx))
+        return entry == 0 and wired_platform.releaseWired(resource_id, false);
     return releaseInterruptLease(NativeInterruptIo{}, resource_id, @enumFromInt(kind), entry);
 }
 

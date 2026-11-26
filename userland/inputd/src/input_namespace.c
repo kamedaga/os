@@ -79,20 +79,12 @@ static int write_path(struct namespace_client *c, const char *path, const char *
     return status ? status : closed;
 }
 
-static int publish_udev_database(struct namespace_client *c, unsigned minor,
-    const struct inputd_public_device *device)
+static int write_udev_record(struct namespace_client *c, const char *id,
+    const char *text)
 {
-    char path[INPUT_NAMESPACE_PATH_BYTES], temporary[INPUT_NAMESPACE_PATH_BYTES], text[256];
-    snprintf(path, sizeof(path), "/run/udev/data/c13:%u", minor);
-    snprintf(temporary, sizeof(temporary), "/run/udev/data/.c13:%u", minor);
-    snprintf(text, sizeof(text), "E:ID_INPUT=1\n%s%s",
-        device->capabilities & INPUTD_INPUT_CAP_KEYBOARD ? "E:ID_INPUT_KEYBOARD=1\n" : "",
-        device->capabilities & (INPUTD_INPUT_CAP_RELATIVE | INPUTD_INPUT_CAP_ABSOLUTE) ?
-            "E:ID_INPUT_MOUSE=1\n" : "");
-    /* libudev's initialized-device enumeration requires its standard RAM
-     * database entry, not just properties in sysfs/uevent. Publish it last,
-     * atomically, after the real evdev node and attributes are ready; Xorg
-     * must never observe a half-written initialization record. */
+    char path[INPUT_NAMESPACE_PATH_BYTES], temporary[INPUT_NAMESPACE_PATH_BYTES];
+    snprintf(path, sizeof(path), "/run/udev/data/%s", id);
+    snprintf(temporary, sizeof(temporary), "/run/udev/data/.%s", id);
     int status = write_path(c, temporary, text);
     if (!status) {
         kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_RENAMEAT2};
@@ -101,6 +93,26 @@ static int publish_udev_database(struct namespace_client *c, unsigned minor,
     }
     if (status) (void)remove_path(c, temporary, 0);
     return status;
+}
+
+static int publish_udev_database(struct namespace_client *c, unsigned index,
+    unsigned minor, const struct inputd_public_device *device)
+{
+    char id[32], text[256];
+    /* elogind authorizes an evdev FD through the input parent. Publish the
+     * default seat before the child record makes this device discoverable. */
+    snprintf(id, sizeof(id), "+input:input%u", index);
+    int status = write_udev_record(c, id, "G:seat\nQ:seat\n");
+    if (status) return status;
+    snprintf(id, sizeof(id), "c13:%u", minor);
+    snprintf(text, sizeof(text), "E:ID_INPUT=1\n%s%s",
+        device->capabilities & INPUTD_INPUT_CAP_KEYBOARD ? "E:ID_INPUT_KEYBOARD=1\n" : "",
+        device->capabilities & INPUTD_INPUT_CAP_TOUCHPAD ? "E:ID_INPUT_TOUCHPAD=1\n" :
+        device->capabilities & (INPUTD_INPUT_CAP_RELATIVE | INPUTD_INPUT_CAP_ABSOLUTE) ?
+            "E:ID_INPUT_MOUSE=1\n" : "");
+    /* libudev's initialized-device enumeration requires the child database
+     * record, so publish it after the evdev node and attributes. */
+    return write_udev_record(c, id, text);
 }
 
 static int attribute(struct namespace_client *c, const char *base,
@@ -147,6 +159,8 @@ int inputd_namespace_remove(pacha_fd_t filed_fd, uint32_t index)
     REMOVE("/dev/input/event%u", index);
     REMOVE("/run/udev/data/c13:%u", index + 64);
     REMOVE("/run/udev/data/.c13:%u", index + 64);
+    REMOVE("/run/udev/data/+input:input%u", index);
+    REMOVE("/run/udev/data/.+input:input%u", index);
     REMOVE("/sys/class/input/event%u", index);
     REMOVE("/sys/class/input/input%u", index);
     REMOVE("/sys/dev/char/13:%u", index + 64);
@@ -183,7 +197,7 @@ int inputd_namespace_publish(pacha_fd_t filed_fd, const struct inputd_public_dev
     snprintf(event, sizeof(event), "%s/event%u", base, index);
     const char *dirs[] = {"/dev", "/dev/input", "/sys", "/sys/devices",
         "/sys/devices/virtual", "/sys/devices/virtual/input", "/sys/class",
-        "/sys/class/input", "/sys/bus", "/sys/bus/input", "/sys/dev", "/sys/dev/char",
+        "/sys/class/input", "/sys/bus", "/sys/dev", "/sys/dev/char",
         /* Device enumeration scans both indexes, even without block devices.
          * An absent directory aborts libudev-zero's whole scan before input.
          * Create the empty standard index, never a fabricated block device. */
@@ -225,30 +239,34 @@ int inputd_namespace_publish(pacha_fd_t filed_fd, const struct inputd_public_dev
     if (!status) status = attribute(&c, base, "uevent", text);
     snprintf(text, sizeof(text), "13:%u\n", minor);
     if (!status) status = attribute(&c, event, "dev", text);
-    snprintf(text, sizeof(text),
-        "MAJOR=13\nMINOR=%u\nDEVNAME=input/event%u\nID_INPUT=1\n%s%s"
-        "PACHA_PCI_SLOT_NAME=%04x:%02x:%02x.%u\n", minor, index,
-        d->capabilities & INPUTD_INPUT_CAP_KEYBOARD ? "ID_INPUT_KEYBOARD=1\n" : "",
-        d->capabilities & (INPUTD_INPUT_CAP_RELATIVE | INPUTD_INPUT_CAP_ABSOLUTE) ?
-            "ID_INPUT_MOUSE=1\n" : "",
-        d->pci_segment, d->pci_bus, d->pci_device, d->pci_function);
+    char source[80];
     if (d->source_kind == INPUTD_SOURCE_PLATFORM)
-        snprintf(text, sizeof(text),
-            "MAJOR=13\nMINOR=%u\nDEVNAME=input/event%u\nID_INPUT=1\n%s"
-            "PACHA_PLATFORM_DEVICE=%llu\n", minor, index,
-            d->capabilities & INPUTD_INPUT_CAP_KEYBOARD ? "ID_INPUT_KEYBOARD=1\n" : "",
+        snprintf(source, sizeof(source), "PACHA_PLATFORM_DEVICE=%llu",
             (unsigned long long)d->platform_id);
+    else
+        snprintf(source, sizeof(source), "PACHA_PCI_SLOT_NAME=%04x:%02x:%02x.%u",
+            d->pci_segment, d->pci_bus, d->pci_device, d->pci_function);
+    snprintf(text, sizeof(text),
+        "MAJOR=13\nMINOR=%u\nDEVNAME=input/event%u\nID_INPUT=1\n%s%s%s\n", minor, index,
+        d->capabilities & INPUTD_INPUT_CAP_KEYBOARD ? "ID_INPUT_KEYBOARD=1\n" : "",
+        d->capabilities & INPUTD_INPUT_CAP_TOUCHPAD ? "ID_INPUT_TOUCHPAD=1\n" :
+        d->capabilities & (INPUTD_INPUT_CAP_RELATIVE | INPUTD_INPUT_CAP_ABSOLUTE) ?
+            "ID_INPUT_MOUSE=1\n" : "", source);
     if (!status) status = attribute(&c, event, "uevent", text);
 #define LINK(format, target, ...) do { \
     snprintf(path, sizeof(path), format, __VA_ARGS__); \
     if (!status) status = link_path(&c, path, target); \
 } while (0)
-    LINK("%s/subsystem", "/sys/bus/input", base);
-    LINK("%s/subsystem", "/sys/bus/input", event);
-    LINK("%s/device", base, event);
-    LINK("/sys/class/input/input%u", base, index);
-    LINK("/sys/class/input/event%u", event, index);
-    LINK("/sys/dev/char/13:%u", event, minor);
+    /* Input is a device class, not an input bus. Stock libudev resolves
+     * these relative links to the canonical /sys/devices graph. */
+    LINK("%s/subsystem", "../../../../class/input", base);
+    LINK("%s/subsystem", "../../../../../class/input", event);
+    LINK("%s/device", "..", event);
+    snprintf(text, sizeof(text), "../../devices/virtual/input/input%u", index);
+    LINK("/sys/class/input/input%u", text, index);
+    snprintf(text, sizeof(text), "../../devices/virtual/input/input%u/event%u", index, index);
+    LINK("/sys/class/input/event%u", text, index);
+    LINK("/sys/dev/char/13:%u", text, minor);
 #undef LINK
     if (!status) {
         /* Event numbers belong to inputd's registry, not to an old rootfs
@@ -265,7 +283,7 @@ int inputd_namespace_publish(pacha_fd_t filed_fd, const struct inputd_public_dev
         snprintf(path, sizeof(path), "/dev/input/event%u", index);
         status = call(&c, &request, path, NULL, NULL, 0, &response);
     }
-    if (!status) status = publish_udev_database(&c, minor, d);
+    if (!status) status = publish_udev_database(&c, index, minor, d);
     end(&c);
     if (status) {
         /* Never announce a half-published device. A later source sync can

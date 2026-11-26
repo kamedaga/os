@@ -479,6 +479,9 @@ fn enterFallback() void {
     if (pv_monotonic.beginFallback()) {
         // HPET and conversion need not share an epoch or rate. The close
         // already raised floor to the last ceiling before anchoring raw HPET.
+        // KVM/TSC can leave 32-bit HPET unread for many wraps. Only raw
+        // monotonicity (A) is needed at entry: lost time precedes this anchor.
+        // Subsequent differences (B) rely on BSP timer IRQ keepalive.
         const raw = hpet.monotonicNs() orelse 0;
         pv_monotonic.fallback.finish(raw, pv_monotonic.last());
         @import("kernel_log.zig").write("clock: monotonic=hpet fast=0 conversion-rejected\n");
@@ -1062,4 +1065,12 @@ test "known-frequency BSP fallback starts without an HPET epoch" {
     source.configure(2_918_400_000, 1000, 0);
     try std.testing.expectEqual(@as(?u64, 1000), source.tick(1000 + 2_918_400_000, 0));
     try std.testing.expectEqual(@as(?u64, 1100), source.tick(1000 + 2_918_400_000 + 291_840_000, 1000));
+}
+
+test "fallback discards wraps missed before entry anchor" {
+    var f: HpetFallback = .{};
+    try std.testing.expect(f.begin());
+    f.finish(7, 9000); // raw omitted any number of wraps while KVM/TSC ran
+    try std.testing.expectEqual(@as(u64, 9000), f.sample(7, 9000));
+    try std.testing.expectEqual(@as(u64, 9010), f.sample(17, 9000));
 }

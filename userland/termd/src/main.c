@@ -1,5 +1,6 @@
 #include "termd/boot_config.h"
 #include "termd_service.h"
+#include "vt_backend.h"
 
 #include <pacha/abi.h>
 #include <pacha/capsule.h>
@@ -93,6 +94,7 @@ int main(int argc, char **argv)
     if (ready_status != 0) return 1;
 
     for (;;) {
+        termd_vt_reap();
         if (tty_island.wake_irq_fd >= 16) {
             uint64_t next_count = 0;
             if (pacha_capsule_irq_poll(
@@ -134,15 +136,19 @@ int main(int argc, char **argv)
                     tty_island.wake_irq_fd,
                     PACHA_FD_EVENT_READABLE) != 0)
                 return 1;
-            const size_t notify_count = termd_linux_tty_island_collect_wait_sources(
+            size_t notify_count = termd_linux_tty_island_collect_wait_sources(
                 notify_fds,
                 PACHA_SERVICE_WAIT_MAX_FDS - 1u -
                     (tty_island.wake_irq_fd >= 16 ? 1u : 0u));
+            notify_count += termd_vt_wait_fds(notify_fds + notify_count,
+                PACHA_SERVICE_WAIT_MAX_FDS - 1u - notify_count -
+                (tty_island.wake_irq_fd >= 16 ? 1u : 0u));
             for (size_t i = 0; i < notify_count; ++i) {
                 if (pacha_service_wait_add(
                         &wait_set, notify_fds[i], PACHA_FD_EVENT_HANGUP) != 0)
                     return 1;
             }
+            if(termd_vt_add_wait_sources(&wait_set)!=0) return 1;
             const int wait_status =
                 pacha_service_wait_retained(&wait_set, &retained_wait, PACHA_FD_WAIT_FOREVER);
             pacha_trace3(

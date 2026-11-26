@@ -3,6 +3,18 @@
 #include <personality/linux_lpr.h>
 #include <personality/zpoline.h>
 
+#ifndef LPR_VARIANT_NAME
+#error "LPR_VARIANT_NAME is set by the build from PACHAOS_LPR_VARIANT"
+#endif
+#if defined(LPR_ISOLATED) && LPR_ISOLATED
+#include <personality/lpr_image_abi.h>
+#define LPR_NOTE_FLAGS PERSONALITY_LPR_NOTE_FLAG_ISOLATED
+#define LPR_NOTE_PKEY LPR_ISOLATION_PKEY
+#else
+#define LPR_NOTE_FLAGS 0
+#define LPR_NOTE_PKEY 0
+#endif
+
 extern void lpr_syscall_entry(void);
 extern void lpr_trap_entry(void);
 
@@ -19,7 +31,9 @@ const struct personality_lpr_note lpr_personality_note = {
     .magic = PERSONALITY_LPR_NOTE_MAGIC,
     .size = sizeof(struct personality_lpr_note),
     .personality_id = PERSONALITY_ID_LINUX,
-    .flags = 0,
+    .flags = LPR_NOTE_FLAGS,
+    .isolation_pkey = LPR_NOTE_PKEY,
+    .variant = LPR_VARIANT_NAME,
     .lpr_start_offset = 0,
     .syscall_entry_offset = 0,
     .trap_entry_offset = 0,
