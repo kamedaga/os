@@ -111,6 +111,67 @@ test "MMIO overlay pager admission survives unrelated RAM cache policy" {
     _ = try state.mmapFdIntoProcess(owner, fd, client, base + 24576, 8192, .{ .read = true, .exec = true }, .{ .private = true }, 0);
 }
 
+test "MMIO overlay RAM admission of a sparse anonymous VMO checks only resident pages" {
+    const copy = @import("user_copy.zig");
+    const policy = @import("memory/ram_cache_policy.zig");
+    const vma_state = @import("state/vma.zig");
+    var fixture = try MmioRetirementFixture.start();
+    defer fixture.end();
+    const k = @import("syscalls.zig").KernelLockTestSupport;
+    k.lock();
+    defer k.unlock();
+    defer copy.publishRamCacheSnapshot(null);
+    const state = fixture.state;
+    // 2 TiB logical, like the isolated LPR reservations: the per-page path
+    // resolves ~5.4e8 pages per call.
+    const size: u64 = 2 << 40;
+    const ref = try state.createNativeVmo(.anonymous, size);
+    try state.retainNativeVmo(ref);
+    defer state.releaseNativeVmoWithFreeList(ref, fixture.free_list);
+    try fixture.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 64 * 4096 }});
+    try fixture.free_list.seedContiguousRange(physical, 64);
+    const slot = state.nativeVmoSlot(ref).?;
+    try kernel.KernelState.ensureNativeVmoPageStore(slot);
+    // 40 resident pages: more than one 32-entry snapshot chunk, so the last
+    // ones are seen only if the cursor advances past the first chunk.
+    const stride: usize = 13_000_000;
+    var resident: [40]u64 = undefined;
+    for (&resident, 0..) |*pa, i| {
+        pa.* = (try state.allocPhysicalPage(fixture.free_list)).paddr;
+        try kernel.setVmoBackingPageStorePaddr(slot.page_store_start, slot.page_count, i * stride, slot.page_store_owner, pa.*, fixture.free_list);
+    }
+    const last_va: u64 = 39 * stride * 4096;
+    const spans = [_]policy.Span{.{ .base = resident[39], .bytes = 4096, .owner = 9, .mode = .wc, .pat_slot = 4 }};
+    const active: policy.Snapshot = .{ .policy = &spans };
+    const pending: policy.Snapshot = .{ .pending = &spans };
+    const E = kernel.KernelError.InvalidState;
+    copy.publishRamCacheSnapshot(&active);
+    // A cached page in the second chunk refuses private, fork-COW and exec
+    // mappings over the whole range; a shared read mapping is admitted.
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, size, .{ .read = true }, .{ .private = true }));
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, size, .{ .read = true }, .{ .shared = true, .fork_cow = true }));
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, size, .{ .read = true, .exec = true }, .{ .shared = true }));
+    try vma_state.validateRamAdmission(state, ref, 0, size, .{ .read = true }, .{ .shared = true });
+    // Ranges that exclude it, including one starting inside a hole.
+    try vma_state.validateRamAdmission(state, ref, 0, last_va, .{ .read = true }, .{ .private = true });
+    try vma_state.validateRamAdmission(state, ref, last_va + 4096, size - last_va - 4096, .{ .read = true }, .{ .private = true });
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, last_va - 4096, 8192, .{ .read = true }, .{ .private = true }));
+    // Pending policy blocks the page for every mapping.
+    copy.publishRamCacheSnapshot(&pending);
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, size, .{ .read = true }, .{ .shared = true }));
+    copy.publishRamCacheSnapshot(&active);
+    // Out of range and owner mismatches fail as a null per-page resolution.
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, size - 4096, 8192, .{ .read = true }, .{ .shared = true }));
+    const store_owner = slot.page_store_owner;
+    slot.page_store_owner ^= 1;
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, 4096, .{ .read = true }, .{ .shared = true }));
+    slot.page_store_owner = store_owner;
+    slot.page_store_start.owner ^= 1;
+    try std.testing.expectError(E, vma_state.validateRamAdmission(state, ref, 0, 4096, .{ .read = true }, .{ .shared = true }));
+    slot.page_store_start.owner = store_owner;
+    try vma_state.validateRamAdmission(state, ref, 0, 4096, .{ .read = true }, .{ .shared = true });
+}
+
 test "MMIO overlay overflow storage tests" {
     _ = @import("memory/pt_storage.zig");
     _ = @import("page_fault_log.zig");

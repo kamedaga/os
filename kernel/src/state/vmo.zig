@@ -796,6 +796,28 @@ pub fn nativeVmoUnsuppliedPagerPage(self: anytype, ref: NativeVmoRef, page: usiz
     return vmoBackingPageStorePaddr(slot.page_store_start, slot.page_count, page) == @as(?u64, 0);
 }
 
+/// Resident pages of a parentless anonymous VMO in [first_page, end_page),
+/// for callers that must inspect every resolved PA of a range. Such a VMO
+/// resolves each page to its own page-store entry or to 0 (zero-fill hole),
+/// exactly as nativeVmoResolvedPagePaddrOrZero does, so enumerating only the
+/// resident entries visits every nonzero resolution and nothing else. The
+/// cost is the store's resident pages and radix nodes, not the range length:
+/// a sparse reservation of terabytes must not cost one lookup per 4 KiB under
+/// K. Shadow chains, page views and pagers resolve through parents, borrowed
+/// holes or pager state, so they return null and keep the per-page resolver.
+/// Errors mirror a null per-page resolution of the same range (page beyond
+/// page_count, store owner mismatch, missing store) and are not retried.
+pub fn nativeVmoAnonymousLeafResidentPages(self: anytype, ref: NativeVmoRef, first_page: usize, end_page: usize, out: []types.BackedPage) KernelError!?usize {
+    const slot = self.nativeVmoSlotConst(ref) orelse return KernelError.InvalidState;
+    if (slot.kind != .anonymous or !slot.backing.parent.ref.isNull()) return null;
+    if (first_page >= end_page) return 0;
+    if (end_page > slot.page_count) return KernelError.InvalidState;
+    if (!slot.has_page_store) return 0;
+    const owner = vmoBackingStoreOwner(.native_vmo, ref.index, ref.generation);
+    if (slot.page_store_owner != owner or slot.page_store_start.owner != owner) return KernelError.InvalidState;
+    return try types.snapshotVmoBackingPagesChecked(slot.page_store_start, slot.page_count, owner, first_page, end_page, out);
+}
+
 pub fn nativeVmoOwnPagePaddr(self: anytype, vmo_ref: NativeVmoRef, page_index: usize) ?u64 {
     const paddr = self.nativeVmoPagePaddrOrHole(vmo_ref, page_index) orelse return null;
     if (paddr == 0) return null;
