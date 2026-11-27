@@ -691,6 +691,12 @@ pub const PresentLeafTestSupport = if (@import("builtin").is_test) struct {
     pub const pkey_shift = pte_pkey_shift;
 } else struct {};
 
+/// Host tests only: nonempty PTs the fork write-protect walk visited.
+pub const ForkWriteProtectTest = if (builtin.is_test) struct {
+    pub var visited_pts: usize = 0;
+    pub var flushes: usize = 0;
+} else struct {};
+
 pub fn writeProtectPresentUserPagesForForkCow(principal: kernel.PrincipalId, va_start: u64, size_bytes: u64) bool {
     if (!lockAddressSpace(principal)) return false;
     defer unlockAddressSpace(principal);
@@ -710,30 +716,40 @@ pub fn writeProtectPresentUserPagesForForkCow(principal: kernel.PrincipalId, va_
         fp.add(.pte_changed, changed_count);
         fp.add(.pt_lookups, lookup_count);
     };
+    // Only nonempty user PTs can hold a present user leaf, and A keeps their
+    // ordered index and descriptor lifetimes stable for the whole walk. Visit
+    // just those PTs: a VA walk asked the descriptor table for every 2 MiB of
+    // the range, so an empty PROT_NONE reservation (fork-COW eligible, since
+    // it may become writable) cost ~1e6 lookups per TiB while fork held K.
+    // Clearing RW keeps Present/User, so the index membership does not change
+    // under the cursor. Private user trees hold only 4 KiB leaves (PS leaves
+    // are rejected), so no PD-level mapping can be missed here.
     var changed = false;
-    var offset: u64 = 0;
-    while (offset < size_bytes) {
-        const va = va_start + offset;
-        const index = userPageIndexForVa(h, va) orelse return false;
-        // All entries until the next 2-MiB boundary share one PT slot.  The
-        // former per-page lookup rescanned as many as 512 PT descriptors for
-        // every page of large brk arenas during fork.
-        const remaining_pages: usize = @intCast((size_bytes - offset) / 4096);
-        const segment_pages = @min(remaining_pages, h.page_entries - index.pt);
+    const end_va = va_start + size_bytes;
+    const start_key = va_start >> 21;
+    var cursor = space.pt_store.assignments.lastAtOrBefore(start_key);
+    if (cursor) |entry| {
+        if (entry.assignment.key < start_key) cursor = space.pt_store.assignments.successor(entry);
+    } else cursor = space.pt_store.assignments.first;
+    while (cursor) |entry| : (cursor = space.pt_store.assignments.successor(entry)) {
+        const base = entry.assignment.key << 21;
+        if (base >= end_va) break;
         if (comptime fp.enabled) lookup_count += 1;
-        if (findUserPtSlotForPd(space, index.pml4, index.pdp, index.pd)) |pt_slot| {
-            const pt_page: *[512]u64 = space.ptPage(pt_slot);
-            for (pt_page[index.pt .. index.pt + segment_pages]) |*entry| {
-                const old_entry = entry.*;
-                if ((old_entry & h.page_present) == 0 or (old_entry & h.page_user) == 0) continue;
-                if (comptime fp.enabled) present_count += 1;
-                if ((old_entry & h.page_rw) == 0) continue;
-                entry.* = old_entry & ~h.page_rw;
-                changed = true;
-                if (comptime fp.enabled) changed_count += 1;
-            }
+        if (comptime builtin.is_test) ForkWriteProtectTest.visited_pts += 1;
+        // The VMA may start or end inside this PT; leaves outside it belong
+        // to neighbours whose RW must not change.
+        const first: usize = @intCast((@max(base, va_start) - base) >> 12);
+        const last: usize = @intCast((@min(base + (1 << 21), end_va) - base) >> 12);
+        const pt_page = entry.page.?;
+        for (pt_page[first..last]) |*leaf| {
+            const old_entry = leaf.*;
+            if ((old_entry & h.page_present) == 0 or (old_entry & h.page_user) == 0) continue;
+            if (comptime fp.enabled) present_count += 1;
+            if ((old_entry & h.page_rw) == 0) continue;
+            leaf.* = old_entry & ~h.page_rw;
+            changed = true;
+            if (comptime fp.enabled) changed_count += 1;
         }
-        offset += @as(u64, @intCast(segment_pages)) * 4096;
     }
     if (changed) {
         const flush_start = if (comptime fp.enabled) fp.stamp() else 0;
@@ -3665,6 +3681,111 @@ test "private user leaves reject global injection for every permission and cache
         try std.testing.expect(pteFlagsForProt(h, prot) == null);
         h.page_user = saved;
     };
+}
+
+test "fork write protect visits only nonempty PTs and keeps neighbours" {
+    const PageAllocator = struct {
+        fn allocate(_: *anyopaque, pages: usize) ?pt_storage.MappedExtent {
+            const bytes = std.testing.allocator.alignedAlloc(u8, .fromByteUnits(4096), pages * 4096) catch return null;
+            return .{ .allocation = .{ .physical = .fromInt(@intFromPtr(bytes.ptr)), .pages = pages, .region_id = 85 }, .bytes = bytes };
+        }
+        fn release(_: *anyopaque, grant: pt_storage.PhysicalExtent) bool {
+            const bytes: [*]align(4096) u8 = @ptrFromInt(grant.physical.toInt());
+            std.testing.allocator.free(bytes[0 .. grant.pages * 4096]);
+            return true;
+        }
+        fn flush(_: kernel.PrincipalId, _: u64, _: usize) void {
+            ForkWriteProtectTest.flushes += 1;
+        }
+    };
+    var dummy: u8 = 0;
+    const allocator = pt_storage.Allocator{ .context = &dummy, .acquire = PageAllocator.allocate, .release = PageAllocator.release };
+    var spaces: [1]UserAddressSpace = .{.{}};
+    var directory: UserAddressSpaceTable = .{};
+    directory.initializeFreshStorage(&spaces);
+    const previous = hooks;
+    defer hooks = previous;
+    var configuration: Hooks = undefined;
+    configuration.user_spaces = &directory;
+    configuration.pt_allocator = allocator;
+    configuration.page_present = 1;
+    configuration.page_rw = 2;
+    configuration.page_user = 4;
+    configuration.page_nx = @as(u64, 1) << 63;
+    configuration.user_low_va = 0x1000;
+    configuration.user_top_va = 0x7fff_ffff_f000;
+    configuration.flush_user_tlb_for_principal_range = PageAllocator.flush;
+    hooks = configuration;
+    const owner: kernel.PrincipalId = @enumFromInt(0);
+    const space = &spaces[0];
+    defer space.pt_store.freeDetached();
+
+    // Empty prepared PTs (preflight/OOM leftovers) hold no present leaf.
+    for (0..8) |slot| @memset(space.pt_store.ensurePage(slot, allocator).?, 0);
+    // Three nonempty PTs in a 2 TiB range: at 0x10000000000, 0x10000200000
+    // and the last 2 MiB. pkey (59..62), NX and the frame must survive.
+    const base: u64 = 0x10000000000;
+    const span: u64 = 2 << 40;
+    const extras: u64 = (@as(u64, 5) << 59) | (@as(u64, 1) << 63) | 0x60;
+    const pts = [_]u64{ base, base + 0x200000, base + span - 0x200000 };
+    for (pts, 8..) |va, slot| {
+        @memset(space.pt_store.ensurePage(slot, allocator).?, 0);
+        const descriptor = space.pt_store.descriptor(slot).?;
+        descriptor.pml4 = @intCast((va >> 39) & 255);
+        descriptor.pdp = @intCast((va >> 30) & 511);
+        descriptor.pd = @intCast((va >> 21) & 511);
+        // 0: RW, 1: read-only, 2: absent, 511: RW.
+        writeUserPte(configuration, space, slot, 0, 0x5000 | extras | 7);
+        writeUserPte(configuration, space, slot, 1, 0x6000 | extras | 5);
+        writeUserPte(configuration, space, slot, 511, 0x7000 | extras | 7);
+    }
+    try std.testing.expectEqual(@as(usize, 3), space.pt_store.assignments.count);
+
+    // The VMA starts at leaf 1 of the first PT and ends before leaf 511 of
+    // the last one: leaf 0 and the last leaf belong to neighbours.
+    ForkWriteProtectTest.visited_pts = 0;
+    ForkWriteProtectTest.flushes = 0;
+    try std.testing.expect(writeProtectPresentUserPagesForForkCow(owner, base + 0x1000, span - 0x2000));
+    try std.testing.expectEqual(@as(usize, 3), ForkWriteProtectTest.visited_pts);
+    try std.testing.expectEqual(@as(usize, 1), ForkWriteProtectTest.flushes);
+    const first = space.readPtPage(8);
+    const middle = space.readPtPage(9);
+    const last = space.readPtPage(10);
+    try std.testing.expectEqual(0x5000 | extras | 7, first[0]);
+    try std.testing.expectEqual(0x6000 | extras | 5, first[1]);
+    try std.testing.expectEqual(0x7000 | extras | 5, first[511]);
+    try std.testing.expectEqual(0x5000 | extras | 5, middle[0]);
+    try std.testing.expectEqual(0x6000 | extras | 5, middle[1]);
+    try std.testing.expectEqual(@as(u64, 0), middle[2]);
+    try std.testing.expectEqual(0x7000 | extras | 5, middle[511]);
+    try std.testing.expectEqual(0x5000 | extras | 5, last[0]);
+    try std.testing.expectEqual(0x7000 | extras | 7, last[511]);
+    // RW-only changes keep the nonempty index intact.
+    try std.testing.expectEqual(@as(usize, 3), space.pt_store.assignments.count);
+
+    // Nothing left writable inside: no flush. An empty range far from any
+    // PT visits none.
+    ForkWriteProtectTest.visited_pts = 0;
+    try std.testing.expect(writeProtectPresentUserPagesForForkCow(owner, base + 0x1000, span - 0x2000));
+    try std.testing.expectEqual(@as(usize, 1), ForkWriteProtectTest.flushes);
+    ForkWriteProtectTest.visited_pts = 0;
+    try std.testing.expect(writeProtectPresentUserPagesForForkCow(owner, base + 0x400000, 0x10000000));
+    try std.testing.expectEqual(@as(usize, 0), ForkWriteProtectTest.visited_pts);
+    // A single page, and a range ending exactly on a PT start, stay exact.
+    try std.testing.expect(writeProtectPresentUserPagesForForkCow(owner, base, 0x1000));
+    try std.testing.expectEqual(0x5000 | extras | 5, first[0]);
+    ForkWriteProtectTest.visited_pts = 0;
+    try std.testing.expect(writeProtectPresentUserPagesForForkCow(owner, base + span - 0x400000, 0x200000));
+    try std.testing.expectEqual(@as(usize, 0), ForkWriteProtectTest.visited_pts);
+    try std.testing.expectEqual(0x7000 | extras | 7, last[511]);
+    // Invalid ranges are refused as before.
+    try std.testing.expect(!writeProtectPresentUserPagesForForkCow(owner, base + 1, 0x1000));
+    try std.testing.expect(!writeProtectPresentUserPagesForForkCow(owner, 0x7fff_ffff_f000, 0x2000));
+
+    for (8..11) |slot| {
+        const page = space.readPtPage(slot);
+        for (page, 0..) |entry, index| if (entry != 0) writeUserPte(configuration, space, slot, index, 0);
+    }
 }
 
 test "MMIO overlay placement reservation ordering and PT seeks ignore allocation order" {
