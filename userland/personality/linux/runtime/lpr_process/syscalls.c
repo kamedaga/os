@@ -9,6 +9,7 @@
 #include "../lpr_clock.h"
 #include "../lpr_entry_stack.h"
 #include "../lpr_thread_page.h"
+#include "../lpr_isolation.h"
 #include <personality/lpr_prctl.h>
 #if defined(LPR_BOOT_DIAGNOSTICS) && LPR_BOOT_DIAGNOSTICS
 #include "../lpr_common/boot_diagnostic.h"
@@ -176,6 +177,9 @@ const struct lpr_linux_user_frame *lpr_fork_child_bootstrap(void)
     lpr_mlock_after_fork_child();
     lpr_clock_after_fork_child();
     lpr_drm_mapping_fork_child();
+#if LPR_ISOLATION_ENABLED
+    lpr_isolation_rwx_fork_child();
+#endif
     if (lpr_fs_control_fork_child() != 0 || lpr_unix_cache_fork_child() != 0) {
         (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_PROCESS_EXIT, 127);
         for (;;) {}
@@ -952,6 +956,9 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
     lpr_unix_cache_fork_lock();
     lpr_fs_control_fork_lock();
     lpr_drm_mapping_fork_lock();
+#if LPR_ISOLATION_ENABLED
+    lpr_isolation_rwx_fork_lock();
+#endif
     /* Child reconstruction may discard post-snapshot entries. Copy only a
      * coherent table, never an allocator's half-published record. The child
      * resets this inherited lock before committing its prepared snapshot. */
@@ -969,6 +976,9 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
     lpr_seccomp_fork_unlock();
     lpr_state_unlock(&lpr_state.signal.fault_registry_lock);
     lpr_fd_table_unlock(&lpr_control_fd_table);
+#if LPR_ISOLATION_ENABLED
+    lpr_isolation_rwx_fork_unlock();
+#endif
     lpr_drm_mapping_fork_unlock();
     lpr_fs_control_fork_unlock();
     lpr_unix_cache_fork_unlock();

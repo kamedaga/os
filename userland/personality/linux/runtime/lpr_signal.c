@@ -1037,7 +1037,12 @@ void lpr_linux_seccomp_trap_syscall(const struct lpr_linux_user_frame *frame,
 static _Noreturn void lpr_isolated_fault(struct lpr_fault_frame *fault)
 {
     const uint32_t sig = lpr_fault_linux_signal(fault->vector, fault->error_code);
-    if ((fault->signal.pkru & LPR_ISOLATION_GUEST_PKRU) == 0) {
+    const int guest = (fault->signal.pkru & LPR_ISOLATION_GUEST_PKRU) != 0;
+    /* RWX memory switches between RW and RX here; the access is retried
+     * (the runtime's own writes to it too). */
+    if (lpr_isolation_rwx_fault(fault->vector, fault->error_code, fault->address, guest))
+        lpr_native_signal_return(&fault->signal);
+    if (!guest) {
         /* The runtime's own access: only its recovery points resume. */
         uintptr_t target = lpr_mincore_fault_target(fault->vector,
             fault->error_code, fault->signal.context.rip);

@@ -59,6 +59,28 @@ int64_t lpr_isolation_admit(uint64_t nr, const uint64_t args[6]);
  * Linux errno for a refusal. */
 int64_t lpr_isolation_exec_protect(uint64_t start, uint64_t size, uint64_t prot,
     int64_t (*protect)(uint64_t, uint64_t, uint64_t));
+/* ISOLATION.md "RWX memory". Every native MPROTECT goes through this: RWX
+ * guest memory is recorded and made natively RW; anything else forgets the
+ * range and grants execution through lpr_isolation_exec_protect. Results as
+ * there. */
+int64_t lpr_isolation_protect(uint64_t start, uint64_t size, uint64_t prot,
+    int64_t (*protect)(uint64_t, uint64_t, uint64_t));
+/* A native MUNMAP of guest memory that keeps the RWX table in step. */
+int64_t lpr_isolation_guest_munmap(uint64_t address, uint64_t size);
+/* 1 when the fault is an instruction fetch (guest only) or a write on a
+ * page of RWX memory, now switched to RX or RW: the access is retried. */
+int lpr_isolation_rwx_fault(uint64_t vector, uint64_t error_code, uint64_t address,
+    int guest);
+/* Makes RWX memory in [address, address + size) RW before the kernel may
+ * write it for a syscall; size 0 means the whole RWX range at address. */
+void lpr_isolation_rwx_writable(uint64_t address, uint64_t size);
+/* /proc/self/maps: `record` (from VM QUERY at cursor) shows RWX memory as
+ * such; its size is cut where RWX memory starts or ends. */
+struct pacha_vm_mapping_info;
+void lpr_isolation_rwx_view(struct pacha_vm_mapping_info *record, uint64_t cursor);
+void lpr_isolation_rwx_fork_lock(void);
+void lpr_isolation_rwx_fork_unlock(void);
+void lpr_isolation_rwx_fork_child(void);
 /* ISOLATION.md "Guest pointers": for the calls whose arguments hold nested
  * guest pointers (readv, writev, sendmsg, recvmsg, sendmmsg, recvmmsg), the
  * structures are copied into runtime memory once, every pointer in the copy

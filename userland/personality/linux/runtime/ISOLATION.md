@@ -141,9 +141,10 @@ none.
 
 ## Guest executable memory
 
-- W^X: a mapping is never writable and executable at the same time
-  (`PROT_WRITE|PROT_EXEC` fails with EACCES). Shared mappings are never made
-  executable, because another mapping of the same object could write them.
+- W^X: a page is never natively writable and executable at the same time.
+  Guest RWX memory is emulated on top of this ("RWX memory" below). Shared
+  mappings are never made executable, because another mapping of the same
+  object could write them.
 - Before a range becomes executable, every byte is scanned for `0F 01 EF`:
   - exec images of an isolated process in filed (`refuse_guest_wrpkru`, each
     run of executable pages of the main program and the interpreter as one
@@ -162,9 +163,47 @@ none.
   Any other occurrence fails the operation with EACCES. The scan result, not
   the decoder, is the security property: after rewriting, no `0F 01 EF`
   remains in the range.
-- Shared executable mappings are refused (EACCES), also for read-only files.
-- RWX mappings (some JITs) are refused for now. Emulating them by switching
-  RW and RX on faults is possible later without changing this design.
+- Shared executable mappings are refused (EACCES), also for read-only files,
+  RWX included.
+
+## RWX memory
+
+JITs (HotSpot's startup PaX probe and its code cache, for example) map
+private memory `PROT_READ|PROT_WRITE|PROT_EXEC`. LPR keeps a table of these
+ranges (`lpr_isolation.c`, `rwx_range`) and maps each page natively either
+RW or RX, switching on faults:
+
+- mmap and mprotect with RWX record the range and map it RW. Any other mmap,
+  mprotect, munmap or mremap of it removes the range from the table. A
+  table without room (256 ranges) fails the call with ENOMEM, before any
+  change, as Linux does at `max_map_count`.
+- An instruction fetch from an RW page grants it RX through
+  `lpr_isolation_exec_protect`, exactly as an mprotect to RX would be: the
+  page is made read-only, then it and its boundaries with executable
+  neighbours are scanned. A WRPKRU encoding makes the fetch a SIGSEGV, and
+  the page stays unexecutable until a later fetch finds it clean.
+- A write to an RX page, by the guest or by LPR itself, makes it RW. The
+  native mprotect completes its TLB shootdown before it returns, so no CPU
+  keeps the other permission.
+- The kernel's own copies to user memory check the page and do not take
+  that fault. Before a syscall, the RWX ranges its pointer arguments point
+  into (`lpr_isolation_admit`), and the iovec, name and control buffers of
+  the nested calls, are made RW. A thread that executes the same range
+  while the syscall runs can make it RX again, and the copy then fails with
+  EFAULT where Linux succeeds.
+- `rwx_lock` is held across every native change of guest mappings and by
+  the fault path, so a page changes state only with the table locked. Lock
+  order: VM lock, DRM mapping lock, `rwx_lock`; fork takes it with the
+  others and the child resets it.
+- Switching splits the native VMAs, which the kernel does not merge again.
+  mremap of RWX memory moves the native VMAs one after another, each to its
+  offset in the target, and the last one takes the growth, so pages move
+  without a copy and keep their backing, as Linux moves the single VMA.
+- `/proc/self/maps` shows the ranges as `rwxp`.
+
+Cost: each switch is a fault, the table lock, a native mprotect with its
+shootdown, and for RX a scan of the page. Two threads that execute and write
+the same page alternate it on every access.
 
 ## Guest pointers
 

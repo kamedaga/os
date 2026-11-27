@@ -84,6 +84,7 @@ int64_t lpr_pacha_syscall2(uint64_t nr, uint64_t a0, uint64_t a1)
     /* Runtime-private memory goes back to the window's reservation. */
     if (nr == PACHAOS_SYSCALL_MUNMAP && lpr_isolation_in_window(a0, a1))
         return lpr_isolation_private_unmap(a0, a1);
+    if (nr == PACHAOS_SYSCALL_MUNMAP) return lpr_isolation_guest_munmap(a0, a1);
 #endif
     if (nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY) return lpr_emfile_native_result(nr, pacha_poll_registers(nr, a0, a1, 0, 0));
     lpr_native_fd_prepare(nr, a1);
@@ -98,10 +99,11 @@ static int64_t lpr_isolation_native_mprotect(uint64_t address, uint64_t size, ui
 int64_t lpr_pacha_syscall3(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2)
 {
 #if LPR_ISOLATION_ENABLED
-    /* The runtime never makes its own memory executable: this is guest
-     * memory, and execution is granted only by the isolation policy. */
-    if (nr == PACHAOS_SYSCALL_MPROTECT && (a2 & PACHAOS_PROT_EXEC))
-        return lpr_isolation_exec_protect(a0, a1, a2, lpr_isolation_native_mprotect);
+    /* The runtime never makes its own memory executable: execution of
+     * guest memory is granted only by the isolation policy, which also
+     * keeps the RWX table in step with every protection change. */
+    if (nr == PACHAOS_SYSCALL_MPROTECT)
+        return lpr_isolation_protect(a0, a1, a2, lpr_isolation_native_mprotect);
 #endif
     if (nr == PACHA_FD_SYSCALL_POLL || nr == PACHA_FD_SYSCALL_WAIT_MANY) return lpr_emfile_native_result(nr, pacha_poll_registers(nr, a0, a1, a2, 0));
     lpr_native_fd_prepare(nr, a1);

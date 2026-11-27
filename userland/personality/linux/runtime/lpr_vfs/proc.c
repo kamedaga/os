@@ -1,4 +1,5 @@
 #include "../lpr_filed_internal.h"
+#include "../lpr_isolation.h"
 #include "maps.h"
 
 typedef struct lpr_cpuid_result {
@@ -925,6 +926,9 @@ static int64_t lpr_proc_write_maps(uint64_t fd, unsigned *wait_not_ready)
         if (raw == PACHA_SYSCALL_ERR_EMPTY || raw == -PACHA_SYSCALL_ERR_EMPTY)
             return 0;
         if (raw) return lpr_pacha_status_to_errno(raw);
+#if LPR_ISOLATION_ENABLED
+        lpr_isolation_rwx_view(&record, cursor);
+#endif
         char line[80];
         uint64_t next = 0;
         const int64_t length = lpr_proc_maps_line(&record, cursor, line, &next);

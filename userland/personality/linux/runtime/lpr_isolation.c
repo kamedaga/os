@@ -34,6 +34,177 @@ static int vm_query(uint64_t cursor, pacha_vm_mapping_info_t *record)
         (uint64_t)(uintptr_t)record, sizeof(*record), 0, 0, 0).status == 0;
 }
 
+/* ISOLATION.md "RWX memory". The ranges the guest holds as
+ * PROT_READ|PROT_WRITE|PROT_EXEC, sorted and disjoint (touching ranges are
+ * merged). Their pages are natively either RW or RX, never both. rwx_lock
+ * is taken inside the VM lock and the DRM mapping lock and alone by the
+ * fault path; it is held across every native change of guest mappings, so
+ * the table and the native protections change together. A fork child
+ * inherits the table with the copied address space. */
+enum { RWX_SLOTS = 256 };
+static volatile uint32_t rwx_lock;
+static struct { uint64_t start, end; } rwx_range[RWX_SLOTS];
+static uint32_t rwx_count;
+
+static int is_rwx(uint64_t prot)
+{
+    return (prot & (PACHAOS_PROT_WRITE | PACHAOS_PROT_EXEC)) ==
+        (PACHAOS_PROT_WRITE | PACHAOS_PROT_EXEC);
+}
+
+/* The first range that ends after address. */
+static uint32_t rwx_after_locked(uint64_t address)
+{
+    uint32_t i = 0;
+    while (i < rwx_count && rwx_range[i].end <= address) ++i;
+    return i;
+}
+
+static int rwx_find_locked(uint64_t address, uint64_t *start, uint64_t *end)
+{
+    const uint32_t i = rwx_after_locked(address);
+    if (i == rwx_count || rwx_range[i].start > address) return 0;
+    *start = rwx_range[i].start;
+    *end = rwx_range[i].end;
+    return 1;
+}
+
+/* Forgetting needs a slot only when it splits a range in two. */
+static int rwx_forget_room_locked(uint64_t start, uint64_t end)
+{
+    const uint32_t i = rwx_after_locked(start);
+    return rwx_count < RWX_SLOTS || i == rwx_count ||
+        !(rwx_range[i].start < start && rwx_range[i].end > end);
+}
+
+static void rwx_forget_locked(uint64_t start, uint64_t end)
+{
+    uint32_t i = rwx_after_locked(start);
+    if (i < rwx_count && rwx_range[i].start < start) {
+        if (rwx_range[i].end > end) {
+            for (uint32_t j = rwx_count; j > i + 1; --j) rwx_range[j] = rwx_range[j - 1];
+            rwx_range[i + 1].start = end;
+            rwx_range[i + 1].end = rwx_range[i].end;
+            rwx_range[i].end = start;
+            __atomic_store_n(&rwx_count, rwx_count + 1, __ATOMIC_RELEASE);
+            return;
+        }
+        rwx_range[i].end = start;
+        ++i;
+    }
+    uint32_t j = i;
+    while (j < rwx_count && rwx_range[j].end <= end) ++j;
+    if (j < rwx_count && rwx_range[j].start < end) rwx_range[j].start = end;
+    if (j == i) return;
+    for (uint32_t k = j; k < rwx_count; ++k) rwx_range[k - (j - i)] = rwx_range[k];
+    __atomic_store_n(&rwx_count, rwx_count - (j - i), __ATOMIC_RELEASE);
+}
+
+/* Adding needs a slot only when it touches no range. */
+static int rwx_add_room_locked(uint64_t start, uint64_t end)
+{
+    uint32_t i = 0;
+    while (i < rwx_count && rwx_range[i].end < start) ++i;
+    return rwx_count < RWX_SLOTS || (i < rwx_count && rwx_range[i].start <= end);
+}
+
+static void rwx_add_locked(uint64_t start, uint64_t end)
+{
+    uint32_t i = 0;
+    while (i < rwx_count && rwx_range[i].end < start) ++i;
+    uint32_t j = i;
+    for (; j < rwx_count && rwx_range[j].start <= end; ++j) {
+        if (rwx_range[j].start < start) start = rwx_range[j].start;
+        if (rwx_range[j].end > end) end = rwx_range[j].end;
+    }
+    if (j == i) {
+        for (uint32_t k = rwx_count; k > i; --k) rwx_range[k] = rwx_range[k - 1];
+        rwx_range[i].start = start;
+        rwx_range[i].end = end;
+        __atomic_store_n(&rwx_count, rwx_count + 1, __ATOMIC_RELEASE);
+        return;
+    }
+    rwx_range[i].start = start;
+    rwx_range[i].end = end;
+    for (uint32_t k = j; k < rwx_count; ++k) rwx_range[k - (j - i - 1)] = rwx_range[k];
+    __atomic_store_n(&rwx_count, rwx_count - (j - i - 1), __ATOMIC_RELEASE);
+}
+
+/* The executable pages of [start, end) that lie in a logical RWX range
+ * become RW. Native mprotect takes one VMA, so this walks them. */
+static int64_t rwx_make_writable_locked(uint64_t start, uint64_t end)
+{
+    for (uint32_t i = rwx_after_locked(start); i < rwx_count && rwx_range[i].start < end; ++i) {
+        uint64_t cursor = rwx_range[i].start > start ? rwx_range[i].start : start;
+        const uint64_t stop = rwx_range[i].end < end ? rwx_range[i].end : end;
+        while (cursor < stop) {
+            pacha_vm_mapping_info_t record;
+            if (!vm_query(cursor, &record) || record.start + record.size <= cursor) break;
+            if (record.start > cursor) cursor = record.start;
+            if (cursor >= stop) break;
+            const uint64_t piece = record.start + record.size < stop ?
+                record.start + record.size : stop;
+            if (record.prot & PACHAOS_PROT_EXEC) {
+                const int64_t status = native_mprotect(cursor, piece - cursor,
+                    PACHAOS_PROT_READ | PACHAOS_PROT_WRITE);
+                if (status) return status;
+            }
+            cursor = piece;
+        }
+    }
+    return 0;
+}
+
+static int range_is_private(uint64_t start, uint64_t end)
+{
+    for (uint64_t cursor = start; cursor < end;) {
+        pacha_vm_mapping_info_t record;
+        if (!vm_query(cursor, &record) || record.start > cursor ||
+            record.start + record.size <= cursor)
+            return 0;
+        if (record.flags & PACHAOS_MMAP_SHARED) return 0;
+        cursor = record.start + record.size;
+    }
+    return 1;
+}
+
+static int64_t guest_mmap_locked(uint64_t fd, uint64_t address, uint64_t size,
+    uint64_t prot, uint64_t flags, uint64_t offset, int fixed)
+{
+    const uint64_t span = page_span(size);
+    if (!span) return (int64_t)PACHA_SYSCALL_ERR_INVALID;
+    const int rwx = is_rwx(prot);
+    /* Shared executable memory is refused, as for RX below. */
+    if ((prot & PACHAOS_PROT_EXEC) && (flags & PACHAOS_MMAP_SHARED)) return -LPR_LINUX_EACCES;
+    /* A placed mapping replaces what it covers: check the table's room
+     * first, so a refusal leaves the old mapping. */
+    if (fixed && (rwx ? !rwx_add_room_locked(address, address + span) :
+            !rwx_forget_room_locked(address, address + span)))
+        return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    /* Map it unexecutable; RX is granted like mprotect does, RWX on the
+     * first instruction fetch. */
+    const int64_t mapped = pacha_native_syscall_retry6(PACHAOS_SYSCALL_MMAP, fd,
+        address, size, prot & ~(uint64_t)PACHAOS_PROT_EXEC, flags, offset).status;
+    if (mapped < 4096) return mapped;
+    const uint64_t start = (uint64_t)mapped, end = start + span;
+    int64_t refused = 0;
+    if (rwx) {
+        if (!rwx_add_room_locked(start, end)) refused = (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    } else {
+        if (!rwx_forget_room_locked(start, end)) refused = (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+        else if (prot & PACHAOS_PROT_EXEC)
+            refused = lpr_isolation_exec_protect(start, span, prot, native_mprotect);
+    }
+    if (refused) {
+        (void)pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, start, span, 0, 0, 0, 0);
+        rwx_forget_locked(start, end);
+        return refused;
+    }
+    if (rwx) rwx_add_locked(start, end);
+    else rwx_forget_locked(start, end);
+    return mapped;
+}
+
 /* These call the kernel directly: lpr_pacha_syscall6 would place an
  * unplaced mapping in the window. */
 int64_t lpr_guest_vm_mmap(uint64_t fd, uint64_t address, uint64_t size,
@@ -45,31 +216,195 @@ int64_t lpr_guest_vm_mmap(uint64_t fd, uint64_t address, uint64_t size,
         if (fixed) return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
         address = 0;
     }
-    if (!(prot & PACHAOS_PROT_EXEC))
-        return pacha_native_syscall_retry6(PACHAOS_SYSCALL_MMAP, fd, address, size,
-            prot, flags, offset).status;
-    /* Map it unexecutable, then grant execution like mprotect does. */
-    if ((prot & PACHAOS_PROT_WRITE) || (flags & PACHAOS_MMAP_SHARED))
-        return -LPR_LINUX_EACCES;
-    const int64_t mapped = pacha_native_syscall_retry6(PACHAOS_SYSCALL_MMAP, fd,
-        address, size, prot & ~(uint64_t)PACHAOS_PROT_EXEC, flags, offset).status;
-    if (mapped < 4096) return mapped;
-    const int64_t granted = lpr_isolation_exec_protect((uint64_t)mapped,
-        page_span(size), prot, native_mprotect);
-    if (granted) {
-        (void)pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, (uint64_t)mapped,
-            page_span(size), 0, 0, 0, 0);
-        return granted;
+    lpr_state_lock(&rwx_lock);
+    const int64_t result = guest_mmap_locked(fd, address, size, prot, flags, offset,
+        fixed && address);
+    lpr_state_unlock(&rwx_lock);
+    return result;
+}
+
+int64_t lpr_isolation_guest_munmap(uint64_t address, uint64_t size)
+{
+    const uint64_t span = page_span(size);
+    lpr_state_lock(&rwx_lock);
+    int64_t result = (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    if (!span || address > UINT64_MAX - span || rwx_forget_room_locked(address, address + span)) {
+        result = pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, address, size,
+            0, 0, 0, 0).status;
+        if (!result) rwx_forget_locked(address, address + span);
     }
-    return mapped;
+    lpr_state_unlock(&rwx_lock);
+    return result;
 }
 
 int64_t lpr_guest_vm_munmap(uint64_t address, uint64_t size)
 {
     if (!guest_span_ok(address, size))
         return (int64_t)PACHA_SYSCALL_ERR_INVALID;
-    return pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, address, size,
-        0, 0, 0, 0).status;
+    return lpr_isolation_guest_munmap(address, size);
+}
+
+static int64_t native_mremap(uint64_t address, uint64_t size, uint64_t new_size,
+    uint64_t flags, uint64_t target)
+{
+    return pacha_native_syscall_retry6(PACHA_VM_SYSCALL_MREMAP, address, size,
+        new_size, flags, target, 0).status;
+}
+
+/* The end of the run of VMAs from address that covers [address, end)
+ * without a hole: end, or less where a hole starts. */
+static uint64_t mapped_run_end(uint64_t address, uint64_t end, uint32_t *pieces)
+{
+    uint64_t cursor = address;
+    *pieces = 0;
+    while (cursor < end) {
+        pacha_vm_mapping_info_t record;
+        if (!vm_query(cursor, &record) || record.start > cursor ||
+            record.start + record.size <= cursor)
+            break;
+        cursor = record.start + record.size;
+        ++*pieces;
+    }
+    return cursor < end ? cursor : end;
+}
+
+/* mremap of RWX memory [address, address + span), all RW now. Switching
+ * pages between RW and RX splits the native VMAs, which the kernel does not
+ * merge again, while native MREMAP moves one VMA: Linux's single RWX VMA is
+ * moved here one native VMA after another, each to its offset in the
+ * target, so pages move without a copy as in Linux. The last one also
+ * takes the growth, so it keeps its own backing (anonymous or file). The
+ * caller holds the VM lock and rwx_lock, so no mapping change interleaves. */
+static int64_t rwx_mremap_locked(uint64_t address, uint64_t span, uint64_t new_span,
+    uint64_t flags, uint64_t target)
+{
+    enum { MAYMOVE = 1, FIXED = 2 };
+    uint32_t pieces;
+    if (mapped_run_end(address, address + span, &pieces) != address + span)
+        return (int64_t)PACHA_SYSCALL_ERR_INVALID;
+    if (pieces == 1) return native_mremap(address, span, new_span, flags, target);
+    if (new_span < span) {
+        /* Linux shrinks in place first, then moves what is left if FIXED. */
+        const int64_t cut = pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP,
+            address + new_span, span - new_span, 0, 0, 0, 0).status;
+        if (cut) return cut;
+        rwx_forget_locked(address + new_span, address + span);
+        span = new_span;
+        if (!(flags & FIXED)) return (int64_t)address;
+        (void)mapped_run_end(address, address + span, &pieces);
+    }
+    pacha_vm_mapping_info_t last;
+    if (!vm_query(address + span - 1u, &last)) return (int64_t)PACHA_SYSCALL_ERR_INVALID;
+    const uint64_t last_start = last.start < address ? address : last.start;
+    const uint64_t growth = new_span - span;
+    if (!(flags & FIXED)) {
+        if (!growth) return (int64_t)address;
+        /* Grows in place when the pages after it are free. */
+        const int64_t grown = native_mremap(last_start, address + span - last_start,
+            address + span - last_start + growth, 0, 0);
+        if (grown >= 4096 || !(flags & MAYMOVE)) return grown;
+    }
+    /* The target: FIXED replaces what is there, as Linux does; otherwise a
+     * reservation the kernel places. The pieces replace it in turn. */
+    const uint64_t reserve_flags = PACHAOS_MMAP_PRIVATE | PACHAOS_MMAP_ANONYMOUS |
+        PACHAOS_MMAP_NORESERVE | ((flags & FIXED) ? PACHAOS_MMAP_FIXED : 0);
+    const int64_t reserved = pacha_native_syscall_retry6(PACHAOS_SYSCALL_MMAP, 0,
+        (flags & FIXED) ? target : 0, new_span, 0, reserve_flags, 0).status;
+    if (reserved < 4096) return reserved;
+    const uint64_t destination = (uint64_t)reserved;
+    if (!guest_span_ok(destination, new_span)) {
+        (void)pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, destination, new_span,
+            0, 0, 0, 0);
+        return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    }
+    if (flags & FIXED) rwx_forget_locked(destination, destination + new_span);
+    uint64_t cursor = address;
+    int64_t status = 0;
+    while (cursor < address + span) {
+        pacha_vm_mapping_info_t record;
+        if (!vm_query(cursor, &record) || record.start > cursor) {
+            status = (int64_t)PACHA_SYSCALL_ERR_INVALID;
+            break;
+        }
+        const uint64_t end = record.start + record.size < address + span ?
+            record.start + record.size : address + span;
+        const uint64_t length = end - cursor;
+        const uint64_t moved_length = end == address + span ? length + growth : length;
+        const int64_t moved = native_mremap(cursor, length, moved_length, MAYMOVE | FIXED,
+            destination + (cursor - address));
+        if (moved < 4096) {
+            status = moved;
+            break;
+        }
+        cursor = end;
+    }
+    if (status) {
+        /* Put the moved pieces back where they were; their holes are free. */
+        uint64_t back = address;
+        while (back < cursor) {
+            pacha_vm_mapping_info_t record;
+            const uint64_t at = destination + (back - address);
+            if (!vm_query(at, &record) || record.start > at ||
+                native_mremap(at, record.start + record.size - at, record.start + record.size - at,
+                    MAYMOVE | FIXED, back) < 4096) {
+                /* The guest's memory would be left torn apart. */
+                (void)pacha_native_syscall_retry6(PACHAOS_SYSCALL_PROCESS_EXIT, 127, 0, 0, 0, 0, 0);
+                __builtin_trap();
+            }
+            back += record.start + record.size - at;
+        }
+        (void)pacha_native_syscall_retry6(PACHAOS_SYSCALL_MUNMAP, destination, new_span,
+            0, 0, 0, 0);
+        return status;
+    }
+    return (int64_t)destination;
+}
+
+static int64_t guest_mremap_locked(uint64_t address, uint64_t size, uint64_t new_size,
+    uint64_t flags, uint64_t target)
+{
+    const uint64_t span = page_span(size), new_span = page_span(new_size);
+    if (!span || !new_span) return (int64_t)PACHA_SYSCALL_ERR_INVALID;
+    uint64_t rwx_start, rwx_end;
+    if (rwx_find_locked(address, &rwx_start, &rwx_end)) {
+        /* Linux moves one VMA, so the whole source is RWX. It moves as RW
+         * and stays RWX where it lands; execution is granted again page by
+         * page there. Forgetting the source and adding the target can each
+         * take a slot. */
+        if (address + span > rwx_end) return (int64_t)PACHA_SYSCALL_ERR_INVALID;
+        if (rwx_count + 2u > RWX_SLOTS) return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+        const int64_t writable = rwx_make_writable_locked(address, address + span);
+        if (writable) return writable;
+        const int64_t result = rwx_mremap_locked(address, span, new_span, flags, target);
+        if (result < 4096) return result;
+        rwx_forget_locked(address, address + span);
+        rwx_add_locked((uint64_t)result, (uint64_t)result + new_span);
+        return result;
+    }
+    /* Moved code meets new neighbours: it stops being executable for the
+     * move and is granted again where it lands (one VMA, as mremap needs). */
+    if (target && !rwx_forget_room_locked(target, target + new_span))
+        return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    pacha_vm_mapping_info_t source;
+    const int executable = vm_query(address, &source) && source.start <= address &&
+        address - source.start < source.size && (source.prot & PACHAOS_PROT_EXEC);
+    if (executable) {
+        const int64_t dropped = native_mprotect(address, span,
+            source.prot & ~(uint64_t)PACHAOS_PROT_EXEC);
+        if (dropped) return dropped;
+    }
+    const int64_t result = pacha_native_syscall_retry6(PACHA_VM_SYSCALL_MREMAP, address, size,
+        new_size, flags, target, 0).status;
+    /* A FIXED target replaced whatever was there. */
+    if (result >= 4096 && target) rwx_forget_locked(target, target + new_span);
+    if (executable) {
+        /* A refused grant leaves the moved range unexecutable; the move
+         * itself happened, so its result stands. */
+        const uint64_t at = result >= 4096 ? (uint64_t)result : address;
+        (void)lpr_isolation_exec_protect(at, result >= 4096 ? new_span : span,
+            source.prot, native_mprotect);
+    }
+    return result;
 }
 
 int64_t lpr_guest_vm_mremap(uint64_t address, uint64_t size, uint64_t new_size,
@@ -77,27 +412,116 @@ int64_t lpr_guest_vm_mremap(uint64_t address, uint64_t size, uint64_t new_size,
 {
     if (!guest_span_ok(address, size)) return (int64_t)PACHA_SYSCALL_ERR_INVALID;
     if (target && !guest_span_ok(target, new_size)) return (int64_t)PACHA_SYSCALL_ERR_ALLOC;
-    /* Moved code meets new neighbours: it stops being executable for the
-     * move and is granted again where it lands (one VMA, as mremap needs). */
-    pacha_vm_mapping_info_t source;
-    const int executable = vm_query(address, &source) && source.start <= address &&
-        address - source.start < source.size && (source.prot & PACHAOS_PROT_EXEC);
-    if (executable) {
-        const int64_t dropped = native_mprotect(address, page_span(size),
-            source.prot & ~(uint64_t)PACHAOS_PROT_EXEC);
-        if (dropped) return dropped;
-    }
-    const int64_t result = pacha_native_syscall_retry6(PACHA_VM_SYSCALL_MREMAP, address, size,
-        new_size, flags, target, 0).status;
-    if (executable) {
-        /* A refused grant leaves the moved range unexecutable; the move
-         * itself happened, so its result stands. */
-        const uint64_t at = result >= 4096 ? (uint64_t)result : address;
-        (void)lpr_isolation_exec_protect(at, page_span(result >= 4096 ? new_size : size),
-            source.prot, native_mprotect);
-    }
+    lpr_state_lock(&rwx_lock);
+    const int64_t result = guest_mremap_locked(address, size, new_size, flags, target);
+    lpr_state_unlock(&rwx_lock);
     return result;
 }
+
+int64_t lpr_isolation_protect(uint64_t start, uint64_t size, uint64_t prot,
+    int64_t (*protect)(uint64_t, uint64_t, uint64_t))
+{
+    /* Runtime-private memory never holds guest code. */
+    if (lpr_isolation_in_window(start, size))
+        return prot & PACHAOS_PROT_EXEC ? lpr_isolation_exec_protect(start, size, prot, protect) :
+            protect(start, size, prot);
+    const uint64_t span = page_span(size);
+    if (!span || start > UINT64_MAX - span) return protect(start, size, prot);
+    const uint64_t end = start + span;
+    lpr_state_lock(&rwx_lock);
+    int64_t status;
+    if (is_rwx(prot)) {
+        /* Natively RW: execution is granted on the first instruction fetch.
+         * Shared memory is refused as for RX. */
+        if (!guest_span_ok(start, size)) status = -LPR_LINUX_ENOMEM;
+        else if (!rwx_add_room_locked(start, end)) status = (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+        else if (!range_is_private(start, end)) status = -LPR_LINUX_EACCES;
+        else {
+            status = protect(start, size, prot & ~(uint64_t)PACHAOS_PROT_EXEC);
+            if (!status) rwx_add_locked(start, end);
+        }
+    } else if (!rwx_forget_room_locked(start, end)) {
+        status = (int64_t)PACHA_SYSCALL_ERR_ALLOC;
+    } else {
+        /* RWX pages that already run are RX: make them RW first, so the
+         * rewrite before the scan never writes an unwritable page. */
+        status = prot & PACHAOS_PROT_EXEC ? rwx_make_writable_locked(start, end) : 0;
+        if (!status)
+            status = prot & PACHAOS_PROT_EXEC ? lpr_isolation_exec_protect(start, size, prot, protect) :
+                protect(start, size, prot);
+        if (!status) rwx_forget_locked(start, end);
+    }
+    lpr_state_unlock(&rwx_lock);
+    return status;
+}
+
+int lpr_isolation_rwx_fault(uint64_t vector, uint64_t error_code, uint64_t address,
+    int guest)
+{
+    enum { PF_WRITE = 1u << 1, PF_RESERVED = 1u << 3, PF_FETCH = 1u << 4, PF_PKEY = 1u << 5 };
+    if (vector != 14 || (error_code & (PF_RESERVED | PF_PKEY | PACHA_FAULT_ERROR_SOFTWARE_MASK)))
+        return 0;
+    const int fetch = (error_code & PF_FETCH) != 0;
+    /* The runtime never runs guest code; it writes guest memory. */
+    if (fetch ? !guest : !(error_code & PF_WRITE)) return 0;
+    if (!__atomic_load_n(&rwx_count, __ATOMIC_ACQUIRE)) return 0;
+    const uint64_t page = address & ~UINT64_C(4095);
+    int handled = 0;
+    lpr_state_lock(&rwx_lock);
+    uint64_t start, end;
+    pacha_vm_mapping_info_t record;
+    if (rwx_find_locked(page, &start, &end) && vm_query(page, &record) &&
+        record.start <= page && page - record.start < record.size) {
+        /* Another thread may have switched the page already: then the
+         * access is simply retried. A refused grant (a WRPKRU encoding in
+         * the page or across its executable neighbours) is a SIGSEGV. */
+        if (fetch)
+            handled = (record.prot & PACHAOS_PROT_EXEC) ||
+                lpr_isolation_exec_protect(page, 4096, PACHAOS_PROT_READ | PACHAOS_PROT_EXEC,
+                    native_mprotect) == 0;
+        else
+            handled = (record.prot & PACHAOS_PROT_WRITE) ||
+                native_mprotect(page, 4096, PACHAOS_PROT_READ | PACHAOS_PROT_WRITE) == 0;
+    }
+    lpr_state_unlock(&rwx_lock);
+    return handled;
+}
+
+void lpr_isolation_rwx_writable(uint64_t address, uint64_t size)
+{
+    if (!__atomic_load_n(&rwx_count, __ATOMIC_ACQUIRE)) return;
+    lpr_state_lock(&rwx_lock);
+    uint64_t start, end;
+    if (!size) {
+        /* An unknown length: the whole range that holds the pointer. */
+        if (rwx_find_locked(address, &start, &end))
+            (void)rwx_make_writable_locked(start, end);
+    } else {
+        const uint64_t first = address & ~UINT64_C(4095);
+        const uint64_t last = address > UINT64_MAX - size ? UINT64_MAX : address + size;
+        (void)rwx_make_writable_locked(first, page_span(last) ? page_span(last) : UINT64_MAX);
+    }
+    lpr_state_unlock(&rwx_lock);
+}
+
+void lpr_isolation_rwx_view(pacha_vm_mapping_info_t *record, uint64_t cursor)
+{
+    lpr_state_lock(&rwx_lock);
+    const uint64_t start = record->start > cursor ? record->start : cursor;
+    const uint64_t end = record->start + record->size;
+    const uint32_t i = rwx_after_locked(start);
+    if (i < rwx_count && rwx_range[i].start <= start) {
+        record->prot |= PACHAOS_PROT_WRITE | PACHAOS_PROT_EXEC;
+        if (rwx_range[i].end < end) record->size = rwx_range[i].end - record->start;
+    } else if (i < rwx_count && rwx_range[i].start < end) {
+        record->size = rwx_range[i].start - record->start;
+    }
+    lpr_state_unlock(&rwx_lock);
+}
+
+void lpr_isolation_rwx_fork_lock(void) { lpr_state_lock(&rwx_lock); }
+void lpr_isolation_rwx_fork_unlock(void) { lpr_state_unlock(&rwx_lock); }
+void lpr_isolation_rwx_fork_child(void) { rwx_lock = 0; }
 
 /* The image's end as linked; filed reserved the window from its page end. */
 extern char _end[] __attribute__((visibility("hidden")));
@@ -301,6 +725,16 @@ int64_t lpr_isolation_admit(uint64_t nr, const uint64_t args[6])
                 return -LPR_LINUX_EFAULT;
     }
     if (!conditional_pointers_ok(nr, args)) return -LPR_LINUX_EFAULT;
+    /* The kernel may write through any of them, and it does not take the
+     * fault that would switch RWX memory to RW (ISOLATION.md "RWX memory").
+     * An ioctl or fcntl integer that happens to name RWX memory only costs
+     * a switch. */
+    if (__atomic_load_n(&rwx_count, __ATOMIC_ACQUIRE)) {
+        if (nr < sizeof(pointer_args))
+            for (unsigned i = 0; i < 6; ++i)
+                if ((pointer_args[nr] & (1u << i)) && args[i]) lpr_isolation_rwx_writable(args[i], 0);
+        if ((nr == 16 || nr == 72) && args[2]) lpr_isolation_rwx_writable(args[2], 0);
+    }
     switch (nr) {
     case LPR_LINUX_SYS_MUNMAP:
         /* Linux: EINVAL for a range outside the address space. */
@@ -370,6 +804,7 @@ int64_t lpr_isolation_exec_protect(uint64_t start, uint64_t size, uint64_t prot,
     int64_t (*protect)(uint64_t, uint64_t, uint64_t))
 {
     if (!(prot & PACHAOS_PROT_EXEC)) return protect(start, size, prot);
+    /* Natively never W and X together; RWX is lpr_isolation_protect's. */
     if (prot & PACHAOS_PROT_WRITE) return -LPR_LINUX_EACCES;
     if (!size || !guest_span_ok(start, size)) return -LPR_LINUX_ENOMEM;
     const uint64_t end = start + size;
@@ -430,6 +865,8 @@ static int64_t nested_copy_iov(uint64_t raw, uint64_t count, struct nested_iovec
     lpr_memcpy(out, (const void *)(uintptr_t)raw, (size_t)(count * sizeof(*out)));
     for (uint64_t i = 0; i < count; ++i)
         if (!lpr_guest_range_ok(out[i].base, out[i].length)) return -LPR_LINUX_EFAULT;
+    for (uint64_t i = 0; i < count; ++i)
+        if (out[i].length) lpr_isolation_rwx_writable(out[i].base, out[i].length);
     return 0;
 }
 
@@ -445,6 +882,8 @@ static int64_t nested_prepare_msghdr(struct nested_msghdr *message,
     if (message->control && !lpr_guest_range_ok(message->control, message->control_length))
         return -LPR_LINUX_EFAULT;
     if (!message->control && message->control_length) return -LPR_LINUX_EFAULT;
+    if (message->name) lpr_isolation_rwx_writable(message->name, message->name_length);
+    if (message->control) lpr_isolation_rwx_writable(message->control, message->control_length);
     const int64_t status = nested_copy_iov(message->vectors, message->vector_count, vectors);
     if (status) return status;
     message->vectors = (uint64_t)(uintptr_t)vectors;
