@@ -229,6 +229,8 @@ static int lpr_fd_install_unlocked(
     lpr_ofd_t *ofd = &table->ofds[ofd_index];
     lpr_fd_zero(ofd, sizeof(*ofd));
     ofd->active = 1;
+    if (install->ops_id == LPR_FD_OPS_EPOLL && ofd_index >= table->epoll_ofd_limit)
+        table->epoll_ofd_limit = ofd_index + 1;
     ofd->access_mode = install->access_mode;
     ofd->refcount = 1;
     ofd->status_flags = install->status_flags;

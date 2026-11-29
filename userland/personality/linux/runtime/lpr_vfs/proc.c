@@ -146,7 +146,8 @@ static int64_t lpr_proc_snapshot_create(const char *name, uint64_t flags)
         LPR_LINUX_O_NOCTTY |
         LPR_LINUX_O_LARGEFILE |
         LPR_LINUX_O_CLOEXEC |
-        LPR_LINUX_O_NOFOLLOW;
+        LPR_LINUX_O_NOFOLLOW |
+        LPR_LINUX_O_PATH;
     if ((flags & ~known_flags) != 0) return -LPR_LINUX_EINVAL;
     if ((flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDONLY) {
         return -LPR_LINUX_EACCES;
@@ -155,6 +156,8 @@ static int64_t lpr_proc_snapshot_create(const char *name, uint64_t flags)
         (uint64_t)(uintptr_t)name,
         LPR_LINUX_MFD_ALLOW_SEALING);
 }
+
+static uint32_t lpr_proc_snapshot_identity(const char *path);
 
 static int64_t lpr_proc_snapshot_finish(
     uint64_t staging_fd,
@@ -207,7 +210,7 @@ static int64_t lpr_proc_snapshot_finish(
     }
     snapshot->reserved1 = seal_state;
     snapshot->mode = LPR_LINUX_S_IFREG | 0600u;
-    (void)path;
+    snapshot->reserved2 |= lpr_proc_snapshot_identity(path);
     (void)lpr_linux_close(staging_fd);
     return fd;
 }
@@ -643,6 +646,36 @@ static lpr_proc_pid_kind_t lpr_proc_pid_kind(const char *leaf)
     if (lpr_strcmp(leaf, "wchan") == 0) return LPR_PROC_PID_WCHAN;
     if (lpr_strcmp(leaf, "syscall") == 0) return LPR_PROC_PID_SYSCALL;
     return LPR_PROC_PID_NONE;
+}
+
+static int lpr_proc_fd_directory(const char *path, uint64_t *out_pid)
+{
+    const char *leaf = 0;
+    return path && lpr_proc_pid_from_path(path, out_pid, &leaf) &&
+        !lpr_strcmp(leaf, "fd") && *out_pid == (uint64_t)lpr_linux_getpid();
+}
+
+int lpr_linux_proc_fd_path(const char *path, uint64_t *out_fd, const char **out_tail)
+{
+    uint64_t pid = 0;
+    const char *leaf = 0;
+    if (!path || !lpr_proc_pid_from_path(path, &pid, &leaf) ||
+        lpr_strncmp(leaf, "fd/", 3u) || pid != (uint64_t)lpr_linux_getpid())
+        return 0;
+    const char *cursor = leaf + 3;
+    if (*cursor < '0' || *cursor > '9') return 0;
+    uint64_t fd = 0;
+    for (; *cursor >= '0' && *cursor <= '9'; ++cursor) {
+        const uint64_t digit = (uint64_t)(*cursor - '0');
+        if (fd > (LPR_LINUX_FD_MAX - digit) / 10u) return 0;
+        fd = fd * 10u + digit;
+    }
+    if (*cursor && *cursor != '/') return 0;
+    const int has_tail = *cursor == '/';
+    while (*cursor == '/') ++cursor;
+    *out_fd = fd;
+    *out_tail = has_tail && !*cursor ? "." : cursor;
+    return 1;
 }
 
 int lpr_linux_proc_pid_directory(const char *path, uint64_t *out_pid,
@@ -1194,6 +1227,90 @@ static enum lpr_proc_global_kind lpr_proc_global_kind(const char *path)
     return LPR_PROC_NONE;
 }
 
+int lpr_linux_proc_nonlink(const char *path, int64_t *out_status)
+{
+    if (lpr_proc_global_kind(path) != LPR_PROC_NONE) {
+        *out_status = -LPR_LINUX_EINVAL;
+        return 1;
+    }
+    uint64_t pid = 0;
+    const char *leaf = 0;
+    if (!path || !lpr_proc_pid_from_path(path, &pid, &leaf))
+        return 0;
+    if (!lpr_strcmp(leaf, "fd") && pid == (uint64_t)lpr_linux_getpid()) {
+        *out_status = -LPR_LINUX_EINVAL;
+        return 1;
+    }
+    if (lpr_proc_pid_kind(leaf) == LPR_PROC_PID_NONE)
+        return 0;
+    lprs_process_query_t info;
+    lpr_memset(&info, 0, sizeof(info));
+    const int status = lpr_supervisor_query_process(pid, &info);
+    *out_status = status == -LPR_LINUX_ESRCH ? -LPR_LINUX_ENOENT :
+        status ? status : -LPR_LINUX_EINVAL;
+    return 1;
+}
+
+/* Low seven bits select the proc entry; the upper 24 hold its Linux PID.
+ * PID zero identifies a global file. The lease bit is independent. */
+enum { LPR_PROC_ID_PID_LEAF = 32u, LPR_PROC_ID_FD_DIRECTORY = 63u };
+
+static uint32_t lpr_proc_snapshot_identity(const char *path)
+{
+    const enum lpr_proc_global_kind global = lpr_proc_global_kind(path);
+    if (global != LPR_PROC_NONE) return (uint32_t)global;
+    uint64_t pid = 0;
+    const char *leaf = 0;
+    if (!lpr_proc_pid_from_path(path, &pid, &leaf) || !pid || pid > 0xffffffu)
+        return 0;
+    const lpr_proc_pid_kind_t kind = lpr_proc_pid_kind(leaf);
+    if (kind != LPR_PROC_PID_NONE && kind != LPR_PROC_PID_DIR)
+        return (uint32_t)(pid << 8) | (LPR_PROC_ID_PID_LEAF + (uint32_t)kind);
+    return 0;
+}
+
+int64_t lpr_linux_proc_identity_path(uint32_t identity, char *target, uint64_t capacity)
+{
+    static const char *const global_paths[] = {
+        [LPR_PROC_CPUINFO] = "/proc/cpuinfo",
+        [LPR_PROC_MEMINFO] = "/proc/meminfo",
+        [LPR_PROC_STAT] = "/proc/stat",
+        [LPR_PROC_UPTIME] = "/proc/uptime",
+        [LPR_PROC_MOUNTS] = "/proc/mounts",
+        [LPR_PROC_VERSION] = "/proc/version",
+        [LPR_PROC_TTY_DRIVERS] = "/proc/tty/drivers",
+        [LPR_PROC_CGROUPS] = "/proc/cgroups",
+    };
+    static const char *const leaves[] = {
+        [LPR_PROC_PID_MAPS] = "maps", [LPR_PROC_PID_COMM] = "comm",
+        [LPR_PROC_PID_CMDLINE] = "cmdline", [LPR_PROC_PID_ENVIRON] = "environ",
+        [LPR_PROC_PID_CGROUP] = "cgroup", [LPR_PROC_PID_STAT] = "stat",
+        [LPR_PROC_PID_STATM] = "statm", [LPR_PROC_PID_STATUS] = "status",
+        [LPR_PROC_PID_WCHAN] = "wchan", [LPR_PROC_PID_SYSCALL] = "syscall",
+    };
+    const unsigned kind = identity & 0x7fu;
+    char path[48];
+    const char *name = 0;
+    if ((identity >> 8) && kind >= LPR_PROC_ID_PID_LEAF) {
+        const unsigned leaf = kind - LPR_PROC_ID_PID_LEAF;
+        const char *entry = kind == LPR_PROC_ID_FD_DIRECTORY ? "fd" :
+            (leaf < sizeof(leaves) / sizeof(leaves[0]) ? leaves[leaf] : 0);
+        if (!entry) return -LPR_LINUX_ENOENT;
+        lpr_memcpy(path, "/proc/", 6u);
+        const uint64_t length = 6u + lpr_proc_format_u64(path + 6u, identity >> 8);
+        path[length] = '/';
+        lpr_memcpy(path + length + 1u, entry, lpr_strlen(entry) + 1u);
+        name = path;
+    } else if (kind < sizeof(global_paths) / sizeof(global_paths[0])) {
+        name = global_paths[kind];
+    }
+    if (!name) return -LPR_LINUX_ENOENT;
+    uint64_t length = lpr_strlen(name);
+    if (length > capacity) length = capacity;
+    lpr_memcpy(target, name, length);
+    return (int64_t)length;
+}
+
 /* These synthesized files have no inode in the filesystem service. Keep
  * access() consistent with their read-only open() route, without making a
  * snapshot just to check permissions. Unknown paths still use FileD. */
@@ -1277,9 +1394,7 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
     };
     if (!path) return -LPR_LINUX_EFAULT;
     uint64_t fd_pid = 0;
-    const char *fd_leaf = 0;
-    if (lpr_proc_pid_from_path(path, &fd_pid, &fd_leaf) &&
-        !lpr_strcmp(fd_leaf, "fd") && fd_pid == (uint64_t)lpr_linux_getpid())
+    if (lpr_proc_fd_directory(path, &fd_pid))
     {
         if ((flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDONLY)
             return -LPR_LINUX_EISDIR;
@@ -1297,6 +1412,8 @@ int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned 
             return -LPR_LINUX_EIO;
         }
         file->reserved1 |= LPR_FILED_PROC_FD_DIRECTORY;
+        if (fd_pid <= 0xffffffu)
+            file->reserved2 |= (uint32_t)(fd_pid << 8) | LPR_PROC_ID_FD_DIRECTORY;
         return fd;
     }
     const enum lpr_proc_global_kind kind = lpr_proc_global_kind(path);

@@ -477,8 +477,8 @@ static void allocate_image_memory(struct ph_image *image) {
     /* Populate before image permissions are tightened. All early memblock
      * allocations (including the complete vmemmap) are confined to this pool.
      * Stage1 selected prefaults remain harmless resident reads thereafter. */
-    size_t image_end = PH_IMAGE_PHYSICAL_BASE + image->size;
-    initial_resident_size = kobox_resident_initial_bytes(image->ram_size, image_end, metadata_bytes);
+    initial_resident_size = kobox_resident_initial_bytes(image->ram_size,
+        PH_IMAGE_PHYSICAL_BASE, image->size, metadata_bytes);
     PH_CHECK(initial_resident_size != 0);
     PH_OK(memory_populate(image, 0, initial_resident_size / PH_PAGE_SIZE));
 #endif

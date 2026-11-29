@@ -195,6 +195,8 @@ pub fn stats() struct { used: u64, metadata: u64, allocations: u64, pending: usi
 
 pub const Store = struct {
     lock: Lock = .{},
+    // Small stores need only one leaf. Both pointers own disjoint index ranges.
+    first_leaf: ?*Leaf = null,
     root: ?*Node = null,
     owner: u64 = 0,
     used: u64 = 0,
@@ -202,7 +204,7 @@ pub const Store = struct {
     visits: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     pub fn init(self: *Store, owner: u64) Ref {
-        std.debug.assert(self.root == null and self.used == 0 and owner != 0);
+        std.debug.assert(self.first_leaf == null and self.root == null and self.used == 0 and owner != 0);
         self.owner = owner;
         return .{ .store = self, .owner = owner };
     }
@@ -210,11 +212,16 @@ pub const Store = struct {
         return owner != 0 and ref.store == self and ref.owner == owner and self.owner == owner;
     }
     pub fn getLocked(self: *Store, index: u32) u64 {
-        const leaf = Directory.get(self.root, index >> 8, levels) orelse return 0;
+        const leaf = self.leafLocked(index >> 8) orelse return 0;
         return leaf.pages[index & 255];
     }
 
+    fn leafLocked(self: *Store, block: u32) ?*Leaf {
+        return if (block == 0) self.first_leaf else Directory.get(self.root, block, levels);
+    }
+
     fn missingDepth(self: *Store, index: u32) ?usize {
+        if (index < 256) return if (self.first_leaf == null) levels + 1 else null;
         var node = self.root orelse return 0;
         for (0..levels) |depth| {
             const shift: u5 = @intCast((levels - depth - 1) * 6);
@@ -234,6 +241,11 @@ pub const Store = struct {
         for (draft) |p| if (p) |page| release(page);
     }
     fn publishPathLocked(self: *Store, index: u32, draft: *Draft) void {
+        if (index < 256) {
+            self.first_leaf = &draft[levels + 1].?.payload.leaf;
+            draft[levels + 1] = null;
+            return;
+        }
         var link = &self.root;
         for (0..levels + 1) |depth| {
             if (link.* == null) {
@@ -339,10 +351,10 @@ pub const Store = struct {
         try self.ensureLocked(ref, index, allocator);
     }
     pub fn hasPathLocked(self: *Store, index: u32) bool {
-        return Directory.get(self.root, index >> 8, levels) != null;
+        return self.leafLocked(index >> 8) != null;
     }
     pub fn putLocked(self: *Store, index: u32, paddr: u64) void {
-        const leaf = Directory.get(self.root, index >> 8, levels).?;
+        const leaf = self.leafLocked(index >> 8).?;
         const previous = leaf.pages[index & 255];
         leaf.pages[index & 255] = paddr;
         if (previous == 0 and paddr != 0) {
@@ -356,11 +368,11 @@ pub const Store = struct {
         }
     }
     pub fn viewRefsLocked(self: *Store, index: u32) u16 {
-        const leaf = Directory.get(self.root, index >> 8, levels) orelse return 0;
+        const leaf = self.leafLocked(index >> 8) orelse return 0;
         return leaf.view_refs[index & 255];
     }
     pub fn parentIndexLocked(self: *Store, index: u32) u32 {
-        const leaf = Directory.get(self.root, index >> 8, levels) orelse return 0;
+        const leaf = self.leafLocked(index >> 8) orelse return 0;
         return leaf.parent_index[index & 255];
     }
     /// Outer K/AS/shared exclusion keeps destinations unchanged between the
@@ -420,7 +432,7 @@ pub const Store = struct {
         }
         for (indices, pages[0..indices.len]) |index, pa| {
             if (pa == 0) continue;
-            const leaf = Directory.get(source.root, @as(u32, @intCast(index)) >> 8, levels).?;
+            const leaf = source.leafLocked(@as(u32, @intCast(index)) >> 8).?;
             leaf.view_refs[index & 255] += 1;
         }
         source.lock.unlock();
@@ -431,7 +443,7 @@ pub const Store = struct {
             if (pa == 0) continue;
             const dest: u32 = @intCast(offset + i);
             self.putLocked(dest, pa);
-            Directory.get(self.root, dest >> 8, levels).?.parent_index[dest & 255] = @intCast(index + 1);
+            self.leafLocked(dest >> 8).?.parent_index[dest & 255] = @intCast(index + 1);
         }
     }
     /// The dying view still retains its parent, but has no readers. Snapshot
@@ -456,7 +468,7 @@ pub const Store = struct {
             std.debug.assert(source.matches(parent, parent.owner));
             for (indices[0..n], pages[0..n]) |encoded, page| {
                 const index = encoded - 1;
-                const leaf = Directory.get(source.root, index >> 8, levels) orelse @panic("view parent leaf missing");
+                const leaf = source.leafLocked(index >> 8) orelse @panic("view parent leaf missing");
                 if (leaf.pages[index & 255] != page.paddr or leaf.view_refs[index & 255] == 0) @panic("view reference mismatch");
                 leaf.view_refs[index & 255] -= 1;
             }
@@ -465,44 +477,46 @@ pub const Store = struct {
         }
     }
     pub fn markDirtyLocked(self: *Store, index: u32) bool {
-        const leaf = Directory.get(self.root, index >> 8, levels) orelse return false;
+        const leaf = self.leafLocked(index >> 8) orelse return false;
         leaf.dirty[(index & 255) >> 6] |= @as(u64, 1) << @intCast(index & 63);
         return true;
     }
 
     pub fn dirtyWordLocked(self: *Store, word: u32) u64 {
-        const leaf = Directory.get(self.root, word >> 2, levels) orelse return 0;
+        const leaf = self.leafLocked(word >> 2) orelse return 0;
         return leaf.dirty[word & 3];
     }
 
     pub fn clearDirtyPageLocked(self: *Store, index: u32) void {
-        const leaf = Directory.get(self.root, index >> 8, levels) orelse return;
+        const leaf = self.leafLocked(index >> 8) orelse return;
         leaf.dirty[(index & 255) >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(index & 63)));
     }
 
     pub fn clearDirtyWordLocked(self: *Store, word: u32) void {
-        const leaf = Directory.get(self.root, word >> 2, levels) orelse return;
+        const leaf = self.leafLocked(word >> 2) orelse return;
         leaf.dirty[word & 3] = 0;
     }
 
     fn visit(self: *Store) void {
         if (builtin.is_test) self.visits += 1;
     }
+    fn scanLeaf(self: *Store, leaf: *Leaf, base: u64, first: u64, end: u64, out: []BackedPage, count: *usize) void {
+        if (leaf.used == 0) return;
+        var index = @max(base, first);
+        const stop = @min(base + 256, end);
+        while (index < stop and count.* < out.len) : (index += 1) {
+            self.visit();
+            const pa = leaf.pages[@intCast(index - base)];
+            if (pa == 0) continue;
+            out[count.*] = .{ .index = @intCast(index), .paddr = pa };
+            count.* += 1;
+        }
+    }
     fn scan(self: *Store, node: *Node, depth: usize, prefix: u64, first: u64, end: u64, out: []BackedPage, count: *usize) void {
         self.visit();
         if (depth == levels) {
             const leaf = node.block orelse return;
-            if (leaf.used == 0) return;
-            const base = prefix << 8;
-            var index = @max(base, first);
-            const stop = @min(base + 256, end);
-            while (index < stop and count.* < out.len) : (index += 1) {
-                self.visit();
-                const pa = leaf.pages[@intCast(index - base)];
-                if (pa == 0) continue;
-                out[count.*] = .{ .index = @intCast(index), .paddr = pa };
-                count.* += 1;
-            }
+            self.scanLeaf(leaf, prefix << 8, first, end, out, count);
             return;
         }
         const shift: u6 = @intCast((levels - depth - 1) * 6 + 8);
@@ -517,6 +531,8 @@ pub const Store = struct {
     }
     pub fn snapshotLocked(self: *Store, first: usize, end: usize, out: []BackedPage) usize {
         var count: usize = 0;
+        if (self.first_leaf) |leaf| self.scanLeaf(leaf, 0, first, end, out, &count);
+        if (count == out.len) return count;
         if (self.root) |root| self.scan(root, 0, 0, first, end, out, &count);
         return count;
     }
@@ -543,10 +559,18 @@ pub const Store = struct {
         retire(list, node);
         node_link.* = null;
     }
+    fn pruneLocked(self: *Store, index: u32, list: *?*Page) void {
+        if (index >= 256) return prune(&self.root, index, 0, list);
+        const leaf = self.first_leaf orelse return;
+        if (leaf.used == 0) {
+            self.first_leaf = null;
+            retire(list, leaf);
+        }
+    }
     pub fn pruneEmpty(self: *Store, ref: Ref, index: u32) void {
         var list: ?*Page = null;
         self.lock.lock();
-        if (self.matches(ref, ref.owner)) prune(&self.root, index, 0, &list);
+        if (self.matches(ref, ref.owner)) self.pruneLocked(index, &list);
         self.lock.unlock();
         while (list) |p| {
             list = p.next;
@@ -556,7 +580,7 @@ pub const Store = struct {
     pub fn pruneEmptyDeferred(self: *Store, ref: Ref, index: u32) void {
         var list: ?*Page = null;
         self.lock.lock();
-        if (self.matches(ref, ref.owner)) prune(&self.root, index, 0, &list);
+        if (self.matches(ref, ref.owner)) self.pruneLocked(index, &list);
         self.lock.unlock();
         // No callback under the caller's outer VM transaction. Capture next
         // before publication, after which the Page belongs solely to queue.
@@ -579,12 +603,15 @@ pub const Store = struct {
             self.lock.unlock();
             return false;
         }
+        const first_leaf = self.first_leaf;
+        self.first_leaf = null;
         const root = self.root;
         self.root = null;
         _ = @atomicRmw(u64, &used_pages, .Sub, self.used, .monotonic);
         self.used = 0;
         self.owner = 0;
         self.lock.unlock();
+        if (first_leaf) |leaf| release(header(leaf));
         if (root) |node| self.destroyNode(node, 0);
         return true;
     }
@@ -629,6 +656,30 @@ const TestAllocator = struct {
     }
 };
 
+test "VMO radix direct first leaf coexists with a sparse high branch" {
+    var allocator = TestAllocator{ .fail_at = 1 };
+    var store: Store = .{};
+    const ref = store.init(5);
+    try std.testing.expectError(error.OutOfMemory, store.prepare(ref, 255, allocator.interface()));
+    try std.testing.expect(store.first_leaf == null and store.root == null);
+    allocator.fail_at = 0;
+    try store.prepare(ref, 255, allocator.interface());
+    try std.testing.expectEqual(@as(usize, 1), allocator.live);
+    try store.prepare(ref, 256, allocator.interface());
+    store.putLocked(255, 4096);
+    store.putLocked(256, 8192);
+    var pages: [2]BackedPage = undefined;
+    try std.testing.expectEqual(@as(usize, 2), store.snapshotLocked(255, 257, &pages));
+    try std.testing.expectEqual(@as(u32, 255), pages[0].index);
+    try std.testing.expectEqual(@as(u32, 256), pages[1].index);
+    store.putLocked(255, 0);
+    store.pruneEmpty(ref, 255);
+    try std.testing.expect(store.first_leaf == null);
+    try std.testing.expectEqual(@as(u64, 8192), store.getLocked(256));
+    try std.testing.expect(store.clear(ref));
+    try std.testing.expectEqual(@as(usize, 0), allocator.live);
+}
+
 test "VMO radix every missing-path allocation failure rolls back empty branches" {
     for (1..7) |failure| {
         var allocator = TestAllocator{ .fail_at = failure };
@@ -636,7 +687,7 @@ test "VMO radix every missing-path allocation failure rolls back empty branches"
         const ref = store.init(9);
         allocator.checked_store = &store;
         try std.testing.expectError(error.OutOfMemory, store.prepare(ref, 0xffff_fffe, allocator.interface()));
-        try std.testing.expect(store.root == null);
+        try std.testing.expect(store.first_leaf == null and store.root == null);
         try std.testing.expectEqual(@as(usize, 0), allocator.live);
         allocator.fail_at = 0;
         try store.prepare(ref, 0xffff_fffe, allocator.interface());
@@ -678,7 +729,7 @@ test "VMO radix owner reuse rejects stale refs and isolated enumeration ignores 
         store.putLocked(p.index, 0);
         store.pruneEmpty(ref, p.index);
     }
-    try std.testing.expect(store.root == null);
+    try std.testing.expect(store.first_leaf == null and store.root == null);
     try std.testing.expect(store.clear(ref));
     const next = store.init(12);
     try std.testing.expect(!store.clear(ref));
@@ -694,14 +745,14 @@ test "VMO radix rejected metadata returns preserve both issuers after owner dest
     const ar = a.init(3);
     const br = b.init(4);
     try a.prepare(ar, 1, first.interface());
-    try b.prepare(br, 1, second.interface());
+    try b.prepare(br, 256, second.interface());
     first.reject = true;
     second.reject = true;
     try std.testing.expect(a.clear(ar));
     try std.testing.expect(b.clear(br));
-    try std.testing.expectEqual(@as(usize, 12), stats().pending);
+    try std.testing.expectEqual(@as(usize, 7), stats().pending);
     reclaim();
-    try std.testing.expectEqual(@as(usize, 12), stats().pending);
+    try std.testing.expectEqual(@as(usize, 7), stats().pending);
     first.reject = false;
     reclaim();
     try std.testing.expectEqual(@as(usize, 0), first.live);
@@ -884,11 +935,11 @@ test "VMO radix fault publication revalidates winner and owner after unlocked pa
         const result = store.resolveOrInsert(ref, 0, 4096, allocator.interface(), true, context, Context.parent);
         if (reuse) {
             try std.testing.expectError(error.InvalidState, result);
-            try std.testing.expect(store.root == null);
+            try std.testing.expect(store.first_leaf == null and store.root == null);
         } else {
             try std.testing.expectEqual(@as(u64, 8192), try result);
             try std.testing.expectEqual(@as(u64, 1), store.used);
-            try std.testing.expectEqual(@as(usize, 6), allocator.live);
+            try std.testing.expectEqual(@as(usize, 1), allocator.live);
         }
         try std.testing.expect(store.clear(.{ .store = &store, .owner = store.owner }));
         try std.testing.expectEqual(@as(usize, 0), allocator.live);
@@ -972,7 +1023,7 @@ test "shared discard view chunk crosses leaves and admits exact saturation" {
     defer { _ = view.clear(view_ref); _ = parent.clear(root_ref); reclaim(); }
     try parent.prepare(root_ref, 7, allocator.interface());
     parent.putLocked(7, 4096);
-    const leaf = Directory.get(parent.root, 0, levels).?;
+    const leaf = parent.leafLocked(0).?;
     const existing = std.math.maxInt(u16) - 63;
     leaf.view_refs[7] = existing;
     var indices: [64]u64 = @splat(7);

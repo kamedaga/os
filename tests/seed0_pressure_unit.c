@@ -56,7 +56,7 @@ long pacha_fd_wait_many(struct pacha_pollfd *fds, uint64_t count, uint64_t timeo
 static void reg(uint64_t gen) { have_registration=1; registration_generation=gen; }
 static void reset(void) {
  memset(owners,0,sizeof(owners)); memset(&policy,0,sizeof(policy));
- initialized=0; sequence=registration_sequence=cursor=registration_offset=0;
+ seed0_pressure_init(); sequence=registration_sequence=cursor=registration_offset=0;
  time_ns=1000000000; free_bytes=32ul<<20; dead_fd=0;
  sends=closes=have_registration=have_ack=0;
 }

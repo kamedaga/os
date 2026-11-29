@@ -25,6 +25,17 @@ int lpr_control_require_fd(uint64_t n)
 int64_t lpr_fd_prepare_dup(uint64_t fd) { return lpr_control_require_fd(fd); }
 int64_t lpr_filed_fd_binding(uint64_t fd) { (void)fd; return 0; }
 int64_t lpr_backend_finish_drop(const lpr_fd_drop_t *drop) { (void)drop; return 0; }
+int64_t lpr_filed_close_posix_locks(const lpr_fd_pin_t *pin)
+{
+    assert(pin->ops_id == LPR_FD_OPS_DEVICE);
+    return 0;
+}
+void lpr_fd_unpin(const lpr_fd_pin_t *pin)
+{
+    lpr_fd_drop_t drop;
+    assert(!lpr_fd_table_unpin(&lpr_control_fd_table, pin, &drop));
+    if (drop.ready) (void)lpr_backend_finish_drop(&drop);
+}
 int64_t lpr_linux_getpid(void) { return 42; }
 
 static void set_limit(uint64_t soft, uint64_t hard)
@@ -50,6 +61,13 @@ int main(void)
     const lpr_fd_install_t install = {.ops_id = LPR_FD_OPS_DEVICE,
         .rights = LPR_FD_RIGHT_DUP, .backend_state = &backend, .backend_state_bytes = sizeof(backend)};
     for (unsigned i = 0; i < 4200; i++) assert(!lpr_fd_table_install_at(&lpr_control_fd_table, i, &install));
+    assert(lpr_control_fd_table.epoll_ofd_limit == 0);
+    lpr_fd_install_t epoll = install;
+    epoll.ops_id = LPR_FD_OPS_EPOLL;
+    assert(!lpr_fd_table_install_at(&lpr_control_fd_table, 6000, &epoll));
+    assert(lpr_control_fd_table.epoll_ofd_limit == entries[6000].ofd_index + 1);
+    lpr_fd_drop_t epoll_drop;
+    assert(!lpr_fd_table_close(&lpr_control_fd_table, 6000, &epoll_drop));
     assert(lpr_fd_table_open_count(&lpr_control_fd_table) == 4200);
     set_limit(4, 8192);
     assert(!lpr_control_require_fd(4199));
@@ -87,8 +105,8 @@ int main(void)
      * then model the new exec image's freshly initialized table. */
     lpr_manifest_t manifest;
     lpr_manifest_layout_t layout;
-    assert(!lpr_manifest_layout(0, 0, 0, 0, &layout));
-    assert(!lpr_manifest_begin(&manifest, sizeof(manifest), &layout, 0, 0, 0, 0));
+    assert(!lpr_manifest_layout(0, 0, 0, 0, 0, &layout));
+    assert(!lpr_manifest_begin(&manifest, sizeof(manifest), &layout, 0, 0, 0, 0, 0, 0));
     assert(!lpr_fd_table_prlimit(&lpr_control_fd_table, 0, values));
     manifest.nofile_soft = values[0]; manifest.nofile_hard = values[1];
     assert(!lpr_manifest_seal(&manifest, sizeof(manifest)));

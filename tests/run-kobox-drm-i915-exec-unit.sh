@@ -10,7 +10,8 @@ import sys
 source=Path('kobox2/linux-sandbox/kobox/boot/drm_file.c').read_text()
 functions=[]
 for signature in ('static bool valid_context(', 'static int check_owner(',
-                  'static int private_ioctl(', 'int kobox_linux_drm_i915_execbuffer('):
+                  'static int private_ioctl(', 'static void i915_prepare_exec_backing(',
+                  'int kobox_linux_drm_i915_execbuffer('):
  start=source.index(signature);brace=source.index('{',start);depth=1;end=brace+1
  while depth:
   depth+=(source[end]=='{')-(source[end]=='}');end+=1

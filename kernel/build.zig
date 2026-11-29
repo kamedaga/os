@@ -752,26 +752,31 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&b.addRunArtifact(smp_tests).step);
 
     const stack_paint_options = b.addOptions();
-    stack_paint_options.addOption(bool, "stack_high_water_enabled", b.option(bool, "stack-high-water", "Paint unused CPU stacks at boot for host-side high-water diagnostics") orelse false);
+    const stack_high_water = b.option(bool, "stack-high-water", "Paint unused CPU stacks at boot for host-side high-water diagnostics") orelse false;
+    stack_paint_options.addOption(bool, "stack_high_water_enabled", stack_high_water);
     const kernel_debug = b.option(bool, "kernel-debug", "Keep kernel debug information and symbols in the boot ELF") orelse false;
     // Keep lookup metadata without enabling debug user-return checks. This
     // lets release/profile-off code pass the same machine-code gates.
     const kernel_symbols = b.option(bool, "kernel-symbols", "Keep ELF lookup metadata without runtime debug checks") orelse false;
     const kernel_lock_check_options = b.addOptions();
     kernel_lock_check_options.addOption(bool, "user_return_checks_enabled", kernel_debug);
-    kernel_lock_check_options.addOption(bool, "reference_checks_enabled", b.option(bool, "kernel-reference-checks", "Compare maintained references with old table scans (migration only)") orelse false);
+    const reference_checks = b.option(bool, "kernel-reference-checks", "Compare maintained references with old table scans (migration only)") orelse false;
+    kernel_lock_check_options.addOption(bool, "reference_checks_enabled", reference_checks);
     const lock_checks = b.option(bool, "kernel-lock-checks", "Diagnose audited lock order and IRQ ownership (not production profiling)") orelse false;
     kernel_lock_check_options.addOption(bool, "lock_checks_enabled", lock_checks);
     const log_ring_options = b.addOptions();
-    log_ring_options.addOption(bool, "log_ring_enabled", b.option(bool, "kernel-log-ring", "Expose a bounded kernel-only log to user space for debugging") orelse false);
+    const log_ring_enabled = b.option(bool, "kernel-log-ring", "Expose a bounded kernel-only log to user space for debugging") orelse false;
+    log_ring_options.addOption(bool, "log_ring_enabled", log_ring_enabled);
     const smp_profile_options = b.addOptions();
     const smp_profile_enabled = b.option(bool, "smp-profile", "Enable per-CPU SMP diagnostic counters") orelse false;
     smp_profile_options.addOption(bool, "enabled", smp_profile_enabled);
     smp_profile_options.addOption(bool, "lock_detail", smp_profile_enabled and
         (b.option(bool, "smp-lock-detail", "Collect per-operation lock histograms and nested stage timings") orelse true));
     const ipc_profile_options = b.addOptions();
-    ipc_profile_options.addOption(bool, "b3_enabled", b.option(bool, "b3-profile", "Single CPU bounded syscall path experiment; no production ABI") orelse false);
-    ipc_profile_options.addOption(bool, "ipc_enabled", b.option(bool, "ipc-profile", "Enable per-CPU native IPC diagnostic counters") orelse false);
+    const b3_profile = b.option(bool, "b3-profile", "Single CPU bounded syscall path experiment; no production ABI") orelse false;
+    ipc_profile_options.addOption(bool, "b3_enabled", b3_profile);
+    const ipc_profile = b.option(bool, "ipc-profile", "Enable per-CPU native IPC diagnostic counters") orelse false;
+    ipc_profile_options.addOption(bool, "ipc_enabled", ipc_profile);
     const wake_trace_enabled = b.option(bool, "wake-trace", "Enable bounded per-CPU wake timelines for stopped-QEMU diagnosis") orelse false;
     ipc_profile_options.addOption(bool, "wake_trace_enabled", wake_trace_enabled);
     const wake_test_affinity = b.option(u8, "scheduler-test-affinity", "Diagnostic only: initapp 1=all CPU0, 2=main CPU0/workers CPU1") orelse 0;
@@ -779,11 +784,21 @@ pub fn build(b: *std.Build) void {
     ipc_profile_options.addOption(u8, "wake_test_affinity", wake_test_affinity);
     const normal_checkpoint_options = b.addOptions();
     normal_checkpoint_options.addOption([]const u8, "name", "off");
-    // The entry module delegates the kernel to a separate boot API module;
-    // optimizing only the entry would leave syscall/scheduler code unchanged.
-    // Diagnostic images share that API, so an explicit override also changes
-    // their backend optimization. All targets retain ReleaseSmall by default.
-    const limine_optimize = b.option(std.builtin.OptimizeMode, "limine-optimize", "Optimization for the Limine kernel and shared boot API (default: ReleaseSmall)") orelse .ReleaseSmall;
+    const clock_test_options = b.addOptions();
+    const fault_after_irqs = b.option(u32, "clock-test-fault-after-irqs", "Diagnostic image only: reject the conversion after BSP timer IRQs (0 disables)") orelse 0;
+    clock_test_options.addOption(u32, "fault_after_irqs", fault_after_irqs);
+    const stop_pit = b.option(bool, "lapic-test-stop-pit", "Diagnostic image only: inject a stopped PIT counter during LAPIC calibration") orelse false;
+    clock_test_options.addOption(bool, "lapic_stop_pit", stop_pit);
+    const reject_tsc = b.option(bool, "lapic-test-reject-tsc", "Diagnostic image only: reject qualified LAPIC TSC source") orelse false;
+    clock_test_options.addOption(bool, "lapic_reject_tsc", reject_tsc);
+    // Syscalls and scheduling live in the boot API as well as the entry
+    // module. Build both for throughput in the ordinary production kernel.
+    const optimize_override = b.option(std.builtin.OptimizeMode, "limine-optimize", "Override Limine entry and boot API optimization");
+    const diagnostic_build = kernel_debug or smp_profile_enabled or wake_trace_enabled or lock_checks or
+        stack_high_water or reference_checks or log_ring_enabled or ipc_profile or b3_profile or
+        wake_test_affinity != 0 or fault_after_irqs != 0 or stop_pit or reject_tsc;
+    const limine_optimize = optimize_override orelse if (diagnostic_build) std.builtin.OptimizeMode.ReleaseSmall else .ReleaseFast;
+    const strip_after_link = limine_optimize == .ReleaseFast and !kernel_symbols and !diagnostic_build;
     const limine_mod = b.createModule(.{
         .root_source_file = b.path("../bootloader/limine/kernel_entry.zig"),
         .target = limine_target,
@@ -793,29 +808,28 @@ pub fn build(b: *std.Build) void {
         .red_zone = false,
         // Profile snapshots resolve exact ELF symbols. Keep this host artifact;
         // strip its boot copy and verify identical PT_LOAD bytes before boot.
-        .strip = !kernel_symbols and !kernel_debug and !smp_profile_enabled and !wake_trace_enabled,
+        .strip = !strip_after_link and !kernel_symbols and !kernel_debug and !smp_profile_enabled and !wake_trace_enabled,
     });
-    const kernel_boot_api_mod = b.createModule(.{
+    const diag_font_files = b.addWriteFiles();
+    const diag_font_source = diag_font_files.add("font.zig", "pub const bytes: []const u8 = @embedFile(\"font.psf\");\n");
+    _ = diag_font_files.addCopyFile(b.path("../.artifacts/third_party/libvterm-0.3.3/build/font.psf"), "font.psf");
+    const kernel_lock_options_mod = kernel_lock_check_options.createModule();
+    var boot_api_options: std.Build.Module.CreateOptions = .{
         .root_source_file = b.path("src/bootloader_api.zig"),
         .target = limine_target,
         .optimize = limine_optimize,
         .code_model = .kernel,
         .red_zone = false,
-    });
-    const clock_test_options = b.addOptions();
-    clock_test_options.addOption(u32, "fault_after_irqs", b.option(u32, "clock-test-fault-after-irqs", "Diagnostic image only: reject the conversion after BSP timer IRQs (0 disables)") orelse 0);
-    clock_test_options.addOption(bool, "lapic_stop_pit", b.option(bool, "lapic-test-stop-pit", "Diagnostic image only: inject a stopped PIT counter during LAPIC calibration") orelse false);
-    clock_test_options.addOption(bool, "lapic_reject_tsc", b.option(bool, "lapic-test-reject-tsc", "Diagnostic image only: reject qualified LAPIC TSC source") orelse false);
-    kernel_boot_api_mod.addOptions("clock_test_options", clock_test_options);
-    const diag_font_files = b.addWriteFiles();
-    const diag_font_source = diag_font_files.add("font.zig", "pub const bytes: []const u8 = @embedFile(\"font.psf\");\n");
-    _ = diag_font_files.addCopyFile(b.path("../.artifacts/third_party/libvterm-0.3.3/build/font.psf"), "font.psf");
-    kernel_boot_api_mod.addImport("boot_diag_font", b.createModule(.{ .root_source_file = diag_font_source }));
-    kernel_boot_api_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
-    // All import paths in an executable must share this module instance:
-    // addOptions per consumer gives the same generated file two owners.
-    const kernel_lock_options_mod = kernel_lock_check_options.createModule();
-    kernel_boot_api_mod.addImport("kernel_lock_check_options", kernel_lock_options_mod);
+        .imports = &.{
+            .{ .name = "clock_test_options", .module = clock_test_options.createModule() },
+            .{ .name = "boot_diag_font", .module = b.createModule(.{ .root_source_file = diag_font_source }) },
+            .{ .name = "kernel_abi_root", .module = kernel_abi_root_mod },
+            .{ .name = "kernel_lock_check_options", .module = kernel_lock_options_mod },
+        },
+    };
+    const kernel_boot_api_mod = b.createModule(boot_api_options);
+    boot_api_options.optimize = optimize_override orelse .ReleaseSmall;
+    const diagnostic_boot_api = b.createModule(boot_api_options);
     limine_mod.addImport("kernel_abi_root", kernel_abi_root_mod);
     limine_mod.addOptions("smp_profile_options", smp_profile_options);
     limine_mod.addOptions("ipc_profile_options", ipc_profile_options);
@@ -831,9 +845,19 @@ pub fn build(b: *std.Build) void {
     });
     limine_kernel.entry = .{ .symbol_name = "_start" };
     limine_kernel.setLinkerScript(b.path("../bootloader/limine/kernel.ld"));
-    const install_limine = b.addInstallArtifact(limine_kernel, .{
-        .dest_sub_path = "limine/pacha-kernel.elf",
-    });
+    // Stripping during Zig compilation also changes code generation. Strip
+    // the linked ELF so the boot copy executes the audited instructions.
+    var boot_elf = limine_kernel.getEmittedBin();
+    if (strip_after_link) {
+        // Hosts without binutils can load the same ELF with symbols intact.
+        const objcopy = b.findProgram(&.{ "llvm-objcopy", "objcopy" }, &.{}) catch null;
+        if (objcopy) |tool| {
+            const strip = b.addSystemCommand(&.{ tool, "--strip-all" });
+            strip.addFileArg(boot_elf);
+            boot_elf = strip.addOutputFileArg("pacha-kernel.elf");
+        }
+    }
+    const install_limine = b.addInstallBinFile(boot_elf, "limine/pacha-kernel.elf");
     const limine_step = b.step("limine", "Build Limine kernel ELF");
     limine_step.dependOn(&install_limine.step);
     const cpu_codegen_check = b.addSystemCommand(&.{"python3"});
@@ -887,7 +911,7 @@ pub fn build(b: *std.Build) void {
     diag_mod.addImport("kernel_lock_check_options", kernel_lock_options_mod);
     diag_mod.addOptions("stack_paint_options", stack_paint_options);
     diag_mod.addOptions("boot_checkpoint_options", diag_options);
-    diag_mod.addImport("kernel_boot_api", kernel_boot_api_mod);
+    diag_mod.addImport("kernel_boot_api", diagnostic_boot_api);
     addVerifiedSchedulerElfObject(b, diag_mod, "../verified/scheduling/src/pacha_eevdf.c", "pacha_eevdf_diag.o", lock_checks);
     const diag_exe = b.addExecutable(.{ .name = "pacha-boot-diag", .root_module = diag_mod });
     diag_exe.entry = .{ .symbol_name = "_start" };
@@ -916,7 +940,7 @@ pub fn build(b: *std.Build) void {
     diag_test_mod.addImport("kernel_lock_check_options", kernel_lock_options_mod);
     diag_test_mod.addOptions("stack_paint_options", stack_paint_options);
     diag_test_mod.addOptions("boot_checkpoint_options", diag_test_options);
-    diag_test_mod.addImport("kernel_boot_api", kernel_boot_api_mod);
+    diag_test_mod.addImport("kernel_boot_api", diagnostic_boot_api);
     addVerifiedSchedulerElfObject(b, diag_test_mod, "../verified/scheduling/src/pacha_eevdf.c", "pacha_eevdf_diag_test.o", lock_checks);
     const diag_test_exe = b.addExecutable(.{ .name = "pacha-boot-diag-test", .root_module = diag_test_mod });
     diag_test_exe.entry = .{ .symbol_name = "_start" };
@@ -948,7 +972,7 @@ pub fn build(b: *std.Build) void {
         checkpoint_mod.addImport("kernel_lock_check_options", kernel_lock_options_mod);
         checkpoint_mod.addOptions("stack_paint_options", stack_paint_options);
         checkpoint_mod.addOptions("boot_checkpoint_options", checkpoint_options);
-        checkpoint_mod.addImport("kernel_boot_api", kernel_boot_api_mod);
+        checkpoint_mod.addImport("kernel_boot_api", diagnostic_boot_api);
         addVerifiedSchedulerElfObject(b, checkpoint_mod, "../verified/scheduling/src/pacha_eevdf.c", b.fmt("pacha_eevdf_checkpoint_{s}.o", .{checkpoint}), lock_checks);
         const checkpoint_exe = b.addExecutable(.{
             .name = b.fmt("pacha-checkpoint-{s}", .{checkpoint}),

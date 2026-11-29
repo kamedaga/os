@@ -44,7 +44,12 @@ int64_t lpr_linux_mremap(
         lpr_mlock_vm_end();
         return -LPR_LINUX_EOPNOTSUPP;
     }
-    lpr_fault_map_begin(old_address, old_size);
+    /* A nonmoving extension preserves every byte of the old mapping, even
+     * when the occupied tail makes the call fail. No executable name can
+     * become stale. This is also how musl probes the initial stack. */
+    const int changes_old_mapping = (flags & LPR_LINUX_MREMAP_MAYMOVE) ||
+        new_size < old_size;
+    if (changes_old_mapping) lpr_fault_map_begin(old_address, old_size);
     if (target) lpr_fault_map_begin(target, new_size);
     const int64_t result = lpr_drm_native_mremap(
         old_address,
@@ -53,7 +58,7 @@ int64_t lpr_linux_mremap(
         flags,
         target);
     if (target) lpr_fault_map_end();
-    lpr_fault_map_end();
+    if (changes_old_mapping) lpr_fault_map_end();
     lpr_mlock_vm_end();
     if (result >= 4096) {
         return result;

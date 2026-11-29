@@ -8,6 +8,8 @@ project(filed C ASM)
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 include("${REPO_ROOT}/userland/cmake/pachaos_native.cmake")
 set(PROTOCOL "${REPO_ROOT}/kobox2/protocol")
+set_source_files_properties("${PROTOCOL}/src/sha256.c" PROPERTIES
+  COMPILE_DEFINITIONS KB2_SHA256_X86_ACCEL)
 set(FILED_SANDBOX_ELF "${CMAKE_BINARY_DIR}/sandbox.elf")
 # Written by pack/scripts/download_zydis.sh (the zydis_source pacgo recipe).
 set(ZYDIS_SOURCE "${REPO_ROOT}/.artifacts/third_party/zydis-v4.1.1/tree")
@@ -30,6 +32,7 @@ set(FILED_EXTRA_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/router.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/elf.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/image.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/layout.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/map.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/plan.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/exec/linux_lpr/runtime_variant.c"

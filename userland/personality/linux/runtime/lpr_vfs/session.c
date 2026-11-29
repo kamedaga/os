@@ -426,6 +426,18 @@ static int receive_session(struct lpr_fs_session *s)
             return -LPR_LINUX_EIO;
         return (int)lpr_pacha_status_to_errno(status);
     }
+    /* The elected receiver is the only doorbell consumer. A short wait on
+     * that endpoint lets a fast completion wake it directly. A local fault
+     * can require the separate wake FD, so park on both after one tick. */
+    if (atomic_load_explicit(&s->channel.channel.faulted, memory_order_acquire))
+        return -LPR_LINUX_EIO;
+    int64_t direct = lpr_pacha_syscall3(PACHAOS_SYSCALL_IPC_NOTIFY_WAIT, s->doorbell,
+        1, PACHA_WAIT_UNINTERRUPTIBLE);
+    if (!direct) return 0;
+    if (direct == PACHA_SYSCALL_ERR_CLOSED || direct == -PACHA_SYSCALL_ERR_CLOSED)
+        return -LPR_LINUX_EIO;
+    if (direct != PACHA_SYSCALL_ERR_NOT_READY && direct != -PACHA_SYSCALL_ERR_NOT_READY)
+        return native_error(direct);
     for (;;) {
         /* Wait first: the caller just armed and found no completion, so the
          * latch is rarely set yet and a speculative consume would only cost

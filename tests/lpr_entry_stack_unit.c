@@ -13,8 +13,9 @@ static uint64_t test_tid = 1, next_fd = 16;
 void lpr_thread_page_initialize(void) {}
 uint64_t lpr_thread_page_read(void) { return 0; }
 uintptr_t lpr_entry_single_stack_top;
-static unsigned closed, unmapped;
+static unsigned closed, unmapped, batch_polls;
 static uint64_t exited_fd;
+static int batch_failure;
 void *lpr_memset(void *p, int v, size_t n) { return memset(p, v, n); }
 void *lpr_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 int64_t lpr_pacha_syscall0(uint64_t nr)
@@ -30,6 +31,14 @@ int64_t lpr_pacha_syscall1(uint64_t nr, uint64_t value)
 }
 int64_t lpr_pacha_syscall2(uint64_t nr, uint64_t p, uint64_t bytes)
 {
+    if (nr == PACHAOS_SYSCALL_FD_POLL) {
+        struct pacha_pollfd *fds = (void *)(uintptr_t)p;
+        ++batch_polls;
+        if (batch_failure) return PACHA_SYSCALL_ERR_INVALID;
+        for (unsigned i = 0; i < bytes; ++i)
+            if (fds[i].fd == exited_fd) return 1;
+        return 0;
+    }
     assert(nr == PACHAOS_SYSCALL_MUNMAP);
     ++unmapped;
     return munmap((void *)(uintptr_t)p, bytes);
@@ -97,11 +106,29 @@ int main(void)
     assert(closed == 1 && unmapped == 1);
     assert(lpr_entry_context_head->next->tid == 2 && !lpr_entry_context_head->next->next);
     assert(!lpr_entry_context_index[1] && lpr_entry_context_index[2] == lpr_entry_context_head);
+    const unsigned before = batch_polls;
+    lpr_entry_stack_async_range(&base, &bytes);
+    assert(batch_polls == before + 1 && base == lpr_entry_context_head->async_base);
     /* Copied PRIVATE fd numbers are not capabilities in a fork child. */
     lpr_entry_single_stack_top = (uintptr_t)first;
     lpr_entry_stack_after_fork_child();
     assert(!lpr_entry_single_stack_top && !lpr_entry_context_index[2]);
     assert(!lpr_entry_context_head && closed == 1 && unmapped == 3);
     assert(!lpr_entry_context_lock && !lpr_entry_bootstrap_lock);
+    for (test_tid = 1; test_tid <= 65; ++test_tid)
+        lpr_entry_stack_initialize_current();
+    test_tid = 65;
+    exited_fd = lpr_entry_context_head->thread_fd;
+    batch_failure = 1;
+    lpr_entry_stack_initialize_current();
+    assert(lpr_entry_context_head->tid == test_tid &&
+        (uint64_t)lpr_entry_context_head->thread_fd != exited_fd);
+    assert(closed == 2);
+    batch_failure = 0;
+    exited_fd = 0;
+    const unsigned prior = batch_polls;
+    lpr_entry_stack_async_range(&base, &bytes);
+    assert(batch_polls == prior + 2 && base == lpr_entry_context_head->async_base);
+    lpr_entry_stack_after_fork_child();
     puts("LPR_ENTRY_STACK: relocation, independent stacks, exited reclamation and fork cleanup PASS");
 }

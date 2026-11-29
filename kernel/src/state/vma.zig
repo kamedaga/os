@@ -2162,21 +2162,17 @@ pub fn validateRamAdmission(self: anytype, ref: NativeVmoRef, offset: u64, bytes
     const first_page: usize = std.math.cast(usize, offset / native_page_size) orelse return KernelError.InvalidState;
     const page_steps: usize = std.math.cast(usize, std.math.divCeil(u64, end - offset, native_page_size) catch unreachable) orelse return KernelError.InvalidState;
     const end_page = std.math.add(usize, first_page, page_steps) catch return KernelError.InvalidState;
-    // fork, mmap and mprotect run this under K for every VMA. A parentless
-    // anonymous VMO resolves holes to 0, which the per-page loop skips, so
-    // checking only its resident pages gives the same result in O(resident)
-    // instead of O(range): the isolated LPR's ~2 TiB PROT_NONE reservations
-    // otherwise cost ~5.4e8 lookups per fork and stalled every CPU for ~45 s.
+    // Sparse leaf VMOs can span far more pages than are resident. Inspect
+    // every supplied PFN under the same cache policy as the fallback walk.
     var resident: [32]types.BackedPage = undefined;
     var cursor = first_page;
     while (cursor < end_page) {
-        const count = (try self.nativeVmoAnonymousLeafResidentPages(ref, cursor, end_page, &resident)) orelse break;
+        const count = (try self.nativeVmoAdmissionResidentPages(ref, cursor, end_page, &resident)) orelse break;
         if (count == 0) return;
         for (resident[0..count]) |page| try admitRamCachePage(copy, page.paddr, prot, flags, shadow);
         cursor = @as(usize, resident[count - 1].index) + 1;
     } else return;
-    // null: not a parentless anonymous VMO (decided before any page is
-    // inspected), so resolve every page through parents/views/pagers below.
+    // Views and shadows may resolve backing outside their own page store.
     var position = offset;
     while (position < end) : (position += native_page_size) {
         const page: usize = @intCast(position / native_page_size);
@@ -2241,7 +2237,7 @@ test "MMIO overlay RAM VMA admission checks only resolved target PFNs including 
             return false;
         }
         // Not enumerable: this fixture covers the per-page resolver path.
-        pub fn nativeVmoAnonymousLeafResidentPages(_: @This(), _: NativeVmoRef, _: usize, _: usize, _: []types.BackedPage) KernelError!?usize {
+        pub fn nativeVmoAdmissionResidentPages(_: @This(), _: NativeVmoRef, _: usize, _: usize, _: []types.BackedPage) KernelError!?usize {
             return null;
         }
         pub const checkedEnd = @import("vma.zig").checkedEnd;

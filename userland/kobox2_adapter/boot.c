@@ -167,6 +167,7 @@ static void gpu_log_copy(const char *text, size_t length) {
                       has_text(line, ready, "kobox-firmware:") ||
                       has_text(line, ready, "kobox-pci:") ||
                       has_text(line, ready, "kobox-drm:") ||
+                      (PH_SANDBOX_I915 && has_text(line, ready, "kobox-dma:")) ||
                       has_text(line, ready, "backlight:") ||
                       has_text(line, ready, "kobox-mmio:") ||
                       has_text(line, ready, "Loaded FW:") ||
@@ -462,7 +463,7 @@ static void console_write(void *context, const char *text, size_t length) {
     /* Attribute supply/discard evidence to the sandbox that emitted it. One
      * syscall keeps the prefix and Linux log record together on serial. */
     const char *prefix = PH_SANDBOX_FS ? "[storage] " :
-        (PH_SANDBOX_WIFI ? "[wifi] " : "[gpu] ");
+        (PH_SANDBOX_WIFI ? "[wifi] " : (PH_SANDBOX_POWER ? "[power] " : "[gpu] "));
     char record[2048];
     size_t prefix_size = strlen(prefix);
     if (length <= sizeof(record)-prefix_size) {

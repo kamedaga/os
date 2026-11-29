@@ -73,6 +73,8 @@ int64_t lpr_block_size(uint64_t fd) { (void)fd; assert(0); return 0; }
 
 void *lpr_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
 size_t lpr_strnlen(const char *s, size_t n) { size_t i = 0; while (i < n && s[i]) ++i; return i; }
+int lpr_strncmp(const char *a, const char *b, size_t n) { return strncmp(a, b, n); }
+int64_t lpr_linux_getpid(void) { return 1; }
 uint64_t lpr_page_align_up(uint64_t n) { return n > UINT64_MAX - 4095 ? 0 : (n + 4095) & ~4095ull; }
 int64_t lpr_filed_endpoint_ready(void)
 {

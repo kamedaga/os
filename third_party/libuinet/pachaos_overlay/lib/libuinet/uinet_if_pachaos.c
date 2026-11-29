@@ -11,7 +11,9 @@
 #include <sys/libkern.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
+#include <sys/socketvar.h>
 #include <sys/sockio.h>
 #include <sys/systm.h>
 
@@ -20,6 +22,11 @@
 #include <net/if_arp.h>
 #include <net/if_types.h>
 #include <net/if_var.h>
+#include <net/netisr.h>
+#include <net/route.h>
+#include <net/vnet.h>
+#include <netinet/in.h>
+#include <netinet/in_var.h>
 
 #include "uinet_internal.h"
 #include "uinet_pachaos_api.h"
@@ -44,6 +51,102 @@ struct if_pachaos_softc {
 };
 
 static unsigned int interface_count;
+static struct ifnet *loopback_ifp;
+
+static int
+if_pachaos_loopback_output(struct ifnet *ifp, struct mbuf *m,
+    struct sockaddr *dst, struct route *route)
+{
+	const struct rtentry *rt = route != NULL ? route->ro_rt : NULL;
+	int error;
+
+	if (rt != NULL && (rt->rt_flags & (RTF_REJECT | RTF_BLACKHOLE))) {
+		m_freem(m);
+		if (rt->rt_flags & RTF_BLACKHOLE)
+			return (0);
+		return ((rt->rt_flags & RTF_HOST) ? EHOSTUNREACH : ENETUNREACH);
+	}
+	if (dst->sa_family != AF_INET) {
+		m_freem(m);
+		return (EAFNOSUPPORT);
+	}
+	m->m_pkthdr.rcvif = ifp;
+	ifp->if_opackets++;
+	ifp->if_obytes += m->m_pkthdr.len;
+	IFQ_ENQUEUE(&ifp->if_snd, m, error);
+	return (error);
+}
+
+unsigned int
+uinet_pachaos_poll_loopback(void)
+{
+	struct ifnet *ifp = loopback_ifp;
+	unsigned int delivered = 0;
+
+	if (ifp == NULL)
+		return (0);
+	CURVNET_SET(ifp->if_vnet);
+	/* Input may generate TCP output. Defer it to this poll so it
+	 * runs after the transmitting socket has dropped its locks. */
+	while (delivered < 64) {
+		struct mbuf *m;
+		IFQ_DEQUEUE(&ifp->if_snd, m);
+		if (m == NULL)
+			break;
+		ifp->if_ipackets++;
+		ifp->if_ibytes += m->m_pkthdr.len;
+		(void)netisr_dispatch(NETISR_IP, m);
+		delivered++;
+	}
+	CURVNET_RESTORE();
+	return (delivered);
+}
+
+int
+uinet_pachaos_configure_loopback(uinet_instance_t uinst)
+{
+	struct thread *td = curthread;
+	struct socket *so;
+	struct ifreq flags = { .ifr_name = "lo0" };
+	struct in_aliasreq alias = { .ifra_name = "lo0" };
+	int error;
+
+	/* The stack's lo0 is created by the FreeBSD cloner. It has no
+	 * uinet_if entry, so the public interface helpers cannot find it. */
+	error = socreate(PF_INET, &so, SOCK_DGRAM, 0, td->td_ucred, td,
+	    uinst->ui_vnet);
+	if (error != 0)
+		return (error);
+	error = ifioctl(so, SIOCGIFFLAGS, (caddr_t)&flags, td);
+	if (error == 0) {
+		flags.ifr_flags |= IFF_UP;
+		error = ifioctl(so, SIOCSIFFLAGS, (caddr_t)&flags, td);
+	}
+	if (error == 0) {
+		alias.ifra_addr.sin_len = sizeof(alias.ifra_addr);
+		alias.ifra_addr.sin_family = AF_INET;
+		alias.ifra_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		alias.ifra_mask.sin_len = sizeof(alias.ifra_mask);
+		alias.ifra_mask.sin_family = AF_INET;
+		alias.ifra_mask.sin_addr.s_addr = htonl(0xff000000u);
+		error = ifioctl(so, SIOCAIFADDR, (caddr_t)&alias, td);
+	}
+	soclose(so);
+	if (error == 0) {
+		CURVNET_SET(uinst->ui_vnet);
+		loopback_ifp = ifunit("lo0");
+		if (loopback_ifp != NULL) {
+			/* Use the normal IP output checksums before queuing. */
+			loopback_ifp->if_hwassist = 0;
+			loopback_ifp->if_capenable &= ~IFCAP_HWCSUM;
+			loopback_ifp->if_output = if_pachaos_loopback_output;
+		} else {
+			error = ENXIO;
+		}
+		CURVNET_RESTORE();
+	}
+	return (error);
+}
 
 static void
 if_pachaos_default_config(union uinet_if_type_cfg *cfg)

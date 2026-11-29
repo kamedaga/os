@@ -16,7 +16,8 @@ typedef uint32_t u32;typedef uint64_t u64;
 #define ERESTARTSYS 512
 #undef static_assert
 #define static_assert(c) _Static_assert(c,#c)
-struct file {int tag;};struct files_struct {int tag;};
+struct drm_file {int tag;};
+struct file {struct drm_file *private_data;};struct files_struct {int tag;};
 struct task_struct {void *mm;unsigned flags,pid;struct files_struct *files;};
 struct pt_regs {unsigned long di,si,dx;};
 struct kobox_linux_drm_file {struct file *guard;struct task_struct *owner;struct files_struct *files;int fd;};
@@ -93,6 +94,23 @@ static long __x64_sys_ioctl(struct pt_regs *regs)
     }
     return ioctl_error;
 }
+#define KOBOX_BOOT_I915 1
+#define PAGE_SIZE 4096
+#define check_add_overflow(a,b,out) __builtin_add_overflow(a,b,out)
+#define DIV_ROUND_UP_ULL(n,d) ((n)/(d) + ((n)%(d)!=0))
+#include "../kobox2/linux-sandbox/kobox/boot/drm_memory_policy.h"
+static u64 missing_bytes, requested_pages;
+static int drm_is_render_client(struct drm_file *file) {(void)file; return 1;}
+static u64 i915_missing_backing_bytes(struct drm_file *file,u32 handle,size_t capacity)
+{
+    assert(file==installed.private_data && handle && capacity==SIZE_MAX);
+    return missing_bytes;
+}
+static void kobox_linux_resident_ensure_free(u64 pages)
+{
+    assert(!calls && !requested_pages);
+    requested_pages=pages;
+}
 #include "drm_i915_exec_actual.inc"
 static void reset(u32 objects,u32 fences)
 {
@@ -159,6 +177,11 @@ static void failures(void)
 }
 int main(void)
 {
-    success_and_errors();failures();assert(allocations==frees);free(storage);free(golden_aux);
+    reset(2,0);
+    missing_bytes=16*1024*1024;
+    assert(!kobox_linux_drm_i915_execbuffer(&owner,header,32,aux,aux_bytes));
+    assert(requested_pages==DIV_ROUND_UP_ULL(kobox_drm_memory_required(2*missing_bytes,1),PAGE_SIZE));
+    missing_bytes=requested_pages=0;
+    success_and_errors();failures();assert(!requested_pages);assert(allocations==frees);free(storage);free(golden_aux);
     puts("I915 EXEC actual callback: private BO/fence graph, limits, real ioctl/errno, offset writes, owner and allocation cleanup PASS");
 }

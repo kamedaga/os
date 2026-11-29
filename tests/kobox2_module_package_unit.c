@@ -6,8 +6,16 @@
 #include <stdio.h>
 #include <string.h>
 
+static size_t closed_images;
+
+static void close_image(void *context, struct kobox_boot_blob *blob) {
+    assert(context == &closed_images && blob->owner == blob);
+    ++closed_images;
+    *blob = (struct kobox_boot_blob){0};
+}
+
 static void prepare(struct ph_package *package, uint8_t bytes[4096]) {
-    static const struct kobox_package_operations operations = {0};
+    static const struct kobox_package_operations operations = {.close = close_image};
     static const unsigned char images[3][64] = {{1}, {2}, {3}};
     const char *names[] = {"core", "one", "two"};
     kb2_closure_manifest_artifact_t artifacts[3] = {0};
@@ -17,7 +25,7 @@ static void prepare(struct ph_package *package, uint8_t bytes[4096]) {
             .flags = KB2_CLOSURE_ARTIFACT_FLAG_NATIVE_LINUX | (i == 2 ? KB2_CLOSURE_ARTIFACT_FLAG_ROOT : 0),
             .content_size = sizeof(images[i]), .namespace_name = {.data = names[i], .length = strlen(names[i])}};
         memset(artifacts[i].content_digest, i + 1, 32);
-        package->common.artifacts[i] = (struct kobox_boot_blob){.data = images[i], .size = sizeof(images[i])};
+        package->common.artifacts[i] = (struct kobox_boot_blob){.owner = &package->common.artifacts[i], .data = images[i], .size = sizeof(images[i])};
     }
     kb2_closure_manifest_dependency_t dependencies[] = {
         {.consumer_node_id = 2, .provider_node_id = 1}, {.consumer_node_id = 3, .provider_node_id = 2}};
@@ -28,6 +36,7 @@ static void prepare(struct ph_package *package, uint8_t bytes[4096]) {
     assert(kb2_closure_manifest_decode(bytes, size, &package->common.manifest) == KB2_PROTOCOL_OK);
     package->common.artifact_count = 3;
     package->common.operations = &operations;
+    package->common.context = &closed_images;
 }
 
 int main(void) {
@@ -56,6 +65,12 @@ int main(void) {
     assert(!strcmp(modules.modules[0].name, "one") && !strcmp(modules.modules[1].name, "two"));
     assert(ph_module_package_open(&modules, &package) == -EINVAL);
     assert(ph_module_package_open(NULL, &package) == -EINVAL);
+    ph_module_package_release_images(&modules, &package);
+    ph_module_package_release_images(&modules, &package);
+    assert(closed_images == 2 && package.common.artifacts[0].data);
+    assert(modules.count == 2 && !strcmp(modules.modules[1].name, "two"));
+    for (size_t i = 0; i < modules.count; ++i)
+        assert(!modules.modules[i].image && !modules.modules[i].length && !package.common.artifacts[i + 1].owner);
     puts("kobox2 verified module package plan: PASS");
     return 0;
 }

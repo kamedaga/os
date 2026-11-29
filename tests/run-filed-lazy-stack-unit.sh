@@ -11,5 +11,6 @@ mkdir -p .artifacts/filed-tests
   -Iuserland/storage/include -Iuserland/libipc/include -Iuserland/libpacha/include \
   -Iuserland/personality/include -I_kobox/include -I_kobox/src \
   tests/filed_lazy_stack_unit.c userland/filed/src/exec/linux_lpr/start.c \
+  userland/filed/src/exec/linux_lpr/layout.c \
   -o .artifacts/filed-tests/lazy-stack-unit
 .artifacts/filed-tests/lazy-stack-unit

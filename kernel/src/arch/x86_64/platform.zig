@@ -921,10 +921,15 @@ pub fn checkBootPermissions(list: anytype) bool {
     return true;
 }
 
+/// The legacy PIT/PIC timer vector. Every CPU's IDT routes it to the timer
+/// handler, which EOIs both the master PIC and the LAPIC, so a stray delivery
+/// on it is serviced rather than faulting.
+pub const legacy_timer_vector: u8 = 0x20;
+
 pub fn deviceInterruptLayoutValid(first: u8, count: u8, timer: u8, wake: u8, unrouted: u8) bool {
     const end = @as(u16, first) + count;
     if (first < 32 or count == 0 or end > 256 or timer == wake or timer == unrouted or wake == unrouted) return false;
-    for ([_]u8{ 0x20, timer, wake, unrouted }) |reserved| {
+    for ([_]u8{ legacy_timer_vector, timer, wake, unrouted }) |reserved| {
         if (reserved >= first and reserved < end) return false;
     }
     return true;
@@ -968,7 +973,7 @@ pub fn installInterruptTrampolines(targets: TrapTargets) void {
     interrupts.setIdtEntry(&idt, 13, gdt_kernel_code_selector, gp_trampoline_entry, 0x8E);
     interrupts.setIdtEntryWithIst(&idt, 14, gdt_kernel_code_selector, pf_trampoline_entry, 1, 0x8E);
     interrupts.setIdtEntryWithIst(&idt, 8, gdt_kernel_code_selector, df_trampoline_entry, 2, 0x8E);
-    interrupts.setIdtEntry(&idt, 0x20, gdt_kernel_code_selector, timer_trampoline_entry, 0x8E);
+    interrupts.setIdtEntry(&idt, legacy_timer_vector, gdt_kernel_code_selector, timer_trampoline_entry, 0x8E);
     interrupts.setIdtEntry(&idt, targets.lapic_timer_vector, gdt_kernel_code_selector, timer_trampoline_entry, 0x8E);
     interrupts.setIdtEntry(&idt, targets.scheduler_wake_ipi_vector, gdt_kernel_code_selector, targets.scheduler_wake_ipi_stub, 0x8E);
     if (!installDeviceInterruptGates(&idt, targets)) @import("../../halt.zig").haltWithMessage("device interrupt vector overlaps a reserved gate");

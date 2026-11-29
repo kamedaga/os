@@ -2131,10 +2131,9 @@ comptime {
     // reclaim candidate head (one VmaTable per process; body density, i.e.
     // block_slots, is unchanged because Block metadata is a separate grant).
     if (!builtin.is_test and !lock_diagnostics.enabled) {
-        // S2 adds 176 bytes (immutable logical binding + independent owning
-        // edge): production VMO 424 -> 600. Measured in the freestanding
-        // ReleaseFast build; four VMO/VMA-reference bodies still fit a grant.
-        if (@sizeOf(NativeVmoSlot) != 600 or slot_storage.SlotTable(NativeVmoSlot).block_slots != 4 or slot_storage.SlotTable(VmaReferences).block_slots != 4) @compileError("logical binding metadata layout changed: remeasure density");
+        // The page and pager-request stores each gain one direct leaf pointer.
+        // Four VMO/VMA-reference bodies still fit in one grant.
+        if (@sizeOf(NativeVmoSlot) != 616 or slot_storage.SlotTable(NativeVmoSlot).block_slots != 4 or slot_storage.SlotTable(VmaReferences).block_slots != 4) @compileError(std.fmt.comptimePrint("VMO size {}, densities {} {}", .{@sizeOf(NativeVmoSlot),slot_storage.SlotTable(NativeVmoSlot).block_slots,slot_storage.SlotTable(VmaReferences).block_slots}));
         if (@sizeOf(ObjectReferences) != 184 or @sizeOf(VmaReferences) != 432 or @sizeOf(VmaTable) != 640) @compileError("pin metadata layout changed: remeasure pool density and memory overhead");
     }
 }

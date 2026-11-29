@@ -47,7 +47,7 @@ PY
 python3 "$repo_root/pack/scripts/build_amdgpu_firmware_bundle.py" \
     --profile i915 --manifest "$package/firmware.sha256" \
     --firmware-dir "$output/firmware" --output "$package/firmware.bundle"
-bash "$repo_root/userland/kobox2_adapter/build-sandbox.sh" "$package/sandbox.elf" --i915
+bash "$repo_root/userland/kobox2_adapter/build-sandbox.sh" "$package/sandbox.elf" --i915 --lazy-arena=gpu
 python3 - "$package" <<'PY'
 from pathlib import Path
 import hashlib,sys

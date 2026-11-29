@@ -20,7 +20,6 @@ static struct pressure_policy policy;
  * owner generations against a global watermark. */
 static uint64_t registration_sequence, sequence;
 static unsigned cursor;
-static int initialized;
 static uint64_t clock_ns(void) {
  uint64_t time[2] = {0};
  if (pacha_syscall2(PACHA_RUNTIME_SYSCALL_CLOCK_GETTIME, 1, (uintptr_t)time)) return 0;
@@ -76,7 +75,7 @@ static int config_numbers(const unsigned char *data, unsigned size, unsigned val
  while (pos<size && (data[pos]==' ' || data[pos]=='\n')) ++pos;
  return pos==size;
 }
-static void configure(void) {
+void seed0_pressure_init(void) {
  policy = (struct pressure_policy){.low = 64ul<<20, .high = 128ul<<20,
   .cooldown_ns = UINT64_C(5000000000), .max_pages = 1024};
  const unsigned char *data; uint32_t size;
@@ -91,10 +90,8 @@ static void configure(void) {
    policy.cooldown_ns = (uint64_t)cooldown * 1000000; policy.max_pages = pages;
   } else fprintf(stderr, "[pressure] invalid config; using defaults\n");
  }
- initialized = 1;
 }
 unsigned seed0_pressure_poll(pacha_fd_t registration_fd) {
- if (!initialized) configure();
  registration(registration_fd);
  pacha_system_info_t info = {0};
  if (pacha_syscall1(PACHA_RUNTIME_SYSCALL_SYSTEM_INFO, (uintptr_t)&info)) return 250;

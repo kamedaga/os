@@ -432,6 +432,16 @@ fail:
 static int serve_power_requests(pacha_fd_t power_fd, pacha_fd_t registration_fd)
 {
     if (power_fd < 16) return -22;
+    /* Both boot paths have handed off an independent archive. Pressure policy
+     * is our last reader; keep only its parsed values in this service loop. */
+    seed0_pressure_init();
+    const struct seed0_init_descriptor_page *desc = seed0_bootstrap_descriptor();
+    if (desc && desc->bootfs_archive.size_bytes &&
+        desc->bootfs_archive.size_bytes <= SIZE_MAX - 4095) {
+        size_t length = (desc->bootfs_archive.size_bytes + 4095) & ~(size_t)4095;
+        if (pacha_munmap((void *)(uintptr_t)desc->bootfs_archive.image_va, length))
+            fprintf(stderr, "[seed0boot] could not release bootstrap archive mapping\n");
+    }
     int power_closed = 0;
     for (;;) {
         struct pacha_ipc_fd reply_fd = {0};

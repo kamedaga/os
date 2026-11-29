@@ -82,6 +82,13 @@ test "MMIO overlay pager admission survives unrelated RAM cache policy" {
     try std.testing.expect(!state.nativeVmoUnsuppliedPagerPage(ref, 2));
     try std.testing.expect(!state.nativeVmoUnsuppliedPagerPage(.{ .index = ref.index, .generation = ref.generation + 1 }, 0));
 
+    const child = kernel.processPrincipalFromIndex(2).?;
+    try state.cloneVmaTableForFork(client, child);
+    state.markForkCowVmasCommitted(client);
+    const fault = state.pendingPagerFaultPage(child, base + 4096, false, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ref, fault.vmo);
+    try std.testing.expectEqual(@as(u32, 1), fault.index);
+
     const slot = state.nativeVmoSlot(ref).?;
     const store_owner = slot.page_store_owner;
     slot.page_store_owner ^= 1;
@@ -111,7 +118,12 @@ test "MMIO overlay pager admission survives unrelated RAM cache policy" {
     _ = try state.mmapFdIntoProcess(owner, fd, client, base + 24576, 8192, .{ .read = true, .exec = true }, .{ .private = true }, 0);
 }
 
-test "MMIO overlay RAM admission of a sparse anonymous VMO checks only resident pages" {
+test "MMIO overlay RAM admission of sparse anonymous and pager VMOs checks only resident pages" {
+    try checkSparseAdmission(.anonymous);
+    try checkSparseAdmission(.pager);
+}
+
+fn checkSparseAdmission(kind: kernel.NativeVmoKind) !void {
     const copy = @import("user_copy.zig");
     const policy = @import("memory/ram_cache_policy.zig");
     const vma_state = @import("state/vma.zig");
@@ -125,12 +137,16 @@ test "MMIO overlay RAM admission of a sparse anonymous VMO checks only resident 
     // 2 TiB logical, like the isolated LPR reservations: the per-page path
     // resolves ~5.4e8 pages per call.
     const size: u64 = 2 << 40;
-    const ref = try state.createNativeVmo(.anonymous, size);
+    const ref = try state.createNativeVmoWithPageStore(kind, size, false);
     try state.retainNativeVmo(ref);
     defer state.releaseNativeVmoWithFreeList(ref, fixture.free_list);
     try fixture.free_list.installRegions(&.{.{ .id = 0, .start = physical, .end = physical + 64 * 4096 }});
     try fixture.free_list.seedContiguousRange(physical, 64);
     const slot = state.nativeVmoSlot(ref).?;
+    if (kind == .pager) {
+        var pages: [1]kernel.types.BackedPage = undefined;
+        try std.testing.expectError(kernel.KernelError.InvalidState, state.nativeVmoAdmissionResidentPages(ref, 0, 1, &pages));
+    }
     try kernel.KernelState.ensureNativeVmoPageStore(slot);
     // 40 resident pages: more than one 32-entry snapshot chunk, so the last
     // ones are seen only if the cursor advances past the first chunk.

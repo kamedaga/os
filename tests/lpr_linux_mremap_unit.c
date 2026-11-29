@@ -21,6 +21,14 @@ static unsigned int syscall_count;
 static unsigned int remap_notifications;
 static uint64_t remap_args[4];
 static int failures;
+static unsigned starts, ends;
+uint64_t lpr_fault_map_begin(uint64_t address, uint64_t length)
+{
+    (void)address;
+    (void)length;
+    return ++starts;
+}
+void lpr_fault_map_end(void) { ++ends; }
 int64_t lpr_mlock_vm_begin(void) { return 0; }
 void lpr_mlock_vm_end(void) {}
 int lpr_mlock_overlaps(uint64_t address,uint64_t length)
@@ -148,6 +156,14 @@ int main(void)
            "CapabilityOS allocation failure maps to Linux ENOMEM");
     expect(remap_notifications == 2,
            "failed remap does not notify mapping trackers");
+    expect(starts == 4 && ends == starts, "moving remaps bracket affected ranges");
+    expect(lpr_linux_mremap(0x10000000, 4096, 8192, 0, 0) == -LPR_LINUX_ENOMEM &&
+               starts == 4 && ends == starts,
+           "an in-place growth probe preserves executable range names");
+    syscall_result = 0x10000000;
+    expect(lpr_linux_mremap(0x10000000, 8192, 4096, 0, 0) == syscall_result &&
+               starts == 5 && ends == starts,
+           "an in-place shrink invalidates affected range names");
 
     if (failures != 0) return 1;
     puts("lpr linux mremap unit: PASS");

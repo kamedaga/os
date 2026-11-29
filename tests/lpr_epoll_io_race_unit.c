@@ -97,6 +97,7 @@ static void setup(uint32_t events)
     lpr_control_fd_table.entry_count = 6;
     lpr_control_fd_table.ofds = objects;
     lpr_control_fd_table.ofd_count = 2;
+    lpr_control_fd_table.epoll_ofd_limit = 2;
     lpr_control_fd_table.backends = backends;
     lpr_control_fd_table.backend_count = 2;
     entries[3] = (lpr_fd_entry_t){.active=1, .ofd_index=0, .ofd_generation=7};

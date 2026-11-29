@@ -116,14 +116,17 @@ static struct kobox_linux_device_port_config *storage_ports;
 static size_t storage_device_count;
 #endif
 
-#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
-
 #if PH_SANDBOX_PCI_GPU
 static void report_gpu_irq_ready(void);
 #endif
 
 static void report_device_progress(void *context, unsigned phase,
     size_t module_index, int status) {
+    if (phase == KOBOX_MODULE_PROGRESS_MODULES_LOADED && !status) {
+        PH_CHECK(module_index == modules.count);
+        ph_module_package_release_images(&modules, &package);
+    }
+#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
     struct ph_ipc *ipc = context;
     if (!ipc->admitted ||
         atomic_load_explicit(&lifecycle.start, memory_order_acquire)) return;
@@ -141,8 +144,12 @@ static void report_device_progress(void *context, unsigned phase,
     if (phase == KOBOX_MODULE_PROGRESS_LIFECYCLE_READY && !status)
         report_gpu_irq_ready();
 #endif
+#else
+    (void)context;
+#endif
 }
 
+#if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
 static void report_device_exception(const struct pacha_native_fault_frame *fault) {
     const uintptr_t ip = (uintptr_t)fault->signal.rip;
     const uintptr_t base = (uintptr_t)ph_core.base;
@@ -438,20 +445,17 @@ static void run_service(void *context) {
     struct kobox_linux_module_launch launch = {.size = sizeof(launch),
                                                .modules = modules.modules,
                                                .count = modules.count,
+                                               .progress = report_device_progress,
+                                               .progress_context = &bootstrap_ipc,
                                                .lifecycle = &lifecycle.port};
 #if PH_SANDBOX_PS2
     launch.capture_input = 1;
-#elif PH_SANDBOX_POWER
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #endif
 #if PH_SANDBOX_DEVICE
 #if PH_SANDBOX_FS
     launch.pci_devices = storage_ports;
     launch.pci_device_count = storage_device_count;
     launch.filesystem = &fs_mount_config;
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #elif PH_SANDBOX_PCI_INPUT
     launch.pci_devices = &pci_device_launch;
     launch.pci_device_count = 1;
@@ -463,8 +467,6 @@ static void run_service(void *context) {
         .diskseq = block_write_policy.diskseq,
         .major = block_write_policy.major,
         .minor = block_write_policy.minor};
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #endif
 #elif PH_SANDBOX_BLOCK
     launch.pci_devices = &pci_device_launch;
@@ -475,13 +477,9 @@ static void run_service(void *context) {
         .diskseq = block_write_policy.diskseq,
         .major = block_write_policy.major,
         .minor = block_write_policy.minor};
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #elif PH_SANDBOX_AUDIO
     launch.pci_devices = &pci_device_launch;
     launch.pci_device_count = 1;
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #elif PH_SANDBOX_NET
     launch.pci_devices = &pci_device_launch;
     launch.pci_device_count = 1;
@@ -491,14 +489,10 @@ static void run_service(void *context) {
     launch.firmware_count = firmware_count;
     launch.wireless = ph_wifi_host_config();
 #endif
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #elif PH_SANDBOX_PCI_GPU
     launch.device = &device_launch;
     launch.firmware = firmware_files;
     launch.firmware_count = firmware_count;
-    launch.progress = report_device_progress;
-    launch.progress_context = &bootstrap_ipc;
 #else
     launch.device = &device_launch;
 #endif
@@ -648,7 +642,18 @@ void ph_main(void) {
     /* World geometry needs multiple concurrent 128 MiB GEM buffers. This
      * budget belongs to the GPU core, independently of guest RAM/JVM heap. */
     ph_core.ram_size = 1ul << 30;
-    ph_log("GPU core RAM budget=1024 MiB\n");
+#if PH_ARENA_LAZY && PH_SANDBOX_I915
+    /* The integrated GPU shares host RAM. A few high-resolution browser
+     * windows can pin more than 1 GiB while the host still has spare RAM.
+     * Size the demand-backed arena, keeping bootstrap metadata bounded. */
+    pacha_system_info_t memory = {0};
+    if (!pacha_syscall1(PACHA_RUNTIME_SYSCALL_SYSTEM_INFO, (uintptr_t)&memory)) {
+        size_t budget = (memory.total_usable_memory_bytes / 8) & ~((2ul << 20) - 1);
+        if (budget > (2ul << 30)) budget = 2ul << 30;
+        if (budget > ph_core.ram_size) ph_core.ram_size = budget;
+    }
+#endif
+    ph_number("GPU core RAM budget MiB", ph_core.ram_size >> 20);
 #endif
 #if PH_SANDBOX_FS
     PH_CHECK(config->fs_channel_id && config->fs_owner_channel_id &&

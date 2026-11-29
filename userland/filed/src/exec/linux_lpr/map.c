@@ -114,7 +114,7 @@ static int fill_vmo(pacha_fd_t vmo_fd, const void *initial_bytes, uint64_t initi
     return 0;
 }
 
-static int create_segment_vmo(uint64_t map_size, pacha_fd_t *out_vmo_fd, unsigned char **out_mapped)
+static int create_segment_vmo(uint64_t map_size, uint32_t flags, pacha_fd_t *out_vmo_fd, unsigned char **out_mapped)
 {
     if (out_vmo_fd == NULL || out_mapped == NULL || map_size == 0 || map_size > SIZE_MAX) {
         return -22;
@@ -131,7 +131,7 @@ static int create_segment_vmo(uint64_t map_size, pacha_fd_t *out_vmo_fd, unsigne
         PACHA_FD_RIGHT_MAP_WRITE |
         PACHA_FD_RIGHT_MAP_EXEC;
     uint64_t metric_start = lpr_exec_map_now_cycles();
-    const pacha_fd_t vmo_fd = pacha_vmo_create(map_size, rights, 0);
+    const pacha_fd_t vmo_fd = pacha_vmo_create(map_size, rights, flags);
     lpr_exec_map_metric_time_cycles(
         "segment_vmo_create_syscall",
         metric_start,
@@ -488,20 +488,17 @@ static int prepare_image(const lpr_exec_image_t *image, uint64_t dyn_base,
     if (status) return status;
     uint64_t low = UINT64_MAX, high = 0;
     uint16_t segments = 0;
+    uint32_t vmo_flags = 0;
     for (uint16_t i = 0; i < phnum; ++i) {
         const unsigned char *p = phdrs + (uint64_t)i * phent;
         if (lpr_exec_rd32(p) != LPR_EXEC_PT_LOAD) continue;
-        uint64_t offset = lpr_exec_rd64(p + 8), va = lpr_exec_rd64(p + 16);
         uint64_t filesz = lpr_exec_rd64(p + 32), memsz = lpr_exec_rd64(p + 40);
-        if (filesz > memsz || offset > image->size || filesz > image->size-offset ||
-            va > UINT64_MAX - memsz || va > UINT64_MAX - bias ||
-            (va & 4095) != (offset & 4095)) return -8;
-        if (!memsz) continue;
-        uint64_t end;
-        status = lpr_exec_align_up(va + memsz, &end);
+        uint64_t begin, end;
+        status = lpr_exec_load_range(p, image->size, &begin, &end);
         if (status) return status;
+        if (begin == end) continue;
         if (end > UINT64_MAX - bias) return -8;
-        uint64_t begin = lpr_exec_align_down(va);
+        if (memsz - filesz >= LPR_IMAGE_PAGE_SIZE) vmo_flags = PACHA_VMO_CREATE_ZERO_ON_DEMAND;
         if (begin < low) low = begin;
         if (end > high) high = end;
         ++segments;
@@ -513,9 +510,9 @@ static int prepare_image(const lpr_exec_image_t *image, uint64_t dyn_base,
     if (!protections) return -12;
     pacha_fd_t vmo = -1;
     unsigned char *mapped = NULL;
-    status = create_segment_vmo(span, &vmo, &mapped);
+    status = create_segment_vmo(span, vmo_flags, &vmo, &mapped);
     if (status) { free(protections); return status; }
-    memset(mapped, 0, (size_t)span);
+    uint64_t written_end = 0;
     uint64_t textoff = 0, textsize = 0;
     if (patch_text) {
         status = lpr_exec_image_find_text_section(image, &textoff, &textsize);
@@ -539,7 +536,14 @@ static int prepare_image(const lpr_exec_image_t *image, uint64_t dyn_base,
         uint64_t copy_start = lpr_exec_now_cycles();
 #endif
         if (filesz) memcpy(mapped + va-low, image->bytes + off, (size_t)filesz);
-        memset(mapped + va-low + filesz, 0, (size_t)(memsz-filesz));
+        /* Fresh VMO bytes read as zero. Only an overlapping earlier PT_LOAD
+         * can leave data in this segment's BSS. Preserve program-header order
+         * without writing to the untouched tail. */
+        uint64_t data_end = va - low + filesz;
+        uint64_t zero_end = va - low + memsz;
+        if (zero_end > written_end) zero_end = written_end;
+        if (zero_end > data_end) memset(mapped + data_end, 0, (size_t)(zero_end - data_end));
+        if (filesz && data_end > written_end) written_end = data_end;
 #if defined(FILED_EXEC_STAGE_REPORT) && FILED_EXEC_STAGE_REPORT
         lpr_exec_metric_cycles("copy_zero", copy_start, lpr_exec_now_cycles());
 #endif
@@ -597,6 +601,12 @@ int lpr_exec_prepare_file_into_map_batch(filed_runtime_t *runtime,
     if (!runtime || !file || !meta || !batch || !loaded) return -22;
     lpr_exec_image_t image = {0};
     int status = lpr_exec_read_full_file_image(runtime, file, &image);
+    /* Check that the program headers consumed by the mapper are the same
+     * ones used for the layout before applying any mappings. */
+    if (!status && (meta->phoff > image.size || meta->phdr_bytes > image.size - meta->phoff ||
+        memcmp(image.bytes, meta->ehdr, sizeof(meta->ehdr)) ||
+        memcmp(image.bytes + meta->phoff, meta->phdrs, (size_t)meta->phdr_bytes)))
+        status = -8;
     if (!status) status = prepare_image(&image, dyn_base, patch_text, isolated_guest,
                                         0, 0, batch, loaded);
     free(image.bytes);

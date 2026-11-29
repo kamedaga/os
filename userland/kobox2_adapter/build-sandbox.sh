@@ -73,6 +73,9 @@ if (( arena_lazy )); then
     wifi) (( wifi )) || { echo 'lazy Wi-Fi requires --wifi' >&2; exit 2; } ;;
   esac
 fi
+# Input controllers and wireless usually need only a fraction of their RAM
+# budget. Populate the remainder as their hosted allocator consumes pages.
+if (( touchpad || ps2 || (usb_hid && block) || wifi )); then arena_lazy=1; fi
 if (( resident_stress && !arena_lazy )); then
   echo '--resident-stress requires an opted-in lazy arena' >&2; exit 2
 fi

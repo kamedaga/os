@@ -304,6 +304,14 @@ pub fn initialize() void {
             initializeRoute(&state.sci, madt, .{ .gsi = @intCast(ec.descriptor.gsi), .flags = ec.descriptor.irq_flags });
     }
 }
+// A firmware RTE vector can be retired by draining it only if every CPU has a
+// gate that services it: the native device range, or the legacy timer vector
+// firmware commonly leaves in masked pins (e.g. RTE 0x10120 for a PCI INTx).
+fn firmwareVectorDrainable(vector: u8) bool {
+    return vector == arch.legacy_timer_vector or
+        (vector >= interrupt_vector and vector < @import("pci.zig").interrupt_vector_end_exclusive);
+}
+
 fn initializeRoute(hw: *Hardware, madt: []const u8, route: Route) void {
     defer if (!hw.ready) @import("kernel_log.zig").writeFmt("platform: resource={} unavailable phase={s}\n",
         .{ hw.descriptor.resource_id, @tagName(hw.phase) });
@@ -371,7 +379,10 @@ fn initializeRoute(hw: *Hardware, madt: []const u8, route: Route) void {
     if (old_vector >= 32) {
         // Unknown firmware vectors have no native handler. Servicing one
         // during STI/drain would fault rather than prove safe retirement.
-        if (old_vector < interrupt_vector or old_vector >= @import("pci.zig").interrupt_vector_end_exclusive) return;
+        if (!firmwareVectorDrainable(old_vector)) return;
+        // Masked with delivery status and remote IRR clear stops new and
+        // in-IOAPIC deliveries, but not an edge already latched in a LAPIC
+        // IRR/ISR. Drain even a pin firmware left masked.
         if (!smp.drainInterruptRange(old_vector, 1)) return;
     } else if (old_low & (1 << 16) == 0) return;
     if (lockedRead(registers, lowIndex(hw)) & ((1 << 12) | (1 << 14)) != 0) return;
@@ -820,6 +831,14 @@ fn fixtureChecksum(bytes: []u8) void {
     var sum: u8 = 0;
     for (bytes) |byte| sum +%= byte;
     bytes[9] = 0 -% sum;
+}
+
+test "platform firmware RTE vectors drain only through serviced gates" {
+    try std.testing.expect(firmwareVectorDrainable(arch.legacy_timer_vector));
+    try std.testing.expect(firmwareVectorDrainable(interrupt_vector));
+    try std.testing.expect(firmwareVectorDrainable(@import("pci.zig").interrupt_vector_end_exclusive - 1));
+    for ([_]u8{ 0x21, 0x40, 0x41, 0x42, interrupt_vector - 1, @import("pci.zig").interrupt_vector_end_exclusive, 0xf0 }) |vector|
+        try std.testing.expect(!firmwareVectorDrainable(vector));
 }
 
 test "platform FADT presence requires checked explicit 8042 evidence" {

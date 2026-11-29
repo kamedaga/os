@@ -3500,6 +3500,33 @@ static int64_t lpr_sys_clock_gettime(uint64_t a0, uint64_t a1, uint64_t a2, uint
         return -LPR_LINUX_EFAULT;
     return lpr_linux_pacha_status_to_errno(native_status);
 }
+static int64_t lpr_sys_getrusage(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    const int32_t who = (int32_t)a0;
+    if (who == -1) return -LPR_LINUX_ENOSYS; /* Reaped-child usage is not tracked. */
+    if (who != 0 && who != 1) return -LPR_LINUX_EINVAL;
+
+    /* Linux x86-64 has two timevals followed by fourteen signed longs. */
+    enum { RUSAGE_WORDS = 18 };
+    if (!lpr_user_range_plausible(a1, RUSAGE_WORDS * sizeof(uint64_t)))
+        return -LPR_LINUX_EFAULT;
+    struct pachaos_timespec cpu;
+    const int64_t result = lpr_sys_clock_gettime(who == 0 ? 2u : 3u,
+        (uint64_t)(uintptr_t)&cpu, 0, 0, 0, 0, wait_not_ready);
+    if (result) return result;
+    /* PachaOS supplies a single execution clock. Put it in ru_utime,
+     * matching the synthetic proc stat counters, and leave untracked
+     * system time and resource counters at zero. */
+    uint64_t words[RUSAGE_WORDS] = {cpu.tv_sec, cpu.tv_nsec / 1000u};
+    for (unsigned i = 0; i < RUSAGE_WORDS; i += 2) {
+        const int64_t copied = lpr_clock_copy_timespec(
+            (void *)(uintptr_t)(a1 + i * sizeof(uint64_t)), words[i], words[i + 1]);
+        if (copied) return copied;
+    }
+    return 0;
+}
+
 static int64_t lpr_sys_gettimeofday(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
 {
     (void)a2; (void)a3; (void)a4; (void)a5;
@@ -3852,6 +3879,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_UMASK, "umask", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_umask, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_GETTIMEOFDAY, "gettimeofday", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_gettimeofday, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_GETRLIMIT, "getrlimit", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_getrlimit, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_GETRUSAGE, "getrusage", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_getrusage, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_GETUID, "getuid", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_getuid, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_GETGID, "getgid", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_getgid, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_SETUID, "setuid", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_setuid, 0),
@@ -4068,6 +4096,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_UMASK].handler = lpr_sys_umask;
     lpr_syscall_table[LPR_LINUX_SYS_GETTIMEOFDAY].handler = lpr_sys_gettimeofday;
     lpr_syscall_table[LPR_LINUX_SYS_GETRLIMIT].handler = lpr_sys_getrlimit;
+    lpr_syscall_table[LPR_LINUX_SYS_GETRUSAGE].handler = lpr_sys_getrusage;
     lpr_syscall_table[LPR_LINUX_SYS_GETUID].handler = lpr_sys_getuid;
     lpr_syscall_table[LPR_LINUX_SYS_GETGID].handler = lpr_sys_getgid;
     lpr_syscall_table[LPR_LINUX_SYS_SETUID].handler = lpr_sys_setuid;

@@ -1,0 +1,39 @@
+#!/bin/sh
+set -eu
+mkdir -p /run/user
+chmod 755 /run/user
+mkdir -p /run/user/1000
+chown user:user /run/user/1000
+chmod 700 /run/user/1000
+nohup /opt/pacha/niri/pacha-admin --serve </dev/null >>/run/pacha/admin.log 2>&1 &
+
+nohup /opt/pacha/niri/unix_chkpwd --serve </dev/null >>/run/pacha/niri-auth.log 2>&1 &
+case "${1:-}" in
+ --prepare) /usr/bin/pacha-desktop-power --wait-for-polkit ;;
+ *) /usr/bin/pacha-desktop-power ;;
+esac || echo "Power services unavailable; continuing desktop startup" >&2
+if [ "${1:-}" = "--prepare" ]; then
+    request=/run/pacha/niri-start.request
+    [ -p "$request" ] || (umask 077; mkfifo "$request")
+    chown root:user "$request"
+    chmod 620 "$request"
+    while :; do
+        if IFS= read -r action < "$request" && [ "$action" = start ]; then break; fi
+    done
+fi
+if ! /opt/pacha/niri/kms-ready; then
+ echo probe >/run/pacha/gpu-control
+ timeout 60 sh -c 'until /opt/pacha/niri/kms-ready; do sleep 0.1; done' || { echo "GPU initialization timed out" >&2; exit 1; }
+fi
+# The local DMS session controls only the internal display's brightness value.
+# The GPU publishes this device after KMS initialization.
+panel=/sys/class/backlight/intel_backlight/brightness
+if [ -e "$panel" ]; then
+    chown user:user "$panel" || echo "Could not grant desktop brightness control" >&2
+fi
+if [ ! -S /run/seatd.sock ]; then
+ nohup env SEATD_VTBOUND=0 seatd -g niri-seat -l debug </dev/null >/run/pacha/niri-seat.log 2>&1 &
+ for i in 1 2 3 4 5; do [ -S /run/seatd.sock ] && break; sleep 1; done
+fi
+[ "${1:-}" != "--prepare" ] || exit 0
+su user -c 'nohup dbus-run-session -- /opt/pacha/niri/start-drm </dev/null >/home/user/niri-drm.log 2>&1 &'

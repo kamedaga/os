@@ -37,11 +37,13 @@ uint64_t lpr_fault_map_begin(uint64_t start, uint64_t length)
 {
     __atomic_add_fetch(&lpr_fault_map_writers, 1, __ATOMIC_SEQ_CST);
     uint64_t epoch = __atomic_add_fetch(&lpr_fault_map_epoch, 1, __ATOMIC_SEQ_CST);
-    for (unsigned i = 0; i < LPR_FAULT_MAPS; ++i) {
+    if (!length) return epoch;
+    const unsigned count = __atomic_load_n(&lpr_fault_map_count, __ATOMIC_ACQUIRE);
+    for (unsigned i = 0; i < count; ++i) {
         struct lpr_fault_map *m = &lpr_fault_maps[i];
         if (!__atomic_load_n(&m->published, __ATOMIC_ACQUIRE)) continue;
-        if (length && (start > UINT64_MAX - length ||
-            (m->start < start + length && start < m->start + m->length)))
+        if (start > UINT64_MAX - length ||
+            (m->start < start + length && start < m->start + m->length))
             __atomic_store_n(&m->invalid, 1, __ATOMIC_RELEASE);
     }
     return epoch;

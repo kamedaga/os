@@ -935,6 +935,7 @@ int64_t lpr_linux_faccessat(uint64_t dirfd, uint64_t path, uint64_t mode, uint64
 int64_t lpr_linux_fchdir(uint64_t fd, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_linux_fchmod(uint64_t fd, uint64_t mode);
 int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd);
+int lpr_linux_proc_fd_path(const char *path, uint64_t *out_fd, const char **out_tail);
 int64_t lpr_linux_fchmodat(uint64_t dirfd, uint64_t path_raw, uint64_t mode, uint64_t flags);
 int64_t lpr_linux_fchownat(uint64_t dirfd, uint64_t path, uint64_t owner, uint64_t group, uint64_t flags);
 int64_t lpr_linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg);
@@ -981,6 +982,8 @@ int lpr_linux_proc_snapshot_access(const char *path, uint64_t mode, uint64_t fla
 int64_t lpr_linux_proc_snapshot_open(const char *path, uint64_t flags, unsigned *wait_not_ready __attribute__((unused)));
 int lpr_linux_proc_root_path(const char *path, int64_t *out_status);
 int lpr_linux_proc_readlink(const char *path, char *target, uint64_t capacity, int64_t *out_status);
+int lpr_linux_proc_nonlink(const char *path, int64_t *out_status);
+int64_t lpr_linux_proc_identity_path(uint32_t identity, char *target, uint64_t capacity);
 int lpr_linux_proc_pid_directory(const char *path, uint64_t *out_pid, int64_t *out_status);
 int64_t lpr_linux_openat_once(uint64_t dirfd, uint64_t path_raw, uint64_t flags, uint64_t mode, uint64_t *out_kind, unsigned *wait_not_ready __attribute__((unused)));
 int64_t lpr_linux_pipe2(uint64_t fds_raw, uint64_t flags);

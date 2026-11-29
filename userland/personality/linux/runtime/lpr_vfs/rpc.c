@@ -345,11 +345,66 @@ release:
     return status;
 }
 
+/* An FD magic link followed by a suffix is an anchored path walk. Keep the
+ * open directory description pinned until FileD finishes the operation. */
+static int64_t proc_fd_path_anchor(const char **path, uint64_t *handle, lpr_fd_pin_t *pin)
+{
+    uint64_t fd = 0;
+    const char *tail = 0;
+    if (!lpr_linux_proc_fd_path(*path, &fd, &tail) || !*tail)
+        return 0;
+    const int64_t status = lpr_filed_fd_binding(fd);
+    if (status) return status;
+    lpr_fd_arrays_init();
+    if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)fd, pin))
+        return -LPR_LINUX_ENOENT;
+    if (pin->ops_id != LPR_FD_OPS_FILED)
+        return -LPR_LINUX_ENOTDIR;
+    const lpr_filed_backend_t *file = pin->state;
+    if ((file->mode & LPR_LINUX_S_IFMT) != LPR_LINUX_S_IFDIR ||
+        (file->reserved1 & LPR_FILED_PROC_FD_DIRECTORY))
+        return -LPR_LINUX_ENOTDIR;
+    *handle = file->handle;
+    *path = tail;
+    return 0;
+}
+
+static __attribute__((noinline)) int64_t call_proc_fd_paths(
+    kb2_fs_request_t *request, const char *path,
+    const char *second_path, const void *data, uint64_t data_bytes,
+    void *output, uint64_t output_bytes, kb2_fs_response_t *response,
+    pacha_fd_t transfer_fd, pacha_fd_t *returned_fds, uint64_t returned_capacity)
+{
+    lpr_fd_pin_t first = {0}, second = {0};
+    uint64_t first_handle = request->handle, second_handle = request->second_handle;
+    int64_t status;
+    if (request->opcode == KB2_FILESYSTEM_OP_SYMLINKAT) {
+        /* The first path is the literal symlink target. */
+        status = proc_fd_path_anchor(&second_path, &request->handle, &second);
+    } else {
+        status = proc_fd_path_anchor(&path, &request->handle, &first);
+        if (!status)
+            status = proc_fd_path_anchor(&second_path, &request->second_handle, &second);
+    }
+    if (!status)
+        status = call_impl(request, path, second_path, data, data_bytes, output,
+            output_bytes, response, transfer_fd, -1, returned_fds, returned_capacity);
+    request->handle = first_handle;
+    request->second_handle = second_handle;
+    if (second.state) lpr_fd_unpin(&second);
+    if (first.state) lpr_fd_unpin(&first);
+    return status;
+}
+
 int64_t lpr_fs_call_many(kb2_fs_request_t *request, const char *path,
     const char *second_path, const void *data, uint64_t data_bytes,
     void *output, uint64_t output_bytes, kb2_fs_response_t *response,
     pacha_fd_t transfer_fd, pacha_fd_t *returned_fds, uint64_t returned_capacity)
 {
+    if (request && ((path && !lpr_strncmp(path, "/proc/", 6u)) ||
+        (second_path && !lpr_strncmp(second_path, "/proc/", 6u))))
+        return call_proc_fd_paths(request, path, second_path, data, data_bytes,
+            output, output_bytes, response, transfer_fd, returned_fds, returned_capacity);
     return call_impl(request, path, second_path, data, data_bytes, output,
         output_bytes, response, transfer_fd, -1, returned_fds, returned_capacity);
 }

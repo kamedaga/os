@@ -19,6 +19,7 @@ ${CC:-/usr/bin/clang} -std=c11 -O1 -g -Wall -Wextra -Werror "${flags[@]}" \
   -I"$repo_root/userland/personality/linux/runtime" \
   "$repo_root/tests/lpr_fs_rpc_unit.c" \
   "$repo_root/userland/personality/linux/runtime/lpr_vfs/rpc.c" \
+  "$repo_root/userland/personality/linux/runtime/lpr_vfs/proc.c" \
   "$runtime_source/lpr_vfs/ops.c" \
   "$runtime_source/lpr_vfs/io.c" \
   "$repo_root/kobox2/protocol/src/filesystem.c" -o "$out/$mode-unit"

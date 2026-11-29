@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+if [ "$(id -un)" != user ]; then
+    echo "Log in as user to start Niri." >&2
+    exit 1
+fi
+if [ ! -S /run/seatd.sock ]; then
+    request=/run/pacha/niri-start.request
+    if [ ! -w "$request" ]; then
+        timeout 60 sh -c 'until [ -w "$1" ]; do sleep 0.1; done' sh "$request" || :
+    fi
+    if [ ! -p "$request" ] || [ ! -w "$request" ]; then
+        echo "Desktop startup service is unavailable." >&2
+        exit 1
+    fi
+    timeout 10 sh -c 'echo start > /run/pacha/niri-start.request' || {
+        echo "Desktop startup request timed out." >&2
+        exit 1
+    }
+fi
+runtime=/run/user/$(id -u)
+if [ ! -S /run/seatd.sock ] || [ ! -d "$runtime" ]; then
+    timeout 60 sh -c 'until [ -S /run/seatd.sock ] && [ -d "$1" ]; do sleep 0.1; done' sh "$runtime" || {
+        echo "Timed out waiting for seatd and the runtime directory." >&2
+        exit 1
+    }
+fi
+exec dbus-run-session -- /opt/pacha/niri/start-drm

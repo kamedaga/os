@@ -18,8 +18,7 @@ while (($#)); do
     esac
 done
 output="$(realpath -m -- "$output")"
-# Experimental candidates must be explicit. Normal pack recipe supplies no
-# options, preserving its eager policy and the existing target RAM auto value.
+# Keep experimental page-reporting provider builds separate from production.
 if ((${#options[@]})) && [[ "$output" == "$production" ]]; then
     echo 'lazy storage requires a separate --output-directory' >&2; exit 2
 fi
@@ -29,7 +28,7 @@ if ((${#options[@]})); then
     package_source="$output/pci-package"
 fi
 bash "$repo_root/pack/scripts/build_kobox2_sandbox.sh" "$output/sandbox.elf" \
-    'gpud_gpu_|ph_gpu_|ph_usb_input_|ph_net_frame_' --storage "${options[@]}"
+    'gpud_gpu_|ph_gpu_|ph_usb_input_|ph_net_frame_' --storage --lazy-arena
 
 # Assemble beside the package, then swap, so a failed copy never leaves a
 # package that mixes two builds.

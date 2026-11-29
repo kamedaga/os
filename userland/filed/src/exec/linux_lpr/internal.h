@@ -34,6 +34,7 @@ enum {
     LPR_EXEC_SHT_SYMTAB = 2,
     LPR_EXEC_SHT_DYNSYM = 11,
     LPR_EXEC_MAX_INTERP_BYTES = 4096,
+    LPR_EXEC_LINUX_STACK_SIZE = 8u * 1024u * 1024u,
     LPR_EXEC_WALK_RIGHTS =
         FILED_RIGHT_LOOKUP |
         FILED_RIGHT_STAT |
@@ -92,6 +93,7 @@ typedef struct lpr_exec_plan {
     uint64_t phdr_va;
     uint64_t phent;
     uint64_t phnum;
+    uint64_t stack_base;
     /* The staged process's SYSCALL PKRU gate word (mask bits 0..31, value
      * bits 32..63), zero when ungated. */
     uint64_t pkru_gate_word;
@@ -99,6 +101,16 @@ typedef struct lpr_exec_plan {
      * closed), so no guest instruction ever runs with the key open. */
     uint64_t initial_pkru;
 } lpr_exec_plan_t;
+
+typedef struct lpr_exec_layout_image {
+    const unsigned char *phdrs;
+    uint64_t size;
+    uint16_t type, phent, phnum;
+} lpr_exec_layout_image_t;
+
+typedef struct lpr_exec_layout {
+    uint64_t main_bias, interp_bias, lpr_bias, stack_base;
+} lpr_exec_layout_t;
 
 static inline uint16_t lpr_exec_rd16(const unsigned char *p)
 {
@@ -138,6 +150,29 @@ static inline int lpr_exec_align_up(uint64_t value, uint64_t *out)
     *out = (value + (LPR_IMAGE_PAGE_SIZE - 1)) & ~(uint64_t)(LPR_IMAGE_PAGE_SIZE - 1);
     return 0;
 }
+
+/* Use the same page ranges for placement and mapping. */
+static inline int lpr_exec_load_range(const unsigned char *ph, uint64_t size,
+    uint64_t *begin, uint64_t *end)
+{
+    const uint64_t offset = lpr_exec_rd64(ph + 8);
+    const uint64_t va = lpr_exec_rd64(ph + 16);
+    const uint64_t filesz = lpr_exec_rd64(ph + 32);
+    const uint64_t memsz = lpr_exec_rd64(ph + 40);
+    if (filesz > memsz || offset > size || filesz > size - offset ||
+        va > UINT64_MAX - memsz || (va & 4095u) != (offset & 4095u))
+        return -8;
+    *begin = lpr_exec_align_down(va);
+    if (!memsz) {
+        *end = *begin;
+        return 0;
+    }
+    return lpr_exec_align_up(va + memsz, end);
+}
+
+int lpr_exec_choose_layout(const lpr_exec_layout_image_t *main,
+    const lpr_exec_layout_image_t *interp, const lpr_exec_layout_image_t *lpr,
+    int isolated, uint64_t stack_entropy, lpr_exec_layout_t *out);
 
 static inline uint64_t lpr_exec_prot_from_elf_flags(uint32_t flags)
 {

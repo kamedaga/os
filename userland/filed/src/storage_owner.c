@@ -556,12 +556,14 @@ static int open_queue(struct filed_storage_owner *owner, struct owner_queue *que
     if (!queue->slots || !queue->owners) return -ENOMEM;
     const uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE |
         PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE;
-    queue->vmo_fd = pacha_vmo_create(queue->mapping_size, rights, 0);
+    /* Both endpoints use CPU mappings. Ring headers fault in during bind;
+     * request and reply payloads need backing only as slots are used. */
+    queue->vmo_fd = pacha_vmo_create(queue->mapping_size, rights,
+        PACHA_VMO_CREATE_ZERO_ON_DEMAND);
     if (queue->vmo_fd < 16) return queue->vmo_fd < 0 ? queue->vmo_fd : -ENOMEM;
     queue->mapping = pacha_mmap(queue->vmo_fd, queue->mapping_size,
         PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_SHARED, 0);
     if (!queue->mapping) return -ENOMEM;
-    memset(queue->mapping, 0, queue->mapping_size);
     error = ph_fs_channel_bind(&queue->channel, queue->mapping, queue->mapping_size,
         &config, KB2_VQ_DRIVER, &kb2_vq_x86_64_atomics, queue->slots, queue->owners);
     if (error) return error;

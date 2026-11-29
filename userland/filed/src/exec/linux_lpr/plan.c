@@ -409,6 +409,48 @@ static int load_plan(
         goto cleanup;
     }
 
+    if (interp_path[0]) {
+        const char *path = lpr_exec_interpreter_namespace_path(interp_path);
+        LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
+        status = lpr_exec_read_interpreter(runtime, path, &owned_file, &owned_meta);
+        LPR_EXEC_STAGE_RECORD("open_interpreter", stage_start, stage_start_cycles);
+        if (status) {
+            fprintf(stderr, "[filed] linux-lpr: interpreter missing path=%s load_path=%s status=%d\n",
+                interp_path, path, status);
+            goto cleanup;
+        }
+    }
+
+    status = lpr_exec_validate_elf(lpr_image);
+    if (status) goto cleanup;
+    const unsigned char *lpr_header = lpr_image->bytes;
+    const lpr_exec_layout_image_t lpr_layout = {
+        .phdrs = lpr_header + lpr_exec_rd64(lpr_header + 32), .size = lpr_image->size,
+        .type = lpr_exec_rd16(lpr_header + 16), .phent = lpr_exec_rd16(lpr_header + 54),
+        .phnum = lpr_exec_rd16(lpr_header + 56),
+    };
+    const lpr_exec_layout_image_t main_layout = {
+        .phdrs = main_meta->phdrs, .size = main_file->size,
+        .type = main_meta->type, .phent = main_meta->phent, .phnum = main_meta->phnum,
+    };
+    const lpr_exec_layout_image_t interp_layout = {
+        .phdrs = interp_meta->phdrs, .size = interp_file->size,
+        .type = interp_meta->type, .phent = interp_meta->phent, .phnum = interp_meta->phnum,
+    };
+    uint64_t stack_entropy;
+    if (pacha_getrandom(&stack_entropy, sizeof(stack_entropy), 0) != sizeof(stack_entropy)) {
+        status = -5;
+        goto cleanup;
+    }
+    lpr_exec_layout_t layout;
+    status = lpr_exec_choose_layout(&main_layout, interp_path[0] ? &interp_layout : NULL,
+        &lpr_layout, choice.gated, stack_entropy, &layout);
+    if (status) {
+        fprintf(stderr, "[filed] linux-lpr: load plan stage=place_images status=%d\n", status);
+        goto cleanup;
+    }
+    plan->stack_base = layout.stack_base;
+
     const uint64_t process_rights =
         PACHA_FD_RIGHT_INSPECT |
         PACHA_FD_RIGHT_TRANSFER |
@@ -439,127 +481,72 @@ static int load_plan(
      * with both of its bits (AD, WD) set, i.e. PKRU == mask. */
     plan->initial_pkru = choice.gated ? choice.gate.mask : 0;
 
+    const struct {
+        const lpr_exec_file_t *file;
+        const lpr_exec_meta_t *meta;
+        uint64_t bias;
+        lpr_exec_loaded_t *loaded;
+        const char *stage;
+    } images[] = {
+        {main_file, main_meta, layout.main_bias, &main_loaded, "load_main"},
+        {interp_file, interp_meta, layout.interp_bias, &interp_loaded, "load_interpreter"},
+    };
+    const size_t image_count = interp_path[0] ? 2 : 1;
+    /* Stage and map fixed images first. No guest code runs until the
+     * remainder of the established layout has been installed. */
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < image_count; ++i) {
+            if ((images[i].meta->type == LPR_EXEC_ELF_TYPE_DYN) != (pass != 0)) continue;
+            LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
+            status = lpr_exec_prepare_file_into_map_batch(runtime, images[i].file,
+                images[i].meta, images[i].bias, 1, choice.gated, &file_map_batch, images[i].loaded);
+            LPR_EXEC_STAGE_RECORD(images[i].stage, stage_start, stage_start_cycles);
+            if (status) {
+                fprintf(stderr, "[filed] linux-lpr: load plan stage=%s status=%d\n",
+                    images[i].stage, status);
+                goto cleanup;
+            }
+        }
+        LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
+        status = lpr_exec_pending_map_batch_commit(process_fd, &file_map_batch);
+        LPR_EXEC_STAGE_RECORD("commit_file_maps", stage_start, stage_start_cycles);
+        if (status) {
+            fprintf(stderr, "[filed] linux-lpr: load plan stage=commit_file_maps status=%d\n", status);
+            goto cleanup;
+        }
+    }
+
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    /* An isolated runtime lives at the base of its window with its key on
-     * every segment, and the rest of the window, the guard and the tail are
-     * reserved before any thread exists (ISOLATION.md). */
     status = lpr_exec_load_image_with_low_layout_into_process(
-        process_fd,
-        lpr_image,
-        choice.gated ? LPR_ISOLATION_WINDOW_BASE : LPR_IMAGE_RUNTIME_BASE_VA,
-        0,
-        syscall_entry_offset,
-        choice.pkey,
-        &lpr_loaded);
+        process_fd, lpr_image, layout.lpr_bias, 0, syscall_entry_offset, choice.pkey, &lpr_loaded);
     if (status == 0 && choice.gated)
         status = lpr_exec_reserve_isolation_layout(process_fd, lpr_loaded.end, choice.pkey);
     LPR_EXEC_STAGE_RECORD("load_lpr_runtime", stage_start, stage_start_cycles);
-    if (status != 0) {
-        fprintf(stderr,
-            "[filed] linux-lpr: load plan stage=load_lpr_runtime status=%d\n",
-            status);
-        lpr_exec_discard_process_fd(process_fd);
-        goto cleanup;
-    }
-    LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    status = 0;
-    LPR_EXEC_STAGE_RECORD("install_low_layout", stage_start, stage_start_cycles);
-    if (status != 0) {
-        lpr_exec_discard_process_fd(process_fd);
-        goto cleanup;
-    }
-    LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    status = lpr_exec_prepare_file_into_map_batch(
-        runtime,
-        main_file,
-        main_meta,
-        LPR_IMAGE_MAIN_DYN_BASE_VA,
-        1,
-        choice.gated,
-        &file_map_batch,
-        &main_loaded);
-    LPR_EXEC_STAGE_RECORD("load_main", stage_start, stage_start_cycles);
-    if (status != 0) {
-        fprintf(stderr,
-            "[filed] linux-lpr: load plan stage=load_main status=%d\n",
-            status);
-        lpr_exec_pending_map_batch_discard(&file_map_batch);
-        lpr_exec_discard_process_fd(process_fd);
+    if (status) {
+        fprintf(stderr, "[filed] linux-lpr: load plan stage=load_lpr_runtime status=%d\n", status);
         goto cleanup;
     }
 #if FILED_LPR_TRACE_BASES
     fprintf(stderr,
         "[filed] linux-lpr bases runtime_base=0x%llx runtime_entry=0x%llx main_base=0x%llx main_entry=0x%llx\n",
-        (unsigned long long)lpr_loaded.base,
-        (unsigned long long)lpr_loaded.entry,
-        (unsigned long long)main_loaded.base,
-        (unsigned long long)main_loaded.entry);
+        (unsigned long long)lpr_loaded.base, (unsigned long long)lpr_loaded.entry,
+        (unsigned long long)main_loaded.base, (unsigned long long)main_loaded.entry);
+    if (image_count == 2) {
+        fprintf(stderr, "[filed] linux-lpr interp_base=0x%llx interp_entry=0x%llx\n",
+            (unsigned long long)interp_loaded.base, (unsigned long long)interp_loaded.entry);
+    }
 #endif
-
     plan->main_entry = main_loaded.entry;
-    plan->runtime_entry = main_loaded.entry;
-    plan->interpreter_base = 0;
+    plan->runtime_entry = image_count == 2 ? interp_loaded.entry : main_loaded.entry;
+    plan->interpreter_base = image_count == 2 ? interp_loaded.base : 0;
     plan->phdr_va = main_loaded.phdr_va;
     plan->phent = main_loaded.phent;
     plan->phnum = main_loaded.phnum;
 
-    if (interp_path[0] != '\0') {
-        const char *load_interp_path = lpr_exec_interpreter_namespace_path(interp_path);
-        LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-        status = lpr_exec_read_interpreter(runtime, load_interp_path, &owned_file, &owned_meta);
-        LPR_EXEC_STAGE_RECORD("open_interpreter", stage_start, stage_start_cycles);
-        if (status != 0) {
-            fprintf(stderr,
-                "[filed] linux-lpr: interpreter missing path=%s load_path=%s status=%d\n",
-                interp_path,
-                load_interp_path,
-                status);
-            lpr_exec_pending_map_batch_discard(&file_map_batch);
-            lpr_exec_discard_process_fd(process_fd);
-            goto cleanup;
-        }
-        lpr_exec_metric_span("read_interpreter_meta", stage_start, stage_start, stage_start_cycles, stage_start_cycles);
-        LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-        status = lpr_exec_prepare_file_into_map_batch(
-            runtime,
-            interp_file,
-            interp_meta,
-            LPR_IMAGE_INTERP_DYN_BASE_VA,
-            1,
-            choice.gated,
-            &file_map_batch,
-            &interp_loaded);
-        LPR_EXEC_STAGE_RECORD("load_interpreter", stage_start, stage_start_cycles);
-        if (status != 0) {
-            fprintf(stderr,
-                "[filed] linux-lpr: load plan stage=load_interpreter status=%d\n",
-                status);
-            lpr_exec_pending_map_batch_discard(&file_map_batch);
-            lpr_exec_discard_process_fd(process_fd);
-            goto cleanup;
-        }
-#if FILED_LPR_TRACE_BASES
-        fprintf(stderr,
-            "[filed] linux-lpr interp_base=0x%llx interp_entry=0x%llx\n",
-            (unsigned long long)interp_loaded.base,
-            (unsigned long long)interp_loaded.entry);
-#endif
-        plan->runtime_entry = interp_loaded.entry;
-        plan->interpreter_base = interp_loaded.base;
-    }
-    LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    status = lpr_exec_pending_map_batch_commit(process_fd, &file_map_batch);
-    LPR_EXEC_STAGE_RECORD("commit_file_maps", stage_start, stage_start_cycles);
-    if (status != 0) {
-        fprintf(stderr,
-            "[filed] linux-lpr: load plan stage=commit_file_maps status=%d\n",
-            status);
-        lpr_exec_pending_map_batch_discard(&file_map_batch);
-        lpr_exec_discard_process_fd(process_fd);
-        goto cleanup;
-    }
     status = 0;
 cleanup:
+    lpr_exec_pending_map_batch_discard(&file_map_batch);
+    if (status) lpr_exec_discard_process_fd(plan->process_fd);
     free(owned_image.bytes);
     lpr_exec_free_meta(&owned_meta);
     lpr_exec_close_file(runtime, &owned_file);

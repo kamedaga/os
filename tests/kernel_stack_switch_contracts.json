@@ -101,6 +101,32 @@
             "reason": "ReleaseFast, independently reviewed 2026-11-11: Select saved five-word IRET frame after user CR3; no further call/push before IRET."
           }
         }
+      },
+      {
+        "sha256": "b3e8b22d0f937328afb38b706e99e9fb2b808c15d895ce88b9b6d5841dfc9324",
+        "switches": {
+          "42": {
+            "initial_bytes": 0,
+            "reason": "ReleaseFast first user entry selects the BSP kernel stack after XState restoration and IRET frame construction."
+          },
+          "45": {
+            "initial_bytes": 0,
+            "reason": "After loading CR3 the entry selects the saved five-word frame and immediately executes IRET."
+          }
+        }
+      },
+      {
+        "sha256": "2e287867f6ed248ed3c66a277f35a3e37be62690cd895009439a21055ee1baec",
+        "switches": {
+          "29": {
+            "initial_bytes": 0,
+            "reason": "The checked entry selects ring0StackTop after building the IRET frame. CR3 validation saves and restores registers on this BSP stack."
+          },
+          "57": {
+            "initial_bytes": 0,
+            "reason": "After the checked CR3 switch the prepared user IRET frame becomes the stack immediately before IRET."
+          }
+        }
       }
     ]
   },

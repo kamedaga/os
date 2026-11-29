@@ -30,3 +30,14 @@ int ph_module_package_open(struct ph_module_package *modules, const struct ph_pa
     modules->count = package->common.artifact_count - 1;
     return 0;
 }
+
+void ph_module_package_release_images(struct ph_module_package *modules, struct ph_package *package) {
+    /* init_module copied every ELF before MODULES_LOADED. Unload still uses
+     * the names in modules, and later symbol lookup still uses the core ELF. */
+    for (size_t i = 0; i < modules->count; ++i) {
+        struct kobox_boot_blob *blob = &package->common.artifacts[i + 1];
+        modules->modules[i].image = NULL;
+        modules->modules[i].length = 0;
+        if (blob->owner) package->common.operations->close(package->common.context, blob);
+    }
+}

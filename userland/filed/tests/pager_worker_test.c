@@ -11,7 +11,7 @@ static size_t saved_manifest_length;
 static unsigned save_count,remove_count;
 static uint8_t *source_pages;
 static pacha_fd_t source_fd=16;
-static uint64_t supplied[8];
+static uint64_t supplied[8],target_offsets[8];
 static unsigned supply_count,fail_count,close_count,wait_count;
 static struct pacha_pager_event release_event;
 
@@ -52,6 +52,7 @@ long pacha_syscall2(uint64_t nr,uint64_t a0,uint64_t a1)
         assert(source_pages[0]==0x90);
         assert(source_pages[100]==0xff && source_pages[101]==0xd0);
     } else assert(source_pages[0]==file_byte);
+    target_offsets[supply_count]=s->target_offset;
     supplied[supply_count++]=s->length;
     return 0;
 }
@@ -182,14 +183,26 @@ int main(void)
     assert(!pager_fill(&pager,&record,&event));
     assert(supplied[1]==128*1024 && record.next_window==256*1024);
     file_byte=0x6b; /* A later non-RX fault sees the current file contents. */
-    event.page_offset=320*1024;event.request_id=3;
+    event.page_offset=324*1024;event.request_id=3;
     assert(!pager_fill(&pager,&record,&event));
-    assert(supplied[2]==64*1024 && record.next_window==128*1024);
-    event.page_offset=448*1024;event.request_id=4;
+    assert(target_offsets[2]==320*1024 && supplied[2]==64*1024 && record.last_window_end==384*1024);
+    /* Fill the gap in order after the scattered fault. The second fill
+     * must stop before the already supplied cluster at 320 KiB. */
+    event.page_offset=196*1024;
     assert(!pager_fill(&pager,&record,&event));
-    assert(fail_count==1 && supply_count==3);
-    assert(record.pread_bytes==256*1024 &&
-        filed_pager_resident_bytes(&record)==256*1024);
+    event.page_offset=256*1024;
+    assert(!pager_fill(&pager,&record,&event));
+    assert(target_offsets[3]==192*1024 && supplied[3]==64*1024);
+    assert(target_offsets[4]==256*1024 && supplied[4]==64*1024);
+    event.page_offset=396*1024;
+    assert(!pager_fill(&pager,&record,&event));
+    assert(target_offsets[5]==384*1024 && supplied[5]==16*1024);
+    /* Same aligned cluster, but the requested page starts past EOF. */
+    event.page_offset=404*1024;event.request_id=4;
+    assert(!pager_fill(&pager,&record,&event));
+    assert(fail_count==1 && supply_count==6);
+    assert(record.pread_bytes==400*1024 &&
+        filed_pager_resident_bytes(&record)==400*1024);
     struct filed_pager_record *owned=malloc(sizeof(*owned));
     assert(owned);
     *owned=record;

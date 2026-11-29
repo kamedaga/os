@@ -58,19 +58,37 @@ static void collect_exited(void)
     spin_lock(&lpr_entry_context_lock);
     struct lpr_entry_context **link = &lpr_entry_context_head;
     while (*link) {
-        struct lpr_entry_context *context = *link;
-        struct pacha_pollfd poll = {.fd = (uint64_t)context->thread_fd,
-            .events = PACHA_FD_EVENT_READABLE};
-        const int64_t ready = lpr_pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY,
-            (uint64_t)(uintptr_t)&poll, 1, 0, 0);
-        if (ready > 0 && (poll.revents & PACHA_FD_EVENT_READABLE)) {
-            const unsigned index = context->tid % LPR_ENTRY_INDEX_COUNT;
-            if (lpr_entry_context_index[index] == context)
-                lpr_entry_context_index[index] = 0;
-            *link = context->next;
-            context->next = retired;
-            retired = context;
-        } else link = &context->next;
+        struct pacha_pollfd probes[32];
+        struct lpr_entry_context **end = link;
+        unsigned count = 0;
+        while (*end && count < sizeof(probes) / sizeof(probes[0])) {
+            probes[count++] = (struct pacha_pollfd){.fd = (uint64_t)(*end)->thread_fd,
+                .events = PACHA_FD_EVENT_READABLE};
+            end = &(*end)->next;
+        }
+        /* The common case is a block of live threads. A zero FD_POLL result
+         * proves the whole block live in one call. On readiness or error,
+         * check individually before reclaiming any private stack. */
+        if (count > 1 && lpr_pacha_syscall2(PACHAOS_SYSCALL_FD_POLL,
+                (uint64_t)(uintptr_t)probes, count) == 0) {
+            link = end;
+            continue;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            struct lpr_entry_context *context = *link;
+            struct pacha_pollfd poll = {.fd = (uint64_t)context->thread_fd,
+                .events = PACHA_FD_EVENT_READABLE};
+            const int64_t ready = lpr_pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY,
+                (uint64_t)(uintptr_t)&poll, 1, 0, 0);
+            if (ready > 0 && (poll.revents & PACHA_FD_EVENT_READABLE)) {
+                const unsigned index = context->tid % LPR_ENTRY_INDEX_COUNT;
+                if (lpr_entry_context_index[index] == context)
+                    lpr_entry_context_index[index] = 0;
+                *link = context->next;
+                context->next = retired;
+                retired = context;
+            } else link = &context->next;
+        }
     }
     spin_unlock(&lpr_entry_context_lock);
     /* Assembly readers hold the same lock and only borrow their own live

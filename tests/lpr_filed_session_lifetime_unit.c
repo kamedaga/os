@@ -131,10 +131,14 @@ int64_t lpr_fs_call_attach(kb2_fs_request_t *r, pacha_fd_t vmo, pacha_fd_t remot
 int64_t lpr_pacha_syscall3(uint64_t nr, uint64_t a, uint64_t b, uint64_t c)
 {
     if (nr == PACHAOS_SYSCALL_IPC_NOTIFY_WAIT) {
-        /* Eight caller threads take the WAIT_MANY path, which only consumes. */
-        assert(!b && c == PACHA_WAIT_UNINTERRUPTIBLE);
+        assert(b <= 1 && c == PACHA_WAIT_UNINTERRUPTIBLE);
         pthread_mutex_lock(&peer_lock);
         struct peer *p = fd_peer(a); assert(a == (uint64_t)p->local);
+        /* Model a deadline before completion, including a pending local fault. */
+        if (b && (!p->messages || wait_interruptions)) {
+            pthread_mutex_unlock(&peer_lock);
+            return PACHA_SYSCALL_ERR_NOT_READY;
+        }
         int latched = p->messages != 0; p->messages = 0;
         pthread_mutex_unlock(&peer_lock);
         return latched ? 0 : PACHA_SYSCALL_ERR_EMPTY;

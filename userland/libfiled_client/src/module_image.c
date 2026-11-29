@@ -6,6 +6,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#include <sys/stat.h>
 
 static uint64_t rd64(const unsigned char *p)
 {
@@ -19,6 +20,28 @@ static int close_handle(pacha_fd_t endpoint,uint64_t handle)
     kb2_fs_response_t response={0};
     int status=filedfs_call(endpoint,&r,NULL,NULL,NULL,0,NULL,0,&response,NULL,0,NULL,NULL);
     return status ? status : response.result<0 ? (int)response.result : 0;
+}
+/* A module image belongs to its caller. Reading large files into that
+ * allocation avoids retaining a second, pager-backed copy after loading. */
+static int read_module_bytes(pacha_fd_t endpoint, uint64_t handle,
+    unsigned char *out, size_t size)
+{
+    for (size_t offset=0; offset<size;) {
+        size_t chunk=size-offset;
+        if (chunk>256*1024) chunk=256*1024;
+        kb2_fs_request_t request={.opcode=KB2_FILESYSTEM_OP_PREAD,
+            .handle=handle,.offset=(int64_t)offset,.length=chunk};
+        kb2_fs_response_t response={0};
+        int error=filedfs_call(endpoint,&request,NULL,NULL,NULL,0,out+offset,
+            chunk,&response,NULL,0,NULL,NULL);
+        if (error) return error;
+        if (response.result<0) return (int)response.result;
+        if (!response.result) return -EIO;
+        if ((uint64_t)response.result!=response.data_length ||
+            response.data_length>chunk) return -EPROTO;
+        offset+=(size_t)response.data_length;
+    }
+    return 0;
 }
 static int load_module_image(pacha_fd_t endpoint,const char *path,
     const char *name,size_t max_bytes,struct filed_client_module_image *out,
@@ -49,6 +72,19 @@ static int load_module_image(pacha_fd_t endpoint,const char *path,
     if(status) printf("[module-image] STATX %s status=%d\n",path,status);
     uint64_t size=!status ? rd64(stat+KB2_FILESYSTEM_STATX_SIZE_OFFSET) : 0;
     if(!status && (!size || size>max_bytes || size>SIZE_MAX-4095)) status=-7;
+    /* FileD serves larger regular file snapshots through its pager. */
+    if (!status && size>64*1024 && S_ISREG(stat[KB2_FILESYSTEM_STATX_MODE_OFFSET] |
+            (uint16_t)stat[KB2_FILESYSTEM_STATX_MODE_OFFSET+1]<<8)) {
+        unsigned char *bytes=malloc((size_t)size);
+        status=bytes ? read_module_bytes(endpoint,handle,bytes,(size_t)size) : -ENOMEM;
+        int closed=close_handle(endpoint,handle);
+        if (!status) status=closed;
+        if (status) {
+            printf("[module-image] read %s status=%d\n",path,status);
+            free(bytes);
+        } else *out=(struct filed_client_module_image){.data=bytes,.size=(size_t)size,.name=name};
+        return status;
+    }
     pacha_fd_t image=-1;size_t count=1;uint64_t vmo_offset=0;
     if(!status) {
         r=(kb2_fs_request_t){.opcode=KB2_FILESYSTEM_OP_FILE_VMO,.handle=handle,.length=size};

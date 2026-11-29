@@ -73,7 +73,8 @@ if ! grep -q 'uinet_if_pachaos.c' "${makefile}"; then
   perl -0pi -e 's/(\tuinet_if_pcap\.c\t\t\\\n)/$1\tuinet_if_pachaos.c\t\\\n/' "${makefile}"
 fi
 
-for symbol in uinet_pachaos_if_register_tx uinet_pachaos_if_deliver; do
+for symbol in uinet_pachaos_if_register_tx uinet_pachaos_if_deliver \
+    uinet_pachaos_configure_loopback uinet_pachaos_poll_loopback; do
   if ! grep -qx "${symbol}" "${symlist}"; then
     printf '%s\n' "${symbol}" >>"${symlist}"
   fi

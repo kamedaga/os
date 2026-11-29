@@ -1,5 +1,6 @@
 #include "../lpr_filed_internal.h"
 #include "filed/identity.h"
+#include "open_flags.h"
 #include "session.h"
 #include "../lpr_common/boot_diagnostic.h"
 
@@ -524,10 +525,26 @@ int lpr_supervisor_set_comm(const char *path)
     lpr_memcpy(req->comm, path + base, (size_t)comm_length);
     req->comm[comm_length] = '\0';
 
-    uint64_t cmdline_length = length;
-    if (cmdline_length > sizeof(req->cmdline) - 1u)
-        cmdline_length = sizeof(req->cmdline) - 1u;
-    lpr_memcpy(req->cmdline, path, (size_t)cmdline_length);
+    uint64_t cmdline_length = 0;
+    if (path[0] != '/') {
+        /* Capture the path under the exec-time cwd. A later proc read may
+         * come from another process or after the new image changes cwd. */
+        uint64_t handle = 0;
+        if (lpr_filed_open_handle_at((uint64_t)LPR_LINUX_AT_FDCWD, path,
+                LPR_LINUX_O_PATH, 0, &handle, 0) == 0) {
+            const int64_t bytes = lpr_filed_handle_path(handle, req->cmdline,
+                sizeof(req->cmdline), 0);
+            (void)lpr_filed_close_handle(handle);
+            if (bytes > 0 && (uint64_t)bytes < sizeof(req->cmdline))
+                cmdline_length = (uint64_t)bytes;
+        }
+    }
+    if (!cmdline_length) {
+        cmdline_length = length;
+        if (cmdline_length >= sizeof(req->cmdline))
+            cmdline_length = sizeof(req->cmdline) - 1u;
+        lpr_memcpy(req->cmdline, path, (size_t)cmdline_length);
+    }
     req->cmdline[cmdline_length] = '\0';
 
     const int64_t raw_status = lpr_supervisor_call(

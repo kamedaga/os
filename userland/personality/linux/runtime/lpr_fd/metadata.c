@@ -794,6 +794,12 @@ static int64_t fs_stat(uint64_t handle, const char *path, uint64_t flags,
 }
 
 
+static void lpr_proc_stat_identity(lpr_linux_stat_t *st, uint32_t identity)
+{
+    st->st_dev = 0x70616368u;
+    st->st_ino = UINT64_C(0x7000000000000000) | identity;
+}
+
 int64_t lpr_filed_fstat_pinned(const lpr_fd_pin_t *pin, uint64_t statbuf)
 {
     if (!statbuf) return -LPR_LINUX_EFAULT;
@@ -802,7 +808,12 @@ int64_t lpr_filed_fstat_pinned(const lpr_fd_pin_t *pin, uint64_t statbuf)
     uint8_t wire[KB2_FILESYSTEM_STATX_SIZE];
     const lpr_filed_backend_t *file = pin->state;
     const int64_t status = fs_stat(file->handle, "", LPR_LINUX_AT_EMPTY_PATH, 0x7ffu, wire);
-    if (!status) lpr_write_linux_stat((void *)(uintptr_t)statbuf, wire);
+    if (!status) {
+        lpr_linux_stat_t *st = (void *)(uintptr_t)statbuf;
+        lpr_write_linux_stat(st, wire);
+        const uint32_t identity = file->reserved2 & LPR_FILED_PROC_ID_MASK;
+        if (identity) lpr_proc_stat_identity(st, identity);
+    }
     return status;
 }
 
@@ -991,6 +1002,32 @@ int64_t lpr_linux_newfstatat(uint64_t dirfd, uint64_t path_raw, uint64_t statbuf
     if (path[0] == '\0') return -LPR_LINUX_ENOENT;
     int64_t cg_status;
     if (lpr_cgroup_path(dirfd, path, LPR_CGROUP_STAT, statbuf, &cg_status)) return cg_status;
+    uint64_t source_fd = 0;
+    const char *fd_tail = 0;
+    const int fd_path = lpr_linux_proc_fd_path(path, &source_fd, &fd_tail);
+    if (fd_path && !*fd_tail) {
+        if (!(flags & LPR_LINUX_AT_SYMLINK_NOFOLLOW)) {
+            const int64_t status = lpr_linux_fstat(source_fd, statbuf, wait_not_ready);
+            return status == -LPR_LINUX_EBADF ? -LPR_LINUX_ENOENT : status;
+        }
+        lpr_fd_arrays_init();
+        lpr_fd_pin_t pin;
+        if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)source_fd, &pin))
+            return -LPR_LINUX_ENOENT;
+        lpr_linux_stat_t *st = (void *)(uintptr_t)statbuf;
+        lpr_memset(st, 0, sizeof(*st));
+        st->st_dev = 0x70616368u;
+        st->st_ino = UINT64_C(0x7100000000000000) |
+            ((uint64_t)lpr_linux_getpid() << 20) | source_fd;
+        st->st_mode = LPR_LINUX_S_IFLNK | 0700u;
+        st->st_uid = (uint32_t)lpr_linux_geteuid();
+        st->st_gid = (uint32_t)lpr_linux_getegid();
+        st->st_nlink = 1;
+        st->st_size = 64;
+        st->st_blksize = 4096;
+        lpr_fd_unpin(&pin);
+        return 0;
+    }
     uint64_t proc_pid = 0;
     int64_t proc_status = 0;
     if (lpr_linux_proc_pid_directory(path, &proc_pid, &proc_status)) {
@@ -1064,7 +1101,7 @@ int64_t lpr_linux_newfstatat(uint64_t dirfd, uint64_t path_raw, uint64_t statbuf
         (lpr_strncmp(path, "/dev", 4) == 0 && (path[4] == '/' || path[4] == '\0'));
     const int device_path = lpr_strncmp(path, "/dev", 4) == 0 &&
         (path[4] == '/' || !path[4]);
-    if (!virtual_path || device_path) {
+    if (!virtual_path || device_path || (fd_path && *fd_tail)) {
         uint64_t dir_handle = 0;
         int64_t status = lpr_dir_handle_for(dirfd, path, &dir_handle);
         if (status != 0) return status;
@@ -1151,9 +1188,13 @@ int64_t lpr_linux_statx(
     mask &= ~UINT64_C(0x40000000);
     const char *path = (const char *)(uintptr_t)path_raw;
     if (!path) return -LPR_LINUX_EFAULT;
+    const lpr_filed_backend_t *file = (flags & LPR_LINUX_AT_EMPTY_PATH) && !path[0] ?
+        lpr_filed_backend(dirfd) : 0;
     const int native_descriptor = (flags & LPR_LINUX_AT_EMPTY_PATH) && !path[0] &&
         !lpr_fd_is_filed(dirfd);
-    const int virtual_path = native_descriptor || !lpr_strcmp(path,"/sys/class/tty/tty0/active") || lpr_cgroup_active(dirfd) ||
+    const int virtual_path = native_descriptor ||
+        (file && (file->reserved2 & LPR_FILED_PROC_ID_MASK)) ||
+        !lpr_strcmp(path,"/sys/class/tty/tty0/active") || lpr_cgroup_active(dirfd) ||
         (lpr_strncmp(path, "/sys/fs/cgroup", 14) == 0 && (!path[14] || path[14] == '/')) || (lpr_strncmp(path, "/proc", 5) == 0 &&
         (path[5] == '/' || !path[5])) || (lpr_strncmp(path, "/dev", 4) == 0 &&
         (path[4] == '/' || !path[4]));
@@ -1402,37 +1443,18 @@ int64_t lpr_linux_readlink(uint64_t path, uint64_t buf, uint64_t bufsiz)
 int64_t lpr_linux_readlinkat(uint64_t dirfd, uint64_t path, uint64_t buf, uint64_t bufsiz)
 {
     if (bufsiz == 0) return -LPR_LINUX_EINVAL;
-    if (buf == 0 && bufsiz != 0) {
-        return -LPR_LINUX_EFAULT;
-    }
-    const char *path_string = (const char *)(uintptr_t)path;
-    const char *trace_path = path_string;
-    if (trace_path != 0) {
+    if (!buf || !path) return -LPR_LINUX_EFAULT;
+    if (pacha_trace_enabled(PACHA_TRACE_COMPONENT_LPR, PACHA_TRACE_CLASS_DEBUG)) {
         pacha_trace2(
             PACHA_TRACE_COMPONENT_LPR,
             PACHA_TRACE_EVENT_LPR_PROCESS,
             PACHA_TRACE_CLASS_DEBUG,
             pacha_trace_name_id("readlink_path"),
-            pacha_trace_name_id(trace_path));
+            pacha_trace_name_id((const char *)(uintptr_t)path));
     }
-    char target[LPR_LINUX_SYMLINK_MAX];
-    lpr_memset(target, 0, sizeof(target));
-    const int64_t status = lpr_linux_readlinkat_to_buffer(
-        dirfd,
-        path,
-        target,
-        sizeof(target));
-    if (status < 0) {
-        return status;
-    }
-    uint64_t copy_len = (uint64_t)status;
-    if (copy_len > bufsiz) {
-        copy_len = bufsiz;
-    }
-    if (copy_len != 0) {
-        lpr_memcpy((void *)(uintptr_t)buf, target, copy_len);
-    }
-    return (int64_t)copy_len;
+    /* Both proc links and filed return counted bytes, without a terminator. */
+    const uint64_t capacity = bufsiz < LPR_LINUX_SYMLINK_MAX ? bufsiz : LPR_LINUX_SYMLINK_MAX;
+    return lpr_linux_readlinkat_to_buffer(dirfd, path, (char *)(uintptr_t)buf, capacity);
 }
 
 uint16_t lpr_dirent_reclen(uint64_t name_len)

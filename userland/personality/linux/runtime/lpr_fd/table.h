@@ -49,6 +49,8 @@ typedef struct lpr_native_fd {
 
 /* Private backend identity; low reserved1 bits remain memfd seal state. */
 #define LPR_FILED_PROC_FD_DIRECTORY 0x80u
+/* reserved2 also carries LPR_BACKEND_TRANSFER_LEASE in bit 7. */
+#define LPR_FILED_PROC_ID_MASK 0xffffff7fu
 
 typedef struct lpr_filed_backend {
     uint8_t active;
@@ -313,6 +315,8 @@ typedef struct lpr_fd_table {
     uint32_t entry_count;
     lpr_ofd_t *ofds;
     uint32_t ofd_count;
+    /* Exclusive upper bound of slots ever occupied by an epoll OFD. */
+    uint32_t epoll_ofd_limit;
     lpr_backend_record_t *backends;
     uint32_t backend_count;
     uint32_t generation;

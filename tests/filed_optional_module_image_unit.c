@@ -32,6 +32,8 @@ static int open_transport, open_error, stat_error, vmo_error, close_error, fail_
 static unsigned opens, stats, vmos, closes, fd_closes, maps, unmaps;
 static uint64_t file_size, stat_length, vmo_length, vmo_offset;
 static size_t vmo_count;
+static unsigned reads;
+static int short_eof;
 static unsigned char payload[4096] = "probe\n";
 static const char path[] = "/run/pacha/gpu-control";
 
@@ -53,7 +55,18 @@ int filedfs_call(pacha_fd_t endpoint, kb2_fs_request_t *request,
         memset(output, 0, capacity);
         for (unsigned i = 0; i < 8; ++i)
             ((unsigned char *)output)[KB2_FILESYSTEM_STATX_SIZE_OFFSET + i] = file_size >> (i * 8);
+        ((uint8_t *)output)[KB2_FILESYSTEM_STATX_MODE_OFFSET+1]=0100000>>8;
         response->data_length = stat_length; response->result = stat_error; return 0;
+    case KB2_FILESYSTEM_OP_PREAD: {
+        ++reads;
+        assert(request->handle==123 && request->length==capacity && capacity<=256*1024);
+        size_t n=capacity<120000 ? capacity : 120000;
+        if(short_eof && reads>1) n=0;
+        for(size_t i=0;i<n;++i) ((uint8_t *)output)[i]=(uint8_t)(request->offset+i);
+        response->result=(int64_t)n;
+        response->data_length=n;
+        return 0;
+    }
     case KB2_FILESYSTEM_OP_FILE_VMO:
         ++vmos; assert(request->handle == 123 && request->length == file_size);
         assert(fds && count && *count == 1); *fds = 77; *count = vmo_count;
@@ -81,6 +94,7 @@ static void reset(void)
     open_transport = open_error = stat_error = vmo_error = close_error = fail_mapping = 0;
     logs = allocations = frees = fail_allocation = 0; diagnostic[0] = 0;
     opens = stats = vmos = closes = fd_closes = maps = unmaps = 0;
+    reads=short_eof=0;
     file_size = vmo_length = 6; stat_length = KB2_FILESYSTEM_STATX_SIZE;
     vmo_offset = 4096; vmo_count = 1;
 }
@@ -142,6 +156,14 @@ int main(void)
         filed_client_release_module_image(&out); empty(&out); assert(frees == 1);
         filed_client_release_module_image(&out); assert(frees == 1);
     }
+    reset(); file_size=300000;
+    assert(!load(0,file_size,&out) && out.size==file_size);
+    for(size_t i=0;i<out.size;++i) assert(((unsigned char *)out.data)[i]==(uint8_t)i);
+    assert(reads==3 && closes==1 && !vmos);
+    filed_client_release_module_image(&out);
+    reset(); file_size=300000;short_eof=1;
+    assert(load(0,file_size,&out)==-EIO && reads==2 && closes==1);
+    empty(&out); assert(allocations==frees);
     puts("PASS optional/required identical validation, success ownership and failure cleanup");
     puts("FILED_OPTIONAL_MODULE_IMAGE_UNIT=PASS");
     return 0;

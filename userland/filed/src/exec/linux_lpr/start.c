@@ -7,7 +7,6 @@
 #include "pacha/syscall.h"
 
 enum {
-    LPR_EXEC_LINUX_STACK_SIZE = 8u * 1024u * 1024u,
     LPR_EXEC_LINUX_STACK_INITIAL_MIN = 64u * 1024u,
     LPR_EXEC_LINUX_AUXV_WORDS = 32u,
 };
@@ -64,7 +63,7 @@ static const char *request_arg(const filed_exec_path_t *request, uint64_t index)
 
 static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path_t *request, pacha_fd_t bootstrap_fd, int start_thread, uint64_t *argv_va, uint64_t *envp_va)
 {
-    if (plan == NULL || request == NULL || plan->process_fd < 16) {
+    if (plan == NULL || request == NULL || plan->process_fd < 16 || !plan->stack_base) {
         return -22;
     }
     /* References may repeat the same string. Charge every copied occurrence,
@@ -119,30 +118,16 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
      * initialized slice into a separate mapping makes pthread_getattr_np
      * mistake that boundary for the end of the main stack. Only argv/env/
      * auxv pages are populated here; the rest remains zero-on-demand. */
-    uint64_t stack_base = 0;
-    int stack_map_status = -22;
-    for (unsigned attempt = 0; attempt < 16; ++attempt) {
-        uint64_t entropy = 0;
-        if (pacha_getrandom(&entropy, sizeof(entropy), 0) != sizeof(entropy)) {
-            stack_map_status = -5;
-            break;
-        }
-        const uint64_t reservation_base =
-            0x0000040000000000ull + (entropy & 0x000000fffffff000ull);
-        const uint64_t lazy_bytes =
-            LPR_EXEC_LINUX_STACK_SIZE - initial_bytes;
-        stack_base = reservation_base + lazy_bytes;
-        const struct pacha_process_map_batch_entry mapping = {
-            .vmo_fd = (uint64_t)(uint32_t)stack_fd,
-            .target_va = reservation_base,
-            .size = LPR_EXEC_LINUX_STACK_SIZE,
-            .prot = PACHA_PROT_READ | PACHA_PROT_WRITE,
-            .vmo_offset = 0,
-            .flags = PACHA_PROCESS_MAP_PRIVATE,
-        };
-        stack_map_status = pacha_process_map_batch(plan->process_fd, &mapping, 1);
-        if (stack_map_status != -22) break;
-    }
+    const uint64_t stack_base = plan->stack_base + LPR_EXEC_LINUX_STACK_SIZE - initial_bytes;
+    const struct pacha_process_map_batch_entry mapping = {
+        .vmo_fd = (uint64_t)(uint32_t)stack_fd,
+        .target_va = plan->stack_base,
+        .size = LPR_EXEC_LINUX_STACK_SIZE,
+        .prot = PACHA_PROT_READ | PACHA_PROT_WRITE,
+        .vmo_offset = 0,
+        .flags = PACHA_PROCESS_MAP_PRIVATE,
+    };
+    const int stack_map_status = pacha_process_map_batch(plan->process_fd, &mapping, 1);
     lpr_exec_metric("start_stack_map_child", stage_start, lpr_exec_now_ns());
     lpr_exec_metric_cycles("start_stack_map_child", stage_start_cycles, lpr_exec_now_cycles());
     if (stack_map_status != 0) {

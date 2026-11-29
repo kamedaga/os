@@ -17,7 +17,7 @@ enum { pager_bucket_count = 8192, pager_base_window = 64 * 1024 };
 struct filed_pager_record {
     struct filed_pager_record *next;
     uint64_t key, generation, owner_handle, client, credential;
-    uint64_t file_offset, mapped_length, rx_length, last_window_end;
+    uint64_t file_offset, mapped_length, rx_length, last_window_end, furthest_window_end;
     int rx;
     uint32_t next_window, window_counts[4];
     uint64_t faults, pread_bytes;
@@ -359,8 +359,10 @@ static int pager_fill(struct filed_pager *pager,struct filed_pager_record *recor
     const struct pacha_pager_event *event)
 {
     filed_runtime_t *rt=pager->runtime;
+    /* Use disjoint clusters for scattered faults. Extend a sequential run
+     * only beyond all earlier supplies, where its read-ahead cannot overlap. */
     const uint64_t base=event->page_offset & ~(uint64_t)(pager_base_window-1);
-    if (event->page_offset>=record->mapped_length || base>=record->mapped_length) {
+    if (event->page_offset>=record->mapped_length) {
         fprintf(stderr,"[filed-pager] mapped EOF key=%llu event=%llu mapped=%llu\n",
             (unsigned long long)record->key,
             (unsigned long long)event->page_offset,
@@ -368,7 +370,8 @@ static int pager_fill(struct filed_pager *pager,struct filed_pager_record *recor
         return pager_fail(pager,event,PACHA_PAGER_FAIL_EOF_OR_TRUNCATE);
     }
     unsigned window=record->next_window ? record->next_window : pager_base_window;
-    if (base!=record->last_window_end) window=pager_base_window;
+    if (base!=record->last_window_end || base<record->furthest_window_end)
+        window=pager_base_window;
     if (window>record->mapped_length-base) window=(unsigned)(record->mapped_length-base);
     window&=~4095u;
     if (!window) return pager_fail(pager,event,PACHA_PAGER_FAIL_EOF_OR_TRUNCATE);
@@ -457,6 +460,8 @@ static int pager_fill(struct filed_pager *pager,struct filed_pager_record *recor
             ++record->window_counts[supply.length<=65536 ? 0 :
                 supply.length<=131072 ? 1 : supply.length<=262144 ? 2 : 3];
             record->last_window_end=supply.target_offset+supply.length;
+            if (record->last_window_end>record->furthest_window_end)
+                record->furthest_window_end=record->last_window_end;
             record->next_window=supply.length==4096 ? pager_base_window :
                 window<512*1024 ? window*2 : window;
             if (record->next_window>512*1024) record->next_window=512*1024;

@@ -148,6 +148,19 @@ static lpr_drm_mapping_lease_t
 static lpr_drm_mapping_fragment_t
     lpr_drm_mapping_fragments[LPR_DRM_MAPPING_FRAGMENT_CAPACITY];
 
+/* One past the last possibly occupied fragment, under mapping_lock. */
+static uint32_t lpr_drm_fragment_end;
+
+static uint32_t lpr_drm_free_fragment(void)
+{
+    for (uint32_t i = 0; i < lpr_drm_fragment_end; ++i)
+        if (!lpr_drm_mapping_fragments[i].lease)
+            return i;
+    if (lpr_drm_fragment_end == LPR_DRM_MAPPING_FRAGMENT_CAPACITY)
+        return LPR_DRM_MAPPING_FRAGMENT_CAPACITY;
+    return lpr_drm_fragment_end++;
+}
+
 static uint64_t lpr_drm_page_span(uint64_t length)
 {
     return length && length <= UINT64_MAX - 4095u ?
@@ -168,7 +181,7 @@ static void lpr_drm_mapping_make_conservative(uint32_t lease_index)
     lpr_drm_mapping_lease_t *lease = &lpr_drm_mapping_leases[lease_index];
     lease->conservative = 1;
     lease->fragments = 0;
-    for (uint32_t i = 0; i < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++i) {
+    for (uint32_t i = 0; i < lpr_drm_fragment_end; ++i) {
         if (lpr_drm_mapping_fragments[i].lease == lease_index + 1u)
             lpr_memset(&lpr_drm_mapping_fragments[i], 0,
                 sizeof(lpr_drm_mapping_fragments[i]));
@@ -178,7 +191,7 @@ static void lpr_drm_mapping_make_conservative(uint32_t lease_index)
 static void lpr_drm_mapping_drop_locked(uint64_t address, uint64_t length)
 {
     const uint64_t end = address + length;
-    for (uint32_t i = 0; i < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++i) {
+    for (uint32_t i = 0; i < lpr_drm_fragment_end; ++i) {
         lpr_drm_mapping_fragment_t *fragment = &lpr_drm_mapping_fragments[i];
         if (!fragment->lease || !lpr_drm_ranges_overlap(
                 fragment->address, fragment->length, address, length))
@@ -188,19 +201,18 @@ static void lpr_drm_mapping_drop_locked(uint64_t address, uint64_t length)
         const uint64_t fragment_end = fragment->address + fragment->length;
         if (address <= fragment->address && end >= fragment_end) {
             lpr_memset(fragment, 0, sizeof(*fragment));
-            --lease->fragments;
+            if (--lease->fragments == 0) {
+                (void)lpr_pacha_syscall1(
+                    PACHAOS_SYSCALL_FD_CLOSE, (uint64_t)(uint32_t)lease->fd);
+                lpr_memset(lease, 0, sizeof(*lease));
+            }
         } else if (address <= fragment->address) {
             fragment->address = end;
             fragment->length = fragment_end - end;
         } else if (end >= fragment_end) {
             fragment->length = address - fragment->address;
         } else {
-            uint32_t spare = LPR_DRM_MAPPING_FRAGMENT_CAPACITY;
-            for (uint32_t j = 0; j < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++j)
-                if (!lpr_drm_mapping_fragments[j].lease) {
-                    spare = j;
-                    break;
-                }
+            uint32_t spare = lpr_drm_free_fragment();
             if (spare == LPR_DRM_MAPPING_FRAGMENT_CAPACITY) {
                 lpr_drm_mapping_make_conservative(lease_index);
                 continue;
@@ -215,14 +227,9 @@ static void lpr_drm_mapping_drop_locked(uint64_t address, uint64_t length)
             ++lease->fragments;
         }
     }
-    for (uint32_t i = 0; i < LPR_DRM_MAPPING_LEASE_CAPACITY; ++i) {
-        lpr_drm_mapping_lease_t *lease = &lpr_drm_mapping_leases[i];
-        if (lease->fd >= 16 && !lease->fragments && !lease->conservative) {
-            (void)lpr_pacha_syscall1(
-                PACHAOS_SYSCALL_FD_CLOSE, (uint64_t)(uint32_t)lease->fd);
-            lpr_memset(lease, 0, sizeof(*lease));
-        }
-    }
+    while (lpr_drm_fragment_end &&
+           !lpr_drm_mapping_fragments[lpr_drm_fragment_end - 1].lease)
+        --lpr_drm_fragment_end;
 }
 
 void lpr_drm_mapping_unmapped(uint64_t address, uint64_t length)
@@ -246,7 +253,7 @@ static void lpr_drm_mapping_remapped_locked(
         new_address > UINT64_MAX - new_length)
         return;
     uint32_t source = LPR_DRM_MAPPING_FRAGMENT_CAPACITY;
-    for (uint32_t i = 0; i < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++i) {
+    for (uint32_t i = 0; i < lpr_drm_fragment_end; ++i) {
         if (lpr_drm_mapping_fragments[i].lease &&
             lpr_drm_mapping_fragments[i].address == old_address &&
             lpr_drm_mapping_fragments[i].length == old_length) {
@@ -269,7 +276,7 @@ static void lpr_drm_mapping_remapped_locked(
                 .address = new_address, .length = new_length, .lease = lease_id};
         }
     } else {
-        for (uint32_t i = 0; i < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++i) {
+        for (uint32_t i = 0; i < lpr_drm_fragment_end; ++i) {
             if (lpr_drm_mapping_fragments[i].lease &&
                 lpr_drm_ranges_overlap(lpr_drm_mapping_fragments[i].address,
                     lpr_drm_mapping_fragments[i].length,
@@ -403,12 +410,7 @@ static int64_t lpr_drm_map_received(
         address, length, prot, flags, offset);
     if (mapped >= 4096) {
         lpr_drm_mapping_drop_locked((uint64_t)mapped, span);
-        uint32_t fragment_index = LPR_DRM_MAPPING_FRAGMENT_CAPACITY;
-        for (uint32_t i = 0; i < LPR_DRM_MAPPING_FRAGMENT_CAPACITY; ++i)
-            if (!lpr_drm_mapping_fragments[i].lease) {
-                fragment_index = i;
-                break;
-            }
+        uint32_t fragment_index = lpr_drm_free_fragment();
         lpr_drm_mapping_leases[lease_index] =
             (lpr_drm_mapping_lease_t){
                 .fd = lease_fd,

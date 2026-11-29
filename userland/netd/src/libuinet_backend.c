@@ -43,6 +43,8 @@ static int netd_libuinet_errno_to_linux(int error)
     case UINET_EAGAIN: return 11;
     case UINET_EINPROGRESS: return 115;
     case UINET_EALREADY: return 114;
+    case UINET_EADDRINUSE: return EADDRINUSE;
+    case UINET_EADDRNOTAVAIL: return EADDRNOTAVAIL;
     case UINET_ENETUNREACH: return 101;
     case UINET_EISCONN: return 106;
     case UINET_ETIMEDOUT: return 110;
@@ -2528,6 +2530,11 @@ int netd_libuinet_start(struct netd_runtime *runtime)
         return 7;
     }
 
+    status = uinet_pachaos_configure_loopback(uinet_instance_default());
+    if (status != 0)
+        fprintf(stderr, "[netd] IPv4 loopback setup failed status=%d\n",
+            netd_libuinet_errno_to_linux(status));
+
     status = netd_libuinet_create_interface();
     if (status != 0) {
         fprintf(stderr, "[netd] libuinet pachaos ifcreate failed status=%d\n", status);
@@ -2734,6 +2741,8 @@ void netd_libuinet_poll(void)
     if (g_libuinet_state == NETD_LIBUINET_READY) {
         (void)netd_libuinet_sts_dispatch();
         uinet_instance_sts_events_process(uinet_instance_default());
+        if (uinet_pachaos_poll_loopback() != 0)
+            netd_libuinet_notify_sockets();
         if (g_ipv4_admitted) {
             netd_libuinet_poll_udp_echo();
             netd_libuinet_poll_tcp_echo();

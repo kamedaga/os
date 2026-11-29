@@ -487,30 +487,9 @@ int64_t lpr_filed_device_open_route(uint32_t service, const uint8_t *statx, uint
 
 int lpr_linux_proc_self_fd_number(const char *path, uint64_t *out_fd)
 {
-    static const char prefix[] = "/proc/self/fd/";
     if (path == 0 || out_fd == 0) return 0;
-    for (size_t i = 0; i + 1u < sizeof(prefix); i += 1u) {
-        if (path[i] != prefix[i]) {
-            return 0;
-        }
-    }
-    const char *digits = path + sizeof(prefix) - 1u;
-    if (*digits < '0' || *digits > '9') {
-        return 0;
-    }
-    uint64_t source_fd = 0;
-    for (const char *cursor = digits; *cursor != '\0'; cursor += 1) {
-        if (*cursor < '0' || *cursor > '9') {
-            return 0;
-        }
-        const uint64_t digit = (uint64_t)(*cursor - '0');
-        if (source_fd > (LPR_LINUX_FD_MAX - digit) / 10u) {
-            return 0;
-        }
-        source_fd = source_fd * 10u + digit;
-    }
-    *out_fd = source_fd;
-    return 1;
+    const char *tail = 0;
+    return lpr_linux_proc_fd_path(path, out_fd, &tail) && !*tail;
 }
 
 static int64_t lpr_linux_proc_self_fd_open(const char *path, uint64_t flags)
@@ -520,6 +499,8 @@ static int64_t lpr_linux_proc_self_fd_open(const char *path, uint64_t flags)
         LPR_LINUX_O_APPEND |
         LPR_LINUX_O_NONBLOCK |
         LPR_LINUX_O_LARGEFILE |
+        LPR_LINUX_O_DIRECTORY |
+        LPR_LINUX_O_PATH |
         LPR_LINUX_O_CLOEXEC;
     if (path == 0) {
         return -LPR_LINUX_EFAULT;
@@ -528,34 +509,40 @@ static int64_t lpr_linux_proc_self_fd_open(const char *path, uint64_t flags)
     if (!lpr_linux_proc_self_fd_number(path, &source_fd)) {
         return -LPR_LINUX_ENOENT;
     }
+    if (flags & LPR_LINUX_O_NOFOLLOW)
+        return (flags & LPR_LINUX_O_DIRECTORY) ? -LPR_LINUX_ENOTDIR : -LPR_LINUX_ELOOP;
     if ((flags & ~known_flags) != 0 ||
         (flags & LPR_LINUX_O_ACCMODE) == LPR_LINUX_O_ACCMODE)
     {
         return -LPR_LINUX_EINVAL;
     }
-    if (!lpr_fd_is_filed(source_fd)) {
-        return -LPR_LINUX_ENOENT;
-    }
-
-    const int64_t binding_status = lpr_filed_endpoint_ready();
+    const int64_t binding_status = lpr_filed_fd_binding(source_fd);
     if (binding_status) return binding_status;
-
-    const lpr_filed_backend_t *source = lpr_filed_backend(source_fd);
-    const uint64_t access = flags & LPR_LINUX_O_ACCMODE;
-    if (lpr_memfd_write_is_sealed(source->reserved1) &&
-        access != LPR_LINUX_O_RDONLY)
-    {
-        return -LPR_LINUX_EPERM;
-    }
-
+    lpr_fd_pin_t pin;
+    lpr_fd_arrays_init();
+    if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)source_fd, &pin))
+        return -LPR_LINUX_ENOENT;
+    int64_t status = -LPR_LINUX_ENOENT;
     uint64_t handle = 0;
-    const uint64_t filed_flags =
-        (flags & LPR_LINUX_O_CLOEXEC) != 0 ? FILED_FD_CLOEXEC : 0;
-    const int64_t status = lpr_filed_dup_handle(
-        source->handle, filed_flags, &handle);
-    if (status != 0) {
-        return status;
+    uint8_t backend_flags = 0;
+    uint16_t mode = 0;
+    uint32_t identity = 0;
+    if (pin.ops_id == LPR_FD_OPS_FILED) {
+        const lpr_filed_backend_t *source = pin.state;
+        backend_flags = source->reserved1;
+        mode = source->mode;
+        identity = source->reserved2 & LPR_FILED_PROC_ID_MASK;
+        if ((flags & LPR_LINUX_O_DIRECTORY) && (mode & LPR_LINUX_S_IFMT) != LPR_LINUX_S_IFDIR)
+            status = -LPR_LINUX_ENOTDIR;
+        else if (lpr_memfd_write_is_sealed(backend_flags) &&
+            (flags & LPR_LINUX_O_ACCMODE) != LPR_LINUX_O_RDONLY)
+            status = -LPR_LINUX_EPERM;
+        else
+            status = lpr_filed_dup_handle(source->handle,
+                flags & LPR_LINUX_O_CLOEXEC ? FILED_FD_CLOEXEC : 0, &handle);
     }
+    lpr_fd_unpin(&pin);
+    if (status) return status;
     const int fd = lpr_fd_alloc(handle, flags);
     if (fd < 0) {
         (void)lpr_filed_close_handle(handle);
@@ -566,8 +553,9 @@ static int64_t lpr_linux_proc_self_fd_open(const char *path, uint64_t flags)
         (void)lpr_linux_close((uint64_t)(uint32_t)fd);
         return -LPR_LINUX_EIO;
     }
-    reopened->reserved1 = source->reserved1;
-    reopened->mode = source->mode;
+    reopened->reserved1 = backend_flags;
+    reopened->reserved2 |= identity;
+    reopened->mode = mode;
     return fd;
 }
 
@@ -737,18 +725,25 @@ int64_t lpr_linux_readlinkat_to_buffer(uint64_t dirfd, uint64_t path_raw, char *
     int64_t proc_status = 0;
     if (lpr_linux_proc_readlink(path, target, capacity, &proc_status))
         return proc_status;
-    uint64_t proc_pid = 0;
-    if (lpr_linux_proc_pid_directory(path, &proc_pid, &proc_status))
-        return proc_status ? proc_status : -LPR_LINUX_EINVAL;
+    if (lpr_linux_proc_nonlink(path, &proc_status))
+        return proc_status;
     uint64_t source_fd = 0;
     if (lpr_linux_proc_self_fd_number(path, &source_fd)) {
         const int64_t binding_status = lpr_filed_fd_binding(source_fd);
         if (binding_status) return binding_status;
-        const lpr_filed_backend_t *source = lpr_filed_backend(source_fd);
-        if (source == 0) {
+        lpr_fd_pin_t pin;
+        lpr_fd_arrays_init();
+        if (lpr_fd_table_pin(&lpr_control_fd_table, (uint32_t)source_fd, &pin))
             return -LPR_LINUX_ENOENT;
+        int64_t result = -LPR_LINUX_ENOENT;
+        if (pin.ops_id == LPR_FD_OPS_FILED) {
+            const lpr_filed_backend_t *source = pin.state;
+            const uint32_t identity = source->reserved2 & LPR_FILED_PROC_ID_MASK;
+            result = identity ? lpr_linux_proc_identity_path(identity, target, capacity) :
+                lpr_filed_handle_path(source->handle, target, capacity, 0);
         }
-        return lpr_filed_handle_path(source->handle, target, capacity, 0);
+        lpr_fd_unpin(&pin);
+        return result;
     }
     uint64_t dir_handle;
     const int64_t status = lpr_dir_handle_for(dirfd, path, &dir_handle);

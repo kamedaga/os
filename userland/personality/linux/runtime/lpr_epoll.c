@@ -1004,7 +1004,7 @@ void lpr_epoll_note_fd_state(
         if (target_ofd_index < lpr_control_fd_table.ofd_count) {
             lpr_ofd_t *target = &lpr_control_fd_table.ofds[target_ofd_index];
             target_generation = target->generation;
-            for (uint32_t i = 0; i < lpr_control_fd_table.ofd_count; ++i) {
+            for (uint32_t i = 0; i < lpr_control_fd_table.epoll_ofd_limit; ++i) {
                 lpr_epoll_instance_t *instance = lpr_epoll_instance_for_object(
                     &lpr_control_fd_table.ofds[i]);
                 if (instance == 0) continue;
@@ -1061,7 +1061,7 @@ void lpr_epoll_note_fd_state(
         lpr_fd_table_unlock(&lpr_control_fd_table);
         return;
     }
-    for (uint32_t i = 0; i < lpr_control_fd_table.ofd_count; ++i) {
+    for (uint32_t i = 0; i < lpr_control_fd_table.epoll_ofd_limit; ++i) {
         lpr_ofd_t *object = &lpr_control_fd_table.ofds[i];
         lpr_epoll_instance_t *instance =
             lpr_epoll_instance_for_object(object);
@@ -1172,7 +1172,7 @@ void lpr_epoll_before_close(uint64_t fd_raw)
         return;
     }
     if (closing->refcount == 1) {
-        for (uint32_t i = 0; i < lpr_control_fd_table.ofd_count; i++) {
+        for (uint32_t i = 0; i < lpr_control_fd_table.epoll_ofd_limit; i++) {
             lpr_ofd_t *object = &lpr_control_fd_table.ofds[i];
             lpr_epoll_instance_t *instance = lpr_epoll_instance_for_object(object);
             if (instance == 0) {
