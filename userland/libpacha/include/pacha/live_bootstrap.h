@@ -1,15 +1,16 @@
 #pragma once
 
 #include <stdint.h>
+#include <pacha/abi.h>
 
 /* Private handoff from seed0boot to seed0root for the RAM-only session.
  * It names existing capabilities; the framebuffer address is descriptive,
  * never an authority to map arbitrary physical memory. */
 enum {
     PACHA_LIVE_ROOT_BOOTSTRAP_MAGIC = 0x3154524f4f524d52ull,
-    PACHA_LIVE_POWER_REQUEST_MAGIC = 0x5257515041434841ull,
-    PACHA_LIVE_POWER_OFF = 1,
-    PACHA_LIVE_POWER_REBOOT = 2,
+    /* word1 is PACHA_SYSTEM_*. Set-realtime carries seconds and nanos in
+     * word2 and word3, and replies with the native status in word1. */
+    PACHA_LIVE_SYSTEM_REQUEST_MAGIC = 0x5257515041434841ull,
 };
 
 typedef struct pacha_live_root_bootstrap {

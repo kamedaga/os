@@ -1116,6 +1116,8 @@ test "futex block profile records the leave boundary before a nonreturning park"
 // pins the resident writable RAM backing through the scheduler's T-owned CAS
 // and ownership publication. No borrowed VMA survives this scope or a park.
 fn futexPiAttempt(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, frame: *TrapFrame, operation: runtime_abi.FutexPiOperation) scheduler.FutexPiAttempt {
+    const tid_swap = runtime_abi.FutexPiTidSwap.fromOptions(frame.r10) orelse
+        return .{ .done = .invalid };
     futex_waiters_lock.lock();
     defer futex_waiters_lock.unlock();
     if (!lockFutexUserAddressSpace(h, proc)) return .{ .done = .bad_memory };
@@ -1135,18 +1137,19 @@ fn futexPiAttempt(h: anytype, state: *kernel.KernelState, proc: kernel.Principal
     }
     const observed = readUserU32UnderFutexAndAddressSpaceLocks(h, proc, va) orelse return .{ .done = .bad_memory };
     const cas = h.resident_cmpxchg_user_u32_with_address_space_locked orelse return .{ .done = .unsupported };
-    return scheduler.futexPiOperation(proc, .{
+    return scheduler.futexPiOperationWithTidSwap(proc, .{
         .principal = @intFromEnum(proc),
         .address = va,
         .backing_index = vma.vmo.index,
         .backing_generation = vma.vmo.generation,
         .backing_offset = vma.vmo_offset + (va - vma.start_va),
-    }, operation, observed, cas);
+    }, operation, observed, cas, tid_swap);
 }
 
 fn futexPi(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId, frame: *TrapFrame) u64 {
     const operation = std.enums.fromInt(runtime_abi.FutexPiOperation, frame.rsi) orelse return @intFromEnum(runtime_abi.FutexPiResult.invalid);
-    if (frame.rdi == 0 or (frame.rdi & 3) != 0 or (frame.r10 & ~runtime_abi.futex_pi_private_key) != 0)
+    if (frame.rdi == 0 or (frame.rdi & 3) != 0 or
+        runtime_abi.FutexPiTidSwap.fromOptions(frame.r10) == null)
         return @intFromEnum(runtime_abi.FutexPiResult.invalid);
     const deadline = scheduler.waitDeadlineFromPiMs(frame.rdx);
     while (true) {
@@ -2705,14 +2708,20 @@ pub fn dispatch(h: anytype, state: *kernel.KernelState, proc: kernel.PrincipalId
             frame.r10,
         ),
         sc.syscall_getrandom => getRandom(h, state, proc, frame),
-        sc.syscall_power_control => blk: {
-            // The boot owner is the sole receiver of authenticated shutdown
-            // requests. Linux guests and ordinary native processes cannot
-            // issue platform power transitions directly.
+        sc.syscall_system_control => blk: {
+            // The boot owner is the sole receiver of authenticated platform
+            // administration requests. Linux guests cannot bypass that broker.
             if (!state.isBootstrapOwner(proc)) break :blk sc.syscall_err_invalid;
+            if (frame.rdi == runtime_abi.system_set_realtime) {
+                realtime_clock.setRealtime(frame.rsi, frame.rdx) catch |err| break :blk switch (err) {
+                    error.Invalid => sc.syscall_err_invalid,
+                    error.Unavailable => sc.syscall_err_not_ready,
+                };
+                break :blk sc.syscall_ok;
+            }
             const action: acpi_power.Action = switch (frame.rdi) {
-                1 => .poweroff,
-                2 => .reboot,
+                runtime_abi.system_poweroff => .poweroff,
+                runtime_abi.system_reboot => .reboot,
                 else => break :blk sc.syscall_err_invalid,
             };
             break :blk if (acpi_power.execute(action)) sc.syscall_ok else sc.syscall_err_not_ready;

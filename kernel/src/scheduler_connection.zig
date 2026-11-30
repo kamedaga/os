@@ -5330,6 +5330,7 @@ pub const PiKey = @import("futex_pi_state.zig").Key;
 pub const PiResult = @import("kernel_abi_root").runtime_abi.FutexPiResult;
 pub const PiOperation = @import("kernel_abi_root").runtime_abi.FutexPiOperation;
 pub const PiCas = *const fn (kernel.PrincipalId, u64, u32, u32) ?u32;
+const PiTidSwap = @import("kernel_abi_root").runtime_abi.FutexPiTidSwap;
 pub const FutexPiAttempt = union(enum) {
     done: PiResult,
     wait: struct { token: u64, generation: u32 },
@@ -5340,6 +5341,7 @@ const pi_state = @import("futex_pi_state.zig");
 const pi_slots = @import("memory/slot_table.zig");
 const PiRecord = struct {
     mutex: pi_state.Mutex = .{ .key = .{ .principal = 0, .address = 0 } },
+    tid_swap: PiTidSwap = .{},
 };
 var pi_records: pi_slots.SlotTable(PiRecord) = .{};
 var pi_manager: pi_state.Manager = .{};
@@ -5422,6 +5424,10 @@ fn piAdmissionResult(err: pi_state.AdmissionError) PiResult {
 /// commit, and completion claim. The callback must not fault/allocate/relock AS.
 /// No record or Thread pointer escapes this call; only scalar wait identity.
 pub fn futexPiOperation(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, observed: u32, cas: PiCas) FutexPiAttempt {
+    return futexPiOperationWithTidSwap(proc, key, op, observed, cas, .{});
+}
+
+pub fn futexPiOperationWithTidSwap(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, observed: u32, cas: PiCas, tid_swap: PiTidSwap) FutexPiAttempt {
     const pi_abi = @import("kernel_abi_root").runtime_abi;
     scheduler_state.thread_table.lock();
     defer scheduler_state.thread_table.unlock();
@@ -5430,11 +5436,18 @@ pub fn futexPiOperation(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, o
         ctx.active_wait_token != 0 or ctx.wait_completion_claimed or
         key.principal != @intFromEnum(proc) or key.address == 0 or (key.address & 3) != 0)
         return .{ .done = .invalid };
-    const tid = std.math.cast(u32, @as(u64, ctx.id) + 1) orelse return .{ .done = .invalid };
-    if (tid > pi_abi.futex_pi_owner_mask) return .{ .done = .invalid };
+    const native_tid = std.math.cast(u32, @as(u64, ctx.id) + 1) orelse return .{ .done = .invalid };
+    if (native_tid > pi_abi.futex_pi_owner_mask) return .{ .done = .invalid };
+    const tid = tid_swap.translate(native_tid);
     if (observed & pi_abi.futex_pi_recovery != 0) return .{ .done = .unsupported };
     const owner_tid = observed & pi_abi.futex_pi_owner_mask;
     const existing = pi_manager.find(key);
+    if (existing) |mutex| {
+        const record: *const PiRecord = @fieldParentPtr("mutex", mutex);
+        // A queued waiter must decode the same owner word as the unlocking
+        // thread. Changing the TID namespace cannot reinterpret that queue.
+        if (!std.meta.eql(record.tid_swap, tid_swap)) return .{ .done = .invalid };
+    }
     // A changed mapping key must not orphan the old address-bound queue.
     if (existing == null and pi_manager.findAddress(key.principal, key.address) != null)
         return .{ .done = .invalid };
@@ -5453,7 +5466,7 @@ pub fn futexPiOperation(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, o
             !next_ctx.wait_mailbox or next_ctx.wait_completion_claimed) return .{ .done = .invalid };
         const next_tid = std.math.cast(u32, @as(u64, head.identity.index) + 1) orelse return .{ .done = .invalid };
         if (next_tid > pi_abi.futex_pi_owner_mask) return .{ .done = .invalid };
-        const desired = next_tid | (if (head.queue_next != null) pi_abi.futex_pi_waiters else @as(u32, 0));
+        const desired = tid_swap.translate(next_tid) | (if (head.queue_next != null) pi_abi.futex_pi_waiters else @as(u32, 0));
         const previous = cas(proc, key.address, observed, desired) orelse return .{ .done = .bad_memory };
         if (previous != observed) return .retry;
         const handoff = pi_manager.handoff(mutex);
@@ -5467,7 +5480,8 @@ pub fn futexPiOperation(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, o
         return if (previous == observed) .{ .done = .acquired } else .retry;
     }
     if (owner_tid == tid) return .{ .done = .deadlock };
-    const owner_ctx = threadContextLocked(owner_tid - 1) orelse return .{ .done = .owner_missing };
+    const owner_ctx = threadContextLocked(tid_swap.translate(owner_tid) - 1) orelse
+        return .{ .done = .owner_missing };
     if (!owner_ctx.allocated or owner_ctx.owner_process != proc) return .{ .done = .owner_missing };
     const owner = piThreadLocked(owner_ctx);
     if (existing) |mutex| if (mutex.owner != owner or mutex.owner_generation != owner_ctx.generation)
@@ -5479,6 +5493,7 @@ pub fn futexPiOperation(proc: kernel.PrincipalId, key: PiKey, op: PiOperation, o
     const mutex = existing orelse blk: {
         const allocation = pi_records.allocatePrepared() catch return .need_storage;
         allocation.value.* = .{};
+        allocation.value.tid_swap = tid_swap;
         allocation.value.mutex.key = key;
         break :blk &allocation.value.mutex;
     };

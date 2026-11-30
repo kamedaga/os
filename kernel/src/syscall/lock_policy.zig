@@ -46,7 +46,7 @@ test "runtime scalar identity scheduler handoff and futex need no K retirement" 
         runtime_abi.syscall_futex_wake, runtime_abi.syscall_futex_wake_wait,
         runtime_abi.syscall_futex_requeue, runtime_abi.syscall_futex_wake_op }) |nr|
         try std.testing.expect(!needsKernelStateLock(nr, 0));
-    for ([_]u64{ runtime_abi.syscall_system_info, runtime_abi.syscall_clock_read, runtime_abi.syscall_clock_gettime, runtime_abi.syscall_clock_page_open, runtime_abi.syscall_futex_pi, runtime_abi.syscall_getrandom, runtime_abi.syscall_power_control }) |nr|
+    for ([_]u64{ runtime_abi.syscall_system_info, runtime_abi.syscall_clock_read, runtime_abi.syscall_clock_gettime, runtime_abi.syscall_clock_page_open, runtime_abi.syscall_futex_pi, runtime_abi.syscall_getrandom, runtime_abi.syscall_system_control }) |nr|
         try std.testing.expect(needsKernelStateLock(nr, 0));
 }
 

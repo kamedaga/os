@@ -19,7 +19,7 @@ add_custom_command(
   COMMAND
     ${CMAKE_COMMAND} -E env
       "PACHAOS_MUSL_APP_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/src/main.c"
-      "PACHAOS_MUSL_EXTRA_SOURCES=${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.c ${REPO_ROOT}/userland/libaccount/src/account.c ${REPO_ROOT}/userland/unixd/src/client.c ${REPO_ROOT}/userland/unixd/src/client_wire.c ${REPO_ROOT}/userland/libipc/src/ipc.c ${REPO_ROOT}/userland/libipc/src/status.c ${REPO_ROOT}/userland/libpacha/src/syscall.c ${REPO_ROOT}/userland/libpacha/src/trace.c ${REPO_ROOT}/userland/libfiled_client/src/client.c ${REPO_ROOT}/kobox2/protocol/src/filesystem.c"
+      "PACHAOS_MUSL_EXTRA_SOURCES=${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.c ${CMAKE_CURRENT_SOURCE_DIR}/src/sysv_shm.c ${REPO_ROOT}/userland/libaccount/src/account.c ${REPO_ROOT}/userland/unixd/src/client.c ${REPO_ROOT}/userland/unixd/src/client_wire.c ${REPO_ROOT}/userland/libipc/src/ipc.c ${REPO_ROOT}/userland/libipc/src/status.c ${REPO_ROOT}/userland/libpacha/src/syscall.c ${REPO_ROOT}/userland/libpacha/src/trace.c ${REPO_ROOT}/userland/libfiled_client/src/client.c ${REPO_ROOT}/kobox2/protocol/src/filesystem.c"
       "PACHAOS_MUSL_EXTRA_INCLUDE_DIRS=${CMAKE_CURRENT_SOURCE_DIR}/include ${REPO_ROOT}/userland/libaccount/include ${REPO_ROOT}/userland/unixd/include ${REPO_ROOT}/userland/filed/include ${REPO_ROOT}/userland/libipc/include ${REPO_ROOT}/userland/libpacha/include ${REPO_ROOT}/userland/libfiled_client/include ${REPO_ROOT}/kobox2/protocol/include ${REPO_ROOT}/kobox2/protocol/generated/include"
       "PACHAOS_MUSL_EXTRA_CFLAGS=${LPRS_TEST_CFLAGS}"
       bash "${REPO_ROOT}/musl/pachaos/build/build-app-dynamic.sh" "${LPR_SUPERVISOR_ELF}"
@@ -33,6 +33,8 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/accounts.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sysv_shm.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/sysv_shm.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/credentials.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/cgroup.h"
     "${REPO_ROOT}/userland/libaccount/src/account.c"

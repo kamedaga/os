@@ -586,7 +586,9 @@ int64_t lpr_linux_fcntl(uint64_t fd, uint64_t cmd, uint64_t arg)
             return -LPR_LINUX_EINVAL;
         }
     }
-    if (lpr_linux_eventfd_active(fd) || lpr_linux_inotify_active(fd) ||
+    const lpr_event_backend_t *event = lpr_event_backend(fd);
+    if ((event && event->subtype == LPR_EVENT_BACKEND_PIDFD) ||
+        lpr_linux_eventfd_active(fd) || lpr_linux_inotify_active(fd) ||
         lpr_linux_timerfd_active(fd) ||
         lpr_linux_signalfd_active(fd)) {
         switch (cmd) {

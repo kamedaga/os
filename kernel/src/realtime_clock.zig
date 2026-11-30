@@ -114,6 +114,9 @@ pub fn initCpuStorage(count: usize) !void {
 }
 var pv_enabled: bool = false;
 var highres_realtime_offset_ns: u64 = 0;
+var rtc_config: rtc.Config = .{};
+const realtime_offset_unset = std.math.minInt(i64);
+var realtime_offset_ns: i64 = realtime_offset_unset;
 
 const runtime_abi = @import("kernel_abi_root").runtime_abi;
 
@@ -308,7 +311,9 @@ pub fn kernelStaticStorageEndAddr() usize {
     end = @max(end, @intFromPtr(&pv_monotonic) + @sizeOf(PvMonotonic));
     end = @max(end, @intFromPtr(&clock_page) + @sizeOf(ClockPage));
     end = @max(end, @intFromPtr(&pv_enabled) + @sizeOf(bool));
-    return @max(end, @intFromPtr(&highres_realtime_offset_ns) + @sizeOf(u64));
+    end = @max(end, @intFromPtr(&highres_realtime_offset_ns) + @sizeOf(u64));
+    end = @max(end, @intFromPtr(&rtc_config) + @sizeOf(rtc.Config));
+    return @max(end, @intFromPtr(&realtime_offset_ns) + @sizeOf(i64));
 }
 
 // All CPU cache snapshots are complete, APs are parked, and no user has
@@ -318,6 +323,8 @@ pub fn prepareHighResolution(rsdp: u64, mmio_allowed: *const fn (u64, u64) bool)
     tsc.assertIrqsOff();
     if (reference_prepared or initialization_started or @import("smp.zig").currentCpuSlot() != 0)
         @panic("clock reference preparation order");
+    if (@import("acpi_tables.zig").find(rsdp, "FACP", 109)) |fadt|
+        rtc_config = rtc.configFromFadt(fadt);
     reference_prepared = true;
     reference_ready = hpet.initialize(rsdp, mmio_allowed);
     if (reference_ready) tsc.captureReference();
@@ -563,7 +570,32 @@ pub fn monotonicSourceReady() bool {
 }
 
 pub fn realtimeNs() ?u64 {
+    const offset = @atomicLoad(i64, &realtime_offset_ns, .acquire);
+    if (offset != realtime_offset_unset) {
+        const now = monotonicForRealtime();
+        return if (offset < 0) now -| @abs(offset) else now +| @as(u64, @intCast(offset));
+    }
     return highres_realtime_offset_ns +| (monotonicNs() orelse return null);
+}
+
+fn monotonicForRealtime() u64 {
+    return monotonicNs() orelse @atomicLoad(u64,
+        &@import("scheduler_connection.zig").lapic_tick_count, .monotonic) *| std.time.ns_per_ms;
+}
+
+/// The boot owner enters with the kernel state lock held. The CMOS read
+/// fallback uses the same lock, and lock-free readers see one offset update.
+/// The BSP timer's original epoch remains immutable once published.
+pub fn setRealtime(seconds: u64, nanos: u64) rtc.SetError!void {
+    if (nanos >= std.time.ns_per_s) return error.Invalid;
+    const max: u64 = std.math.maxInt(i64);
+    if (seconds > (max - nanos) / std.time.ns_per_s) return error.Invalid;
+    const wanted = seconds * std.time.ns_per_s + nanos;
+    const now = monotonicForRealtime();
+    if (now > max) return error.Unavailable;
+    try rtc.setUnixTime(rtc_config, seconds);
+    const offset = @as(i64, @intCast(wanted)) - @as(i64, @intCast(now));
+    @atomicStore(i64, &realtime_offset_ns, offset, .release);
 }
 
 fn cpuid(leaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
@@ -741,7 +773,7 @@ pub fn initialize(kernel_pointer_paddr: *const fn (usize) ?u64) void {
     // evidence or replace the synthetic record after its publication.
     if (!@atomicLoad(bool, &initialization_done, .acquire)) registerCpu(0, kernel_pointer_paddr);
     if (@atomicLoad(bool, &pv_slots[0].registered, .acquire)) {
-        const seconds = rtc.unixTimeSeconds();
+        const seconds = rtc.unixTimeSeconds(rtc_config);
         if (readPvCounter(slotTime(0), false)) |counter| {
             if (seconds != 0) {
                 pv_enabled = true;
@@ -752,7 +784,7 @@ pub fn initialize(kernel_pointer_paddr: *const fn (usize) ?u64) void {
         }
     }
     if (clock.frequency_hz == 0) return;
-    const seconds = rtc.unixTimeSeconds();
+    const seconds = rtc.unixTimeSeconds(rtc_config);
     clock.start(seconds, readCounter());
 }
 
@@ -764,7 +796,7 @@ pub fn updateFromBootstrapTimer() void {
 pub fn unixTimeSeconds() u64 {
     // Preserve the existing RTC behavior when calibration/RTC initialization
     // fails, or neither KVM pvclock nor an invariant TSC is available.
-    return clock.read() orelse rtc.unixTimeSeconds();
+    return clock.read() orelse rtc.unixTimeSeconds(rtc_config);
 }
 
 // Value-only syscall readers may use published seconds without entering the

@@ -1160,7 +1160,7 @@ pub export fn timerInterruptDispatch(frame: *TrapFrame) callconv(.winapi) void {
     const next_tick = if (now_ns) |now| now / 1_000_000 else clock.bootstrapFallbackTick(scheduler.lapic_tick_count);
     const tick_elapsed = next_tick > scheduler.lapic_tick_count;
     clockevent.recordTimerInterrupt(now_ns, tick_elapsed);
-    if (tick_elapsed) scheduler.lapic_tick_count = next_tick;
+    if (tick_elapsed) @atomicStore(u64, &scheduler.lapic_tick_count, next_tick, .monotonic);
     defer clockevent.rearmAfterTimerInterrupt();
     @import("realtime_clock.zig").updateFromBootstrapTimer();
     if (!kernel_runtime.kernel_state_ready) return;

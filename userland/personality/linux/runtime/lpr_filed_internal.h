@@ -961,6 +961,7 @@ int64_t lpr_linux_gettid(void);
 int64_t lpr_linux_guest_tid(void);
 /* The Linux TID a native thread ID has for the guest. */
 int64_t lpr_linux_guest_tid_of(uint32_t native_tid);
+uint64_t lpr_linux_futex_pi_tid_options(void);
 int lpr_linux_thread_exists(uint64_t tid);
 int64_t lpr_linux_getppid(void);
 int64_t lpr_linux_getsid(uint64_t pid_raw);

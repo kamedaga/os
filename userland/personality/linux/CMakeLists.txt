@@ -110,6 +110,7 @@ add_library(lpr_runtime SHARED
   "${LPR_RUNTIME}/lpr_zpoline.c"
   "${LPR_RUNTIME}/lpr_syscall_catalog.c"
   "${LPR_RUNTIME}/lpr_memory.c"
+  "${LPR_RUNTIME}/lpr_sysv_shm.c"
   "${LPR_RUNTIME}/lpr_mlock.c"
   "${LPR_RUNTIME}/lpr_mincore.c"
   "${LPR_RUNTIME}/lpr_mincore_store.S"

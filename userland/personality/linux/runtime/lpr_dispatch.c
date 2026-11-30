@@ -3,6 +3,7 @@
 #include "lpr_linux_syscall.h"
 #include "lpr_filed_internal.h"
 #include "lpr_memory.h"
+#include "lpr_sysv_shm.h"
 #include "lpr_fault_diag.h"
 #include "lpr_mlock.h"
 #include "lpr_mincore.h"
@@ -18,6 +19,7 @@
 #include <pacha/ipc.h>
 #include <pacha/status.h>
 #include <pacha/trace.h>
+#include <lpr_supervisor/ipc_protocol.h>
 #include <pachaos/abi.h>
 #include <personality/linux_lpr.h>
 #include <personality/zpoline.h>
@@ -2678,13 +2680,27 @@ static int64_t lpr_sys_lseek(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
 static int64_t lpr_sys_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
     uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) {
     lpr_linux_rlimits_init();
-    const int64_t status=lpr_mlock_vm_begin();
-    if (status) return status;
+    const int fixed = (a3 & LPR_LINUX_MAP_FIXED) != 0;
+    if (fixed) {
+        lpr_shm_mapping_lock();
+        if (!lpr_shm_can_forget(a0, a1)) {
+            lpr_shm_mapping_unlock();
+            return -LPR_LINUX_ENOMEM;
+        }
+    }
+    const int64_t status = lpr_mlock_vm_begin();
+    if (status) {
+        if (fixed) lpr_shm_mapping_unlock();
+        return status;
+    }
     int64_t result=lpr_mlock_admit_mapping(a3&LPR_LINUX_MAP_FIXED ? a0 : 0,
         a1,lpr_linux_rlimits[LPR_LINUX_RLIMIT_MEMLOCK].cur);
     if (!result) result=lpr_linux_mmap(a0,a1,a2,a3,a4,a5,wait_not_ready);
     if (result>=4096) {
-        if (a3&LPR_LINUX_MAP_FIXED) lpr_mlock_forget((uint64_t)result,a1);
+        if (fixed) {
+            lpr_mlock_forget((uint64_t)result, a1);
+            lpr_shm_forget_range((uint64_t)result, a1);
+        }
         const int64_t locked=lpr_mlock_finish_mapping(result,a1,a2);
         if (locked) {
             if (lpr_drm_native_munmap(result,a1)) {
@@ -2695,9 +2711,48 @@ static int64_t lpr_sys_mmap(uint64_t a0, uint64_t a1, uint64_t a2,
         }
     }
     lpr_mlock_vm_end();
+    if (fixed) lpr_shm_mapping_unlock();
     return result;
 }
-static int64_t lpr_sys_mremap(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused))) { (void)a5; return lpr_linux_mremap(a0, a1, a2, a3, a4); }
+static int64_t lpr_sys_mremap(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a5;
+    const int fixed = (a3 & 2u) != 0;
+    lpr_shm_mapping_lock();
+    int64_t result = -LPR_LINUX_EINVAL;
+    if (!lpr_shm_overlaps(a0, a1 ? a1 : a2) &&
+        (!fixed || lpr_shm_can_forget(a4, a2))) {
+        result = lpr_linux_mremap(a0, a1, a2, a3, a4);
+        if (result >= 4096 && fixed) lpr_shm_forget_range((uint64_t)result, a2);
+    }
+    lpr_shm_mapping_unlock();
+    return result;
+}
+static int64_t lpr_sys_shmget(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a3; (void)a4; (void)a5;
+    return lpr_linux_shmget((int32_t)a0, a1, (uint32_t)a2);
+}
+static int64_t lpr_sys_shmat(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a3; (void)a4; (void)a5;
+    return lpr_linux_shmat((int32_t)a0, a1, (uint32_t)a2);
+}
+static int64_t lpr_sys_shmctl(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a3; (void)a4; (void)a5;
+    return lpr_linux_shmctl((int32_t)a0, (uint32_t)a1, a2);
+}
+static int64_t lpr_sys_shmdt(uint64_t a0, uint64_t a1, uint64_t a2,
+    uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    return lpr_linux_shmdt(a0);
+}
 static int64_t lpr_sys_mincore(uint64_t a0, uint64_t a1, uint64_t a2,
     uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
 {
@@ -2803,14 +2858,26 @@ static int64_t lpr_sys_munmap(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3
             return lpr_linux_unmapself_exit(a0, a1);
         }
     }
-    const int64_t lock_status=lpr_mlock_vm_begin();
-    if (lock_status) return lock_status;
+    lpr_shm_mapping_lock();
+    if (!lpr_shm_can_forget(a0, a1)) {
+        lpr_shm_mapping_unlock();
+        return -LPR_LINUX_ENOMEM;
+    }
+    const int64_t lock_status = lpr_mlock_vm_begin();
+    if (lock_status) {
+        lpr_shm_mapping_unlock();
+        return lock_status;
+    }
     lpr_fault_map_begin(a0, a1 <= UINT64_MAX - 4095 ? (a1 + 4095) & ~4095ull : UINT64_MAX);
     const int64_t result = lpr_linux_pacha_status_to_errno(
         lpr_drm_native_munmap(a0, a1));
     lpr_fault_map_end();
-    if (!result) lpr_mlock_forget(a0,a1);
+    if (!result) {
+        lpr_mlock_forget(a0, a1);
+        lpr_shm_forget_range(a0, a1);
+    }
     lpr_mlock_vm_end();
+    lpr_shm_mapping_unlock();
     lpr_trace_mmap_call("munmap", a0, a1, 0, 0, 0, 0, result);
     return result;
 }
@@ -3075,8 +3142,8 @@ static int64_t lpr_futex_pi(uint64_t word, uint64_t command, uint64_t flags,
         }
     }
     const int64_t raw = lpr_pacha_syscall4(PACHAOS_SYSCALL_FUTEX_PI,
-        word, operation, deadline_ms,
-        (flags & LPR_LINUX_FUTEX_PRIVATE_FLAG) ? 1u : 0u);
+        word, operation, deadline_ms, lpr_linux_futex_pi_tid_options() |
+        ((flags & LPR_LINUX_FUTEX_PRIVATE_FLAG) ? PACHA_FUTEX_PI_PRIVATE_KEY : 0));
     /* PI statuses describe ownership and must not pass through the generic
      * mapper (notably status 2 is busy for TRY, interrupted for LOCK). */
     if (raw < -10 || raw > 10) return -LPR_LINUX_EIO;
@@ -3446,6 +3513,46 @@ static int64_t lpr_sys_sched_getscheduler(uint64_t a0,uint64_t a1,uint64_t a2,
     return lpr_sched_target(a0); /* Normal policy is SCHED_OTHER (zero). */
 }
 
+static int64_t lpr_set_realtime(uint64_t address, uint64_t fractions_per_second)
+{
+    int64_t value[2];
+    if (!lpr_guest_range_ok(address, sizeof(value)) || lpr_clock_read_timespec(address, value))
+        return -LPR_LINUX_EFAULT;
+    if (value[0] < 0 || (uint64_t)value[1] >= fractions_per_second)
+        return -LPR_LINUX_EINVAL;
+    lpr_linux_process_state_init();
+    if (!lpr_supervisor_enabled) return -LPR_LINUX_ENOSYS;
+    void *page = NULL;
+    const pacha_fd_t wire = lpr_create_standalone_wire_page(&page);
+    if (wire < 16) return wire < 0 ? wire : -LPR_LINUX_EIO;
+    lprs_set_realtime_request_t *request = lpr_supervisor_payload(page);
+    *request = (lprs_set_realtime_request_t){
+        .token = lpr_supervisor_token,
+        .seconds = (uint64_t)value[0],
+        .nanos = (uint64_t)value[1] * (UINT64_C(1000000000) / fractions_per_second),
+    };
+    const int64_t result = lpr_process_client_call(&lpr_request_id, lpr_pacha_status_to_errno,
+        LPRS_OP_SYSTEM_SET_REALTIME, wire, page, sizeof(*request), -1, NULL);
+    lpr_destroy_standalone_wire_page(wire, page);
+    return result;
+}
+
+static int64_t lpr_sys_settimeofday(uint64_t tv, uint64_t tz, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, unsigned *wait_not_ready)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)wait_not_ready;
+    if (tz != 0) return -LPR_LINUX_EINVAL;
+    return tv == 0 ? 0 : lpr_set_realtime(tv, UINT64_C(1000000));
+}
+
+static int64_t lpr_sys_clock_settime(uint64_t clock, uint64_t tp, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, unsigned *wait_not_ready)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5; (void)wait_not_ready;
+    if (clock != LPR_LINUX_CLOCK_REALTIME) return -LPR_LINUX_EINVAL;
+    return lpr_set_realtime(tp, UINT64_C(1000000000));
+}
+
 static int64_t lpr_sys_clock_gettime(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, unsigned *wait_not_ready __attribute__((unused)))
 {
     (void)a2;
@@ -3803,6 +3910,10 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_MUNLOCKALL, "munlockall", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_munlockall, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MPROTECT, "mprotect", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mprotect, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MUNMAP, "munmap", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_munmap, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_SHMGET, "shmget", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_shmget, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_SHMAT, "shmat", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_shmat, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_SHMCTL, "shmctl", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_shmctl, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_SHMDT, "shmdt", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_shmdt, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MREMAP, "mremap", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mremap, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MSYNC, "msync", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_msync, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_MINCORE, "mincore", LPR_LINUX_SYSCALL_CLASS_MEMORY, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_mincore, 0),
@@ -3914,6 +4025,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_PRCTL, "prctl", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_prctl, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_SYNC, "sync", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_FILED, lpr_sys_sync, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_REBOOT, "reboot", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_reboot, 0),
+    LPR_SYSCALL(LPR_LINUX_SYS_SETTIMEOFDAY, "settimeofday", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_settimeofday, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_ARCH_PRCTL, "arch_prctl", LPR_LINUX_SYSCALL_CLASS_THREAD_ARCH, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_arch_prctl, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_GETTID, "gettid", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_gettid, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_FUTEX, "futex", LPR_LINUX_SYSCALL_CLASS_THREAD_ARCH, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_futex, 0),
@@ -3933,6 +4045,7 @@ static lpr_syscall_entry_t lpr_syscall_table[LPR_LINUX_SYS_LAST + 1u] = {
     LPR_SYSCALL(LPR_LINUX_SYS_LREMOVEXATTR, "lremovexattr", LPR_LINUX_SYSCALL_CLASS_VFS_PATH, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_xattr_path, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_FREMOVEXATTR, "fremovexattr", LPR_LINUX_SYSCALL_CLASS_FD_CONTROL, LPR_LINUX_SYSCALL_BACKEND_LOCAL_STATE, lpr_sys_xattr_fd, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_CLOCK_GETTIME, "clock_gettime", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_clock_gettime, LPR_SYSCALL_TRACE),
+    LPR_SYSCALL(LPR_LINUX_SYS_CLOCK_SETTIME, "clock_settime", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_COORDINATOR, lpr_sys_clock_settime, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_CLOCK_GETRES, "clock_getres", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_clock_getres, LPR_SYSCALL_TRACE),
     LPR_SYSCALL(LPR_LINUX_SYS_CLOCK_NANOSLEEP, "clock_nanosleep", LPR_LINUX_SYSCALL_CLASS_TIME_RANDOM, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_clock_nanosleep, 0),
     LPR_SYSCALL(LPR_LINUX_SYS_EXIT_GROUP, "exit_group", LPR_LINUX_SYSCALL_CLASS_PROCESS, LPR_LINUX_SYSCALL_BACKEND_PACHA_DIRECT, lpr_sys_exit_group, 0),
@@ -4018,6 +4131,10 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_MUNLOCKALL].handler = lpr_sys_munlockall;
     lpr_syscall_table[LPR_LINUX_SYS_MPROTECT].handler = lpr_sys_mprotect;
     lpr_syscall_table[LPR_LINUX_SYS_MUNMAP].handler = lpr_sys_munmap;
+    lpr_syscall_table[LPR_LINUX_SYS_SHMGET].handler = lpr_sys_shmget;
+    lpr_syscall_table[LPR_LINUX_SYS_SHMAT].handler = lpr_sys_shmat;
+    lpr_syscall_table[LPR_LINUX_SYS_SHMCTL].handler = lpr_sys_shmctl;
+    lpr_syscall_table[LPR_LINUX_SYS_SHMDT].handler = lpr_sys_shmdt;
     lpr_syscall_table[LPR_LINUX_SYS_MREMAP].handler = lpr_sys_mremap;
     lpr_syscall_table[LPR_LINUX_SYS_MSYNC].handler = lpr_sys_msync;
     lpr_syscall_table[LPR_LINUX_SYS_MINCORE].handler = lpr_sys_mincore;
@@ -4129,6 +4246,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_PRCTL].handler = lpr_sys_prctl;
     lpr_syscall_table[LPR_LINUX_SYS_SYNC].handler = lpr_sys_sync;
     lpr_syscall_table[LPR_LINUX_SYS_REBOOT].handler = lpr_sys_reboot;
+    lpr_syscall_table[LPR_LINUX_SYS_SETTIMEOFDAY].handler = lpr_sys_settimeofday;
     lpr_syscall_table[LPR_LINUX_SYS_ARCH_PRCTL].handler = lpr_sys_arch_prctl;
     lpr_syscall_table[LPR_LINUX_SYS_GETTID].handler = lpr_sys_gettid;
     lpr_syscall_table[LPR_LINUX_SYS_FUTEX].handler = lpr_sys_futex;
@@ -4148,6 +4266,7 @@ static void lpr_syscall_table_init(void)
     lpr_syscall_table[LPR_LINUX_SYS_LREMOVEXATTR].handler = lpr_sys_xattr_path;
     lpr_syscall_table[LPR_LINUX_SYS_FREMOVEXATTR].handler = lpr_sys_xattr_fd;
     lpr_syscall_table[LPR_LINUX_SYS_CLOCK_GETTIME].handler = lpr_sys_clock_gettime;
+    lpr_syscall_table[LPR_LINUX_SYS_CLOCK_SETTIME].handler = lpr_sys_clock_settime;
     lpr_syscall_table[LPR_LINUX_SYS_CLOCK_GETRES].handler = lpr_sys_clock_getres;
     lpr_syscall_table[LPR_LINUX_SYS_CLOCK_NANOSLEEP].handler = lpr_sys_clock_nanosleep;
     lpr_syscall_table[LPR_LINUX_SYS_EXIT_GROUP].handler = lpr_sys_exit_group;

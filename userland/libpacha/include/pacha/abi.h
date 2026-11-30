@@ -192,8 +192,19 @@ struct pacha_futex_wake_op {
 #define PACHA_FUTEX_CMP_GT 4u
 #define PACHA_FUTEX_CMP_GE 5u
 #define PACHA_RUNTIME_SYSCALL_FUTEX_PI 40
+/* Fourth argument of FUTEX_PI. With both TID fields zero, owner words
+ * use native thread IDs. The optional pair transposes those two IDs in
+ * userspace owner words only, without changing native thread authority. */
+#define PACHA_FUTEX_PI_PRIVATE_KEY 1ull
+#define PACHA_FUTEX_PI_TID_MASK 0x3fffffffull
+#define PACHA_FUTEX_PI_GUEST_TID_SHIFT 2u
+#define PACHA_FUTEX_PI_LEADER_TID_SHIFT 32u
 #define PACHA_RUNTIME_SYSCALL_GETRANDOM 41
-#define PACHA_RUNTIME_SYSCALL_POWER_CONTROL 42
+#define PACHA_RUNTIME_SYSCALL_SYSTEM_CONTROL 42
+#define PACHA_SYSTEM_POWER_OFF 1
+#define PACHA_SYSTEM_REBOOT 2
+/* Boot owner only. RSI contains Unix seconds and RDX nanoseconds. */
+#define PACHA_SYSTEM_SET_REALTIME 3
 
 /* Read-only clock page layout; see kernel/abi/runtime_abi.zig. A reader
  * accepts ns = ns_origin + (kvmclock(pv0) - pv_origin) only from a stable,

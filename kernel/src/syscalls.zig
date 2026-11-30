@@ -598,7 +598,7 @@ fn preflightUserBuffers(h: anytype, proc: kernel.PrincipalId, frame: *TrapFrame,
             // backing or resolve COW. The PI handler never accepts MMIO.
             if (frame.rdi == 0 or (frame.rdi & 3) != 0 or
                 frame.rsi > @intFromEnum(abi.runtime_abi.FutexPiOperation.unlock) or
-                (frame.r10 & ~abi.runtime_abi.futex_pi_private_key) != 0)
+                abi.runtime_abi.FutexPiTidSwap.fromOptions(frame.r10) == null)
                 return sc.syscall_err_invalid;
             return probeBuffer(h, proc, frame, frame.rdi, 4, true);
         },

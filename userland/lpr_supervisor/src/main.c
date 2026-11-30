@@ -7,6 +7,7 @@
 #include "filed_client/client.h"
 #include "accounts.h"
 #include "credentials.h"
+#include "sysv_shm.h"
 
 #include <pacha/abi.h>
 #include <pacha/live_bootstrap.h>
@@ -84,6 +85,7 @@ typedef struct lprs_process {
     char cmdline[LPRS_PROCESS_CMDLINE_BYTES];
     struct lprs_environment *environment;
     struct lprs_environment *pending_environment;
+    lprs_shm_attachment_t *shm_attachments;
     const lprs_diag_slot_t *diag_page;
     pacha_fd_t diag_fd;
 } lprs_process_t;
@@ -107,6 +109,7 @@ typedef struct lprs_reply_cap {
     pacha_fd_t fd;
     uint64_t rights;
     uint64_t transfer_flags;
+    int32_t shm_attachment;
 } lprs_reply_cap_t;
 
 #define LPRS_CHANNEL_RIGHTS (PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE | \
@@ -408,10 +411,12 @@ static void lprs_lifetime_release(lprs_process_t *proc)
     proc->lifetime_owner_fd=proc->lifetime_observer_fd=-1;
 }
 
-static int lprs_process_lifetime(lprs_process_t *proc,lprs_reply_cap_t *reply,uint64_t *pid)
+static int lprs_process_lifetime(lprs_process_t *proc, int prepared_fork,
+    lprs_reply_cap_t *reply, uint64_t *pid)
 {
     if(!proc || !proc->active ||
-        (!proc->exit_ready && proc->process_fd<16 && proc->pending_exec_fd<16)) return PACHA_STATUS_ESRCH;
+        (!prepared_fork && !proc->exit_ready && proc->process_fd<16 && proc->pending_exec_fd<16))
+        return PACHA_STATUS_ESRCH;
     if(proc->lifetime_observer_fd<16) {
         int status=lprs_channel_admit();
         if(status) return status;
@@ -449,6 +454,7 @@ static void lprs_process_release_owned(lprs_process_t *proc)
     lprs_diag_release(proc);
     lprs_discard_pending_exec(proc);
     lprs_environment_drop(&proc->environment);
+    lprs_shm_release(&proc->shm_attachments, (int32_t)proc->pid);
     if (proc->active) lprs_cgroup_leave(proc->cgroup_id, !proc->exit_ready);
     memset(proc, 0, sizeof(*proc));
     proc->process_fd = -1;
@@ -792,14 +798,35 @@ static int lprs_power_transition(uint64_t actor, uint64_t action)
     /* The process control channel authenticates actor; the private live
      * power channel is never copied into a Linux process manifest. */
     const struct pacha_ipc_msg request = {
-        .word0 = PACHA_LIVE_POWER_REQUEST_MAGIC,
+        .word0 = PACHA_LIVE_SYSTEM_REQUEST_MAGIC,
         .word1 = action,
     };
     struct pacha_ipc_msg reply = {0};
     const int status = pacha_ipc_call(g_power_fd, &request, &reply, PACHA_FD_WAIT_FOREVER, NULL);
-    if (status != 0 || reply.word0 != PACHA_LIVE_POWER_REQUEST_MAGIC)
+    if (status != 0 || reply.word0 != PACHA_LIVE_SYSTEM_REQUEST_MAGIC)
         return -PACHA_LINUX_EIO;
     return reply.word1 == 2 ? PACHA_STATUS_ENOTSUP : -PACHA_LINUX_EIO;
+}
+
+static int lprs_set_realtime(uint64_t actor, const lprs_set_realtime_request_t *time)
+{
+    const lprs_process_t *caller = lprs_find_by_token(actor);
+    if (!caller || caller->credentials.euid != 0) return -PACHA_LINUX_EPERM;
+    if (g_power_fd < 16) return PACHA_STATUS_ENOTSUP;
+    const struct pacha_ipc_msg request = {
+        .word0 = PACHA_LIVE_SYSTEM_REQUEST_MAGIC,
+        .word1 = PACHA_SYSTEM_SET_REALTIME,
+        .word2 = time->seconds,
+        .word3 = time->nanos,
+    };
+    struct pacha_ipc_msg reply = {0};
+    const int status = pacha_ipc_call(g_power_fd, &request, &reply, PACHA_FD_WAIT_FOREVER, NULL);
+    if (status || reply.word0 != PACHA_LIVE_SYSTEM_REQUEST_MAGIC) return -PACHA_LINUX_EIO;
+    switch (reply.word1) {
+    case PACHA_SYSCALL_OK: return 0;
+    case PACHA_SYSCALL_ERR_INVALID: return PACHA_STATUS_EINVAL;
+    default: return -PACHA_LINUX_EIO;
+    }
 }
 
 static void lprs_copy_string(char *dst, uint64_t dst_bytes, const char *src)
@@ -1406,6 +1433,7 @@ static int lprs_exec_commit_done(uint64_t token)
     lprs_environment_drop(&proc->environment);
     proc->environment = proc->pending_environment;
     proc->pending_environment = NULL;
+    lprs_shm_release(&proc->shm_attachments, (int32_t)proc->pid);
     proc->generation = g_next_generation++;
     return 0;
 }
@@ -1619,6 +1647,7 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     const uint32_t parent_filed_rights = parent->filed_rights;
     const uint32_t parent_credential_rights = parent->credential_rights;
     struct lprs_environment *parent_environment = parent->environment;
+    const lprs_shm_attachment_t *parent_shm = parent->shm_attachments;
     uint32_t parent_groups[LPRS_MAX_GROUPS];
     memcpy(parent_groups, parent->groups, sizeof(parent_groups));
     if (g_next_pid > INT32_MAX) return -PACHA_LINUX_EOVERFLOW;
@@ -1646,6 +1675,11 @@ static int lprs_fork_begin(uint64_t parent_token, void *page)
     child->token = g_next_token++;
     child->generation = g_next_generation++;
     child->pid = g_next_pid++;
+    const int shm_status = lprs_shm_inherit(&child->shm_attachments, parent_shm);
+    if (shm_status) {
+        lprs_process_reap(child);
+        return shm_status;
+    }
     child->credentials = parent_credentials;
     child->credentials.pid = (int32_t)child->pid;
     child->credentials.generation = child->generation;
@@ -2177,6 +2211,15 @@ static uint64_t lprs_token_from_payload(const void *payload, uint32_t payload_si
     return ((const lprs_token_request_t *)payload)->token;
 }
 
+static lprs_shm_caller_t lprs_shm_caller(lprs_process_t *proc)
+{
+    return (lprs_shm_caller_t){
+        .uid = proc->credentials.euid, .gid = proc->credentials.egid,
+        .pid = (int32_t)proc->pid, .groups = proc->groups,
+        .group_count = proc->group_count, .attachments = &proc->shm_attachments,
+    };
+}
+
 static int lprs_dispatch(
     struct pacha_ipc_msg *request,
     uint64_t actor,
@@ -2249,6 +2292,20 @@ static int lprs_dispatch(
     status = lprs_authorize(actor, bootstrap, header.op, token);
     if (status != 0) goto reply;
     switch (header.op) {
+    case LPRS_OP_SYSV_SHM: {
+        if (header.payload_size != sizeof(lprs_shm_request_t) || request->fd_count != 1) break;
+        lprs_shm_request_t *shm = payload;
+        lprs_shm_caller_t caller = lprs_shm_caller(lprs_find_by_token(token));
+        status = lprs_shm_request(&caller, shm, out_result, &out_reply->fd, &out_reply->rights);
+        if (!status) {
+            reply_payload_size = sizeof(*shm);
+            if (out_reply->fd >= 16) {
+                out_reply->transfer_flags = PACHA_IPC_TRANSFER_PRIVATE | PACHA_IPC_TRANSFER_CLOEXEC;
+                out_reply->shm_attachment = shm->id_or_key;
+            }
+        }
+        break;
+    }
     case LPRS_OP_HELLO:
         *out_result = 0;
         status = 0;
@@ -2297,9 +2354,21 @@ static int lprs_dispatch(
     case LPRS_OP_PROCESS_LIFETIME:
         if (header.payload_size == sizeof(lprs_process_lifetime_request_t)) {
             const lprs_process_lifetime_request_t *req = payload;
-            status = lprs_process_lifetime(lprs_find_by_pid(req->pid), out_reply, out_result);
+            lprs_process_t *target = lprs_find_by_pid(req->pid);
+            const lprs_process_t *caller = lprs_find_by_token(actor);
+            /* CLONE_PIDFD needs the observer before fork registration can
+             * unblock the child. Only its parent can open this early. */
+            const int own_prepared_fork = target && caller && target->ppid == caller->pid &&
+                target->bootstrap_server_fd >= 16 && target->control_fd < 16;
+            status = lprs_process_lifetime(target, own_prepared_fork, out_reply, out_result);
+            if (status == 0) {
+                /* A Linux pidfd is inherited across fork. Exec can retain a
+                 * Linux dup of it, so its wait-only capability needs DUP. */
+                out_reply->transfer_flags = PACHA_IPC_TRANSFER_CLOEXEC;
+                out_reply->rights |= PACHA_FD_RIGHT_DUP;
+            }
         } else if (header.payload_size == sizeof(lprs_token_request_t)) {
-            status = lprs_process_lifetime(lprs_find_by_token(actor), out_reply, out_result);
+            status = lprs_process_lifetime(lprs_find_by_token(actor), 0, out_reply, out_result);
         } else {
             status = PACHA_STATUS_EINVAL;
         }
@@ -2509,7 +2578,11 @@ static int lprs_dispatch(
     case LPRS_OP_SYSTEM_REBOOT:
         status = lprs_power_transition(actor,
             header.op == LPRS_OP_SYSTEM_POWEROFF ?
-                PACHA_LIVE_POWER_OFF : PACHA_LIVE_POWER_REBOOT);
+                PACHA_SYSTEM_POWER_OFF : PACHA_SYSTEM_REBOOT);
+        break;
+    case LPRS_OP_SYSTEM_SET_REALTIME:
+        status = header.payload_size == sizeof(lprs_set_realtime_request_t) &&
+            request->fd_count == 1 ? lprs_set_realtime(actor, payload) : PACHA_STATUS_EINVAL;
         break;
     case LPRS_OP_DIAG_DUMP:
     default:
@@ -2695,8 +2768,15 @@ static int lprs_handle_received_request(struct pacha_ipc_msg *request, uint64_t 
     if (dispatch_status == LPRS_DISPATCH_DEFERRED) {
         return 0;
     }
-    (void)lprs_reply(
+    const int replied = lprs_reply(
         reply_fd, request_id, dispatch_status, result, &transferred, error_token);
+    if (replied && transferred.shm_attachment) {
+        lprs_shm_caller_t caller = lprs_shm_caller(lprs_find_by_token(actor));
+        lprs_shm_request_t rollback = {
+            .operation = LPRS_SHM_DETACH, .id_or_key = transferred.shm_attachment,
+        };
+        (void)lprs_shm_request(&caller, &rollback, &result, &keep_fd, &error_token);
+    }
     return 0;
 }
 
@@ -2746,6 +2826,7 @@ static void lprs_notify_exited_child(
     child->exit_state = (uint32_t)exit_state;
     lprs_cgroup_live(lprs_cgroup_find(child->cgroup_id), -1);
     child->exit_ready = 1;
+    lprs_shm_release(&child->shm_attachments, (int32_t)child->pid);
     lprs_environment_drop(&child->environment);
     /* Closing the owner wakes all observers. Keep the observer endpoint
      * available until reap so a pidfd opened on a zombie is ready too. */

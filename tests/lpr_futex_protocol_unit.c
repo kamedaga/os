@@ -9,6 +9,9 @@ static int64_t native_status, clock_status;
 static struct pachaos_timespec now = {10, 900000000};
 static struct pachaos_timespec monotonic_now;
 static unsigned override_monotonic, fail_second_clock;
+static uint64_t tid_options;
+
+uint64_t lpr_linux_futex_pi_tid_options(void) { return tid_options; }
 
 int64_t lpr_pacha_syscall4(uint64_t nr, uint64_t word, uint64_t op,
     uint64_t ticks, uint64_t flags)
@@ -77,6 +80,11 @@ int main(void)
     assert(request(7 | 128, NULL, NULL) == -EPERM);
     native_status = 0;
     assert(request(6, NULL, NULL) == 0 && captured[4] == 0);
+    tid_options = (UINT64_C(1815) << PACHA_FUTEX_PI_GUEST_TID_SHIFT) |
+        (UINT64_C(126) << PACHA_FUTEX_PI_LEADER_TID_SHIFT);
+    assert(request(7 | 128, NULL, NULL) == 0 &&
+        captured[4] == (tid_options | PACHA_FUTEX_PI_PRIVATE_KEY));
+    tid_options = 0;
 
     const int errors[] = {0, EINVAL, EINTR, ENOMEM, EFAULT, ETIMEDOUT,
         EIO, EPERM, EDEADLK, ESRCH, ENOSYS};

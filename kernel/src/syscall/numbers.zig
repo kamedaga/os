@@ -50,7 +50,7 @@ pub const syscall_futex_requeue: u64 = runtime_abi.syscall_futex_requeue;
 pub const syscall_futex_wake_op: u64 = runtime_abi.syscall_futex_wake_op;
 pub const syscall_futex_pi: u64 = runtime_abi.syscall_futex_pi;
 pub const syscall_getrandom: u64 = runtime_abi.syscall_getrandom;
-pub const syscall_power_control: u64 = runtime_abi.syscall_power_control;
+pub const syscall_system_control: u64 = runtime_abi.syscall_system_control;
 
 pub const syscall_fd_table: u64 = fd_abi.syscall_fd_table;
 pub const syscall_fd_close: u64 = fd_abi.syscall_fd_close;
@@ -188,7 +188,7 @@ test "native syscall numbers are contiguous" {
         syscall_futex_wake_op,
         syscall_futex_pi,
         syscall_getrandom,
-        syscall_power_control,
+        syscall_system_control,
         syscall_fd_table,
         syscall_fd_close,
         syscall_fd_dup,

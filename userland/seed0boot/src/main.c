@@ -464,26 +464,37 @@ static int serve_power_requests(pacha_fd_t power_fd, pacha_fd_t registration_fd)
             power_closed = 1;
             continue;
         }
-        if (request.word0 != PACHA_LIVE_POWER_REQUEST_MAGIC ||
-            (request.word1 != PACHA_LIVE_POWER_OFF &&
-             request.word1 != PACHA_LIVE_POWER_REBOOT) || request.fd_count != 0) {
-            fprintf(stderr, "[seed0boot] invalid power request\n");
+        if (request.word0 != PACHA_LIVE_SYSTEM_REQUEST_MAGIC ||
+            (request.word1 != PACHA_SYSTEM_POWER_OFF &&
+             request.word1 != PACHA_SYSTEM_REBOOT &&
+             request.word1 != PACHA_SYSTEM_SET_REALTIME) || request.fd_count != 0) {
+            fprintf(stderr, "[seed0boot] invalid system request\n");
             if (request.fd_count == 1 && reply_fd.fd >= 16)
                 (void)pacha_fd_close((pacha_fd_t)reply_fd.fd);
             const struct pacha_ipc_msg invalid = {.word1 = (uint64_t)(int64_t)-22};
             (void)pacha_ipc_reply(PACHA_IPC_REPLY_IMPLICIT, &invalid);
             continue;
         }
+        if (request.word1 == PACHA_SYSTEM_SET_REALTIME) {
+            const long result = pacha_syscall3(PACHA_RUNTIME_SYSCALL_SYSTEM_CONTROL,
+                request.word1, request.word2, request.word3);
+            const struct pacha_ipc_msg response = {
+                .word0 = PACHA_LIVE_SYSTEM_REQUEST_MAGIC,
+                .word1 = (uint64_t)result,
+            };
+            (void)pacha_ipc_reply(PACHA_IPC_REPLY_IMPLICIT, &response);
+            continue;
+        }
         printf("[seed0boot] ACPI %s requested\n",
-            request.word1 == PACHA_LIVE_POWER_OFF ? "poweroff" : "reboot");
+            request.word1 == PACHA_SYSTEM_POWER_OFF ? "poweroff" : "reboot");
         fflush(stdout);
-        const long result = pacha_syscall1(PACHA_RUNTIME_SYSCALL_POWER_CONTROL,
+        const long result = pacha_syscall1(PACHA_RUNTIME_SYSCALL_SYSTEM_CONTROL,
             request.word1);
         if (!result) { seed0_pressure_shutdown(); return 0; }
         fprintf(stderr, "[seed0boot] ACPI %s failed status=%ld\n",
-            request.word1 == PACHA_LIVE_POWER_OFF ? "poweroff" : "reboot", result);
+            request.word1 == PACHA_SYSTEM_POWER_OFF ? "poweroff" : "reboot", result);
         const struct pacha_ipc_msg response = {
-            .word0 = PACHA_LIVE_POWER_REQUEST_MAGIC,
+            .word0 = PACHA_LIVE_SYSTEM_REQUEST_MAGIC,
             .word1 = (uint64_t)result,
         };
         (void)pacha_ipc_reply(PACHA_IPC_REPLY_IMPLICIT, &response);

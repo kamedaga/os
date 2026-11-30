@@ -6,6 +6,7 @@
 #include "../lpr_unix/cache.h"
 #include "../lpr_vfs/control_cache.h"
 #include "../lpr_mlock.h"
+#include "../lpr_sysv_shm.h"
 #include "../lpr_clock.h"
 #include "../lpr_entry_stack.h"
 #include "../lpr_thread_page.h"
@@ -20,6 +21,7 @@ enum {
     LPR_CLONE_FS = 0x00000200ull,
     LPR_CLONE_FILES = 0x00000400ull,
     LPR_CLONE_SIGHAND = 0x00000800ull,
+    LPR_CLONE_PIDFD = 0x00001000ull,
     LPR_CLONE_VFORK = 0x00004000ull,
     LPR_CLONE_THREAD = 0x00010000ull,
     LPR_CLONE_SYSVSEM = 0x00040000ull,
@@ -235,6 +237,7 @@ const struct lpr_linux_user_frame *lpr_fork_child_bootstrap(void)
      * code can observe them, then publish the child process identity. */
     lpr_linux_apply_pending_fork_child();
     lpr_process_fork_lock = 0;
+    lpr_shm_after_fork_child();
     lpr_linux_signal_runtime_init();
     return &lpr_fork_child_return_frame;
 }
@@ -406,6 +409,18 @@ int64_t lpr_linux_guest_tid_of(uint32_t native_tid)
 int64_t lpr_linux_guest_tid(void)
 {
     return lpr_translate_tid(lpr_linux_gettid());
+}
+
+uint64_t lpr_linux_futex_pi_tid_options(void)
+{
+    const int64_t guest = lpr_linux_getpid();
+    const uint32_t registered = __atomic_load_n(&lpr_state.threads.main_thread.tid, __ATOMIC_ACQUIRE);
+    const int64_t leader = registered ? (int64_t)registered : lpr_linux_gettid();
+    if (guest == leader || guest <= 0 || leader <= 0 ||
+        (uint64_t)guest > PACHA_FUTEX_PI_TID_MASK ||
+        (uint64_t)leader > PACHA_FUTEX_PI_TID_MASK) return 0;
+    return ((uint64_t)guest << PACHA_FUTEX_PI_GUEST_TID_SHIFT) |
+        ((uint64_t)leader << PACHA_FUTEX_PI_LEADER_TID_SHIFT);
 }
 
 int lpr_linux_thread_exists(uint64_t tid)
@@ -832,6 +847,22 @@ int64_t lpr_linux_clone(uint64_t flags, uint64_t child_stack, uint64_t parent_ti
         tls);
 }
 
+static int lpr_clone_pidfd_writable(uint64_t address)
+{
+    if (!lpr_user_range_plausible(address, sizeof(int32_t))) return 0;
+    const uint64_t end = address + sizeof(int32_t);
+    while (address < end) {
+        pacha_vm_mapping_info_t vm;
+        if (lpr_pacha_syscall3(PACHAOS_SYSCALL_VM_QUERY, address,
+                (uint64_t)(uintptr_t)&vm, sizeof(vm)) ||
+            vm.start > address || vm.size > UINT64_MAX - vm.start ||
+            vm.start + vm.size <= address || !(vm.prot & PACHAOS_PROT_WRITE))
+            return 0;
+        address = vm.start + vm.size;
+    }
+    return 1;
+}
+
 static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *user_frame, uint64_t flags, uint64_t child_stack, uint64_t parent_tid, uint64_t child_tid, uint64_t tls)
 {
     lpr_trace_clone_args(flags, child_stack, parent_tid, child_tid);
@@ -840,7 +871,8 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
         return namespace_status;
     }
     const uint64_t signal = flags & 0xffu;
-    const uint64_t known_process_flags = LPR_CLONE_VM | LPR_CLONE_VFORK | LPR_CLONE_PARENT_SETTID | LPR_CLONE_CHILD_SETTID | LPR_CLONE_CHILD_CLEARTID;
+    const uint64_t known_process_flags = LPR_CLONE_VM | LPR_CLONE_VFORK | LPR_CLONE_PIDFD |
+        LPR_CLONE_PARENT_SETTID | LPR_CLONE_CHILD_SETTID | LPR_CLONE_CHILD_CLEARTID;
     if ((flags & LPR_CLONE_THREAD) != 0) {
         return lpr_linux_clone_thread(user_frame, flags, child_stack, parent_tid, child_tid, tls);
     }
@@ -853,12 +885,19 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
     if (user_frame == 0) {
         return -LPR_LINUX_ENOSYS;
     }
+    const int want_pidfd = (flags & LPR_CLONE_PIDFD) != 0;
+    if (want_pidfd) {
+        /* x86-64 clone reuses parent_tid to return a pidfd. */
+        if (flags & LPR_CLONE_PARENT_SETTID) return -LPR_LINUX_EINVAL;
+        if (!lpr_clone_pidfd_writable(parent_tid)) return -LPR_LINUX_EFAULT;
+    }
     struct lpr_linux_user_frame child_frame;
     lpr_memcpy(&child_frame, user_frame, sizeof(child_frame));
     if (child_stack != 0) {
         child_frame.rsp = child_stack;
     }
     lpr_linux_process_state_init();
+    if (want_pidfd && !lpr_supervisor_enabled) return -LPR_LINUX_ENOSYS;
     filed_exec_path_t fork_snapshot;
     lpr_memset(&fork_snapshot, 0, sizeof(fork_snapshot));
     lpr_exec_transaction_t fork_transaction;
@@ -991,7 +1030,15 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
     if (ret >= 16) {
         lpr_trace_process_event("clone_parent", flags, child_stack, ret);
         int reg_status = 0;
-        if (lpr_supervisor_enabled && child_token != 0) {
+        /* Allocate the pidfd in the parent after the native snapshot so the
+         * child never inherits it, and before registering the still-blocked
+         * child so an allocation failure can cancel the fork. */
+        const int64_t pidfd = want_pidfd ? lpr_linux_pidfd_open((uint64_t)child_pid, 0) : -1;
+        if (want_pidfd && pidfd < 0) {
+            reg_status = (int)pidfd;
+        } else if (want_pidfd && !lpr_clone_pidfd_writable(parent_tid)) {
+            reg_status = -LPR_LINUX_EFAULT;
+        } else if (lpr_supervisor_enabled && child_token != 0) {
             const int64_t supervisor_status = lpr_supervisor_call_token(
                 LPRS_OP_PROCESS_FORK_PARENT_REGISTER,
                 child_token,
@@ -1012,6 +1059,7 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
         lpr_linux_pending_child_pgrp = 0;
         lpr_supervisor_pending_child_token = 0;
         if (reg_status != 0) {
+            if (pidfd >= 0) (void)lpr_linux_close((uint64_t)pidfd);
             (void)lpr_pacha_syscall2(PACHAOS_SYSCALL_PROCESS_KILL, (uint64_t)(uint32_t)ret, 1);
             (void)lpr_pacha_syscall1(PACHAOS_SYSCALL_FD_CLOSE, (uint64_t)(uint32_t)ret);
             if (lpr_supervisor_enabled && child_token != 0) {
@@ -1024,6 +1072,7 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
         const int commit_status =
             lpr_fork_transaction_commit_parent(&fork_transaction);
         if (commit_status != 0) {
+            if (pidfd >= 0) (void)lpr_linux_close((uint64_t)pidfd);
             (void)lpr_pacha_syscall2(
                 PACHAOS_SYSCALL_PROCESS_KILL,
                 (uint64_t)(uint32_t)ret,
@@ -1037,6 +1086,10 @@ static int64_t lpr_linux_clone_frame_impl(const struct lpr_linux_user_frame *use
                 (uint64_t)(uint32_t)ret);
         }
         lpr_destroy_exec_transaction(&fork_transaction);
+        if (want_pidfd) {
+            const int32_t guest_pidfd = (int32_t)pidfd;
+            lpr_memcpy((void *)(uintptr_t)parent_tid, &guest_pidfd, sizeof(guest_pidfd));
+        }
         return (int64_t)child_pid;
     }
     lpr_trace_process_event("clone_error", flags, child_stack, ret);
@@ -1060,8 +1113,10 @@ int64_t lpr_linux_clone_frame(const struct lpr_linux_user_frame *user_frame, uin
     /* Also serialize launch-page publication/reclamation with native fork;
      * its child must be able to reclaim a complete copied registry. */
     lpr_state_lock(&lpr_process_fork_lock);
+    if (!(flags & LPR_CLONE_THREAD)) lpr_shm_mapping_lock();
     const int64_t result = lpr_linux_clone_frame_impl(
         user_frame, flags, child_stack, parent_tid, child_tid, tls);
+    if (!(flags & LPR_CLONE_THREAD)) lpr_shm_mapping_unlock();
     lpr_state_unlock(&lpr_process_fork_lock);
     return result;
 }
@@ -1638,9 +1693,9 @@ int64_t lpr_linux_pidfd_open(uint64_t pid_raw, uint64_t flags)
     }
     const lpr_event_backend_t record = {
         .active = 1, .subtype = LPR_EVENT_BACKEND_PIDFD, .counter = observed_pid,
-        .flags = flags, .wait_fd.raw = observer, .notify_fd.raw = -1,
+        .flags = flags | LPR_LINUX_O_RDWR, .wait_fd.raw = observer, .notify_fd.raw = -1,
     };
-    int fd = lpr_fd_alloc_state(LPR_FD_OPS_EVENT, flags | LPR_LINUX_O_CLOEXEC,
+    int fd = lpr_fd_alloc_state(LPR_FD_OPS_EVENT, record.flags | LPR_LINUX_O_CLOEXEC,
         observed_pid, &record, sizeof(record));
     if (fd < 0) (void)lpr_close_native_fd_if_open(observer);
     return fd;

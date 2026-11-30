@@ -67,7 +67,42 @@ enum {
     LPRS_OP_DIAG_ERROR_GET = 37u,
     LPRS_OP_SYSTEM_POWEROFF = 38u,
     LPRS_OP_SYSTEM_REBOOT = 39u,
+    LPRS_OP_SYSTEM_SET_REALTIME = 40u,
+    LPRS_OP_SYSV_SHM = 41u,
 };
+
+typedef struct lprs_set_realtime_request {
+    uint64_t token, seconds, nanos;
+} lprs_set_realtime_request_t;
+
+enum {
+    LPRS_SHM_GET,
+    LPRS_SHM_ATTACH,
+    LPRS_SHM_DETACH,
+    LPRS_SHM_STAT,
+    LPRS_SHM_SET,
+    LPRS_SHM_REMOVE,
+};
+
+/* Linux x86-64 shmid_ds layout. The explicit padding keeps native libc
+ * types out of the supervisor protocol and is always zero in replies. */
+typedef struct lprs_shm_stat {
+    int32_t key;
+    uint32_t uid, gid, cuid, cgid, mode, seq, pad;
+    uint64_t perm_reserved[2];
+    uint64_t size, atime, dtime, ctime;
+    int32_t cpid, lpid;
+    uint64_t nattch, segment_reserved[2];
+} lprs_shm_stat_t;
+_Static_assert(sizeof(lprs_shm_stat_t) == 112, "Linux x86-64 shmid_ds");
+
+typedef struct lprs_shm_request {
+    uint64_t token, size;
+    uint32_t operation, flags;
+    int32_t id_or_key;
+    uint32_t reserved;
+    lprs_shm_stat_t stat;
+} lprs_shm_request_t;
 
 /* Linux exec's upper argument/environment allowance is 3/4 of _STK_LIM.
  * Environment data uses a VMO, never a truncated RPC string. */

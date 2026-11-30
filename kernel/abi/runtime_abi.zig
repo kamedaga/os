@@ -38,10 +38,15 @@ pub const syscall_futex_wake_op: u64 = 39;
 // unequal-priority policy must extend ownership inheritance before admission.
 pub const syscall_futex_pi: u64 = 40;
 pub const syscall_getrandom: u64 = 41;
-pub const syscall_power_control: u64 = 42;
+// SYSTEM_CONTROL is reserved to the bootstrap owner.
+// SET_REALTIME: RSI=Unix seconds, RDX=nanoseconds. The RTC stores UTC seconds.
+pub const syscall_system_control: u64 = 42;
+pub const system_poweroff: u64 = 1;
+pub const system_reboot: u64 = 2;
+pub const system_set_realtime: u64 = 3;
 // GETRANDOM: flags must be zero, length <= 4096. Returns bytes written or
 // negative native status (INVALID=1, MAP=4); positive errors are not counts.
-pub const syscall_runtime_last: u64 = syscall_power_control;
+pub const syscall_runtime_last: u64 = syscall_system_control;
 pub const syscall_runtime_count: u64 = syscall_runtime_last - syscall_runtime_first + 1;
 
 pub const clock_realtime: u64 = 0;
@@ -133,7 +138,7 @@ test "runtime syscall range is contiguous" {
         syscall_futex_wake_op,
         syscall_futex_pi,
         syscall_getrandom,
-        syscall_power_control,
+        syscall_system_control,
     };
     try std.testing.expectEqual(@as(usize, syscall_runtime_count), expected.len);
     for (expected, 0..) |nr, offset| {
@@ -147,6 +152,32 @@ pub const futex_pi_owner_mask: u32 = 0x3fffffff;
 pub const futex_pi_recovery: u32 = 0x40000000;
 pub const futex_pi_waiters: u32 = 0x80000000;
 pub const futex_pi_private_key: u64 = 1;
+// LPR may transpose the native leader TID and the Linux process PID in the
+// owner word. Both fields are 30-bit TIDs. An omitted pair uses native TIDs.
+pub const futex_pi_guest_tid_shift = 2;
+pub const futex_pi_leader_tid_shift = 32;
+pub const FutexPiTidSwap = struct {
+    guest: u32 = 0,
+    leader: u32 = 0,
+
+    pub fn fromOptions(options: u64) ?FutexPiTidSwap {
+        const mask: u64 = futex_pi_owner_mask;
+        const allowed = futex_pi_private_key | (mask << futex_pi_guest_tid_shift) |
+            (mask << futex_pi_leader_tid_shift);
+        if (options & ~allowed != 0) return null;
+        const guest: u32 = @intCast((options >> futex_pi_guest_tid_shift) & mask);
+        const leader: u32 = @intCast((options >> futex_pi_leader_tid_shift) & mask);
+        if ((guest == 0) != (leader == 0)) return null;
+        if (guest == leader) return .{};
+        return .{ .guest = guest, .leader = leader };
+    }
+
+    pub fn translate(self: FutexPiTidSwap, tid: u32) u32 {
+        if (tid == self.guest) return self.leader;
+        if (tid == self.leader) return self.guest;
+        return tid;
+    }
+};
 pub const FutexPiOperation = enum(u64) { lock, try_lock, unlock };
 pub const FutexPiResult = enum(u64) {
     acquired = 0,

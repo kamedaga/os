@@ -117,9 +117,10 @@ int lpr_clock_monotonic(uint64_t *nanoseconds)
 
 extern unsigned char lpr_clock_copy_seconds[], lpr_clock_copy_nanos[], lpr_clock_copy_bad[];
 extern unsigned char lpr_clock_entry_copy_seconds[], lpr_clock_entry_copy_nanos[], lpr_clock_entry_copy_bad[];
+extern unsigned char lpr_clock_read_seconds[], lpr_clock_read_fraction[];
 uintptr_t lpr_clock_copy_fault_target(uint64_t vector, uint64_t error, uint64_t rip)
 {
-    /* Only the audited timespec stores may recover. Other LPR faults
+    /* Only the audited timespec loads and stores may recover. Other LPR faults
      * retain their normal signal handling; COW faults are resolved natively. */
     if (vector == 14 && (error & 2) && !(error & 16) &&
         (rip == (uintptr_t)lpr_clock_copy_seconds || rip == (uintptr_t)lpr_clock_copy_nanos))
@@ -127,5 +128,8 @@ uintptr_t lpr_clock_copy_fault_target(uint64_t vector, uint64_t error, uint64_t 
     if (vector == 14 && (error & 2) && !(error & 16) &&
         (rip == (uintptr_t)lpr_clock_entry_copy_seconds || rip == (uintptr_t)lpr_clock_entry_copy_nanos))
         return (uintptr_t)lpr_clock_entry_copy_bad;
+    if (vector == 14 && !(error & (2 | 16)) &&
+        (rip == (uintptr_t)lpr_clock_read_seconds || rip == (uintptr_t)lpr_clock_read_fraction))
+        return (uintptr_t)lpr_clock_copy_bad;
     return 0;
 }
