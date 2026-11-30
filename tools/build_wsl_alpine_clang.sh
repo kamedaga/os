@@ -7,6 +7,7 @@ alpine_version="${ALPINE_CLANG_VERSION:-v3.22}"
 arch="${ALPINE_CLANG_ARCH:-x86_64}"
 mirror="${ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 cache="${repo_root}/.artifacts/third_party/alpine-clang-${alpine_version}-${arch}"
+desktop_lock="${repo_root}/tools/manifests/alpine-xfce-v3.22-x86_64.lock"
 out_abs="${repo_root}/${out}"
 
 mkdir -p "${cache}"
@@ -117,24 +118,32 @@ for pkg in clang20 musl-dev binutils lld20; do
   enqueue "${pkg}"
 done
 
+install_root="${tmp}/root"
+mkdir -p "${install_root}"
 for ((i = 0; i < ${#queue[@]}; ++i)); do
   pkg="${queue[$i]}"
   wanted["${pkg}"]=1
-  deps="$(package_field "${pkg}" D || true)"
-  for dep in ${deps}; do
-    enqueue "$(normalize_dep "${dep}")"
-  done
-done
-
-install_root="${tmp}/root"
-mkdir -p "${install_root}"
-for pkg in "${!wanted[@]}"; do
   version="$(package_field "${pkg}" V)"
   section="$(package_section "${pkg}")"
+  checksum=""
+  if [[ "${alpine_version}" == v3.22 && "${arch}" == x86_64 ]]; then
+    # The Clang and Mesa overlays share libraries with the installed desktop.
+    locked="$(awk -v pkg="${pkg}" '$1 !~ /^#/ && $2 == pkg { print $1, $3, $4 }' "${desktop_lock}")"
+    if [[ -n "${locked}" ]]; then
+      read -r section version checksum <<<"${locked}"
+    fi
+  fi
   apk="${cache}/${pkg}-${version}.apk"
   if [[ ! -f "${apk}" ]]; then
     curl -fsSL "${mirror}/${alpine_version}/${section}/${arch}/${pkg}-${version}.apk" -o "${apk}"
   fi
+  if [[ -n "${checksum}" ]]; then
+    printf '%s  %s\n' "${checksum}" "${apk}" | sha256sum -c --status
+  fi
+  deps="$(tar --warning=no-unknown-keyword -xOzf "${apk}" .PKGINFO | sed -n 's/^depend = //p')"
+  for dep in ${deps}; do
+    enqueue "$(normalize_dep "${dep}")"
+  done
   tar --warning=no-unknown-keyword -xzf "${apk}" -C "${install_root}"
 done
 

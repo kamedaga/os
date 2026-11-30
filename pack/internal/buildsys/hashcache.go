@@ -123,7 +123,22 @@ func (h *Hasher) hash(path string, useMemo bool) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	identity := statIdentity(info)
+	return h.hashWithIdentity(abs, statIdentity(info))
+}
+
+// The tree walker already took an lstat for this regular file. Reuse it while
+// still ignoring the memo so collateral edits to an overlay stay detectable.
+func (h *Hasher) hashCurrentWithInfo(path string, info os.FileInfo) ([]byte, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hashWithIdentity(abs, statIdentity(info))
+}
+
+func (h *Hasher) hashWithIdentity(abs string, identity fileIdentity) ([]byte, error) {
 	if entry, ok := h.persistent[abs]; ok && entry.Identity == identity && h.trustLoaded(entry) {
 		h.memo[abs] = append([]byte(nil), entry.SHA256...)
 		return append([]byte(nil), entry.SHA256...), nil
@@ -166,6 +181,21 @@ func (h *Hasher) Invalidate(paths ...string) {
 				delete(h.persistent, cached)
 				h.dirty = true
 			}
+		}
+	}
+}
+
+// Discovered dependencies name individual files. Removing their keys directly
+// avoids walking the entire cache for each header in a compiler depfile.
+func (h *Hasher) invalidateFiles(paths []string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, path := range paths {
+		// Discovery has already normalized paths to absolute paths.
+		delete(h.memo, path)
+		if _, ok := h.persistent[path]; ok {
+			delete(h.persistent, path)
+			h.dirty = true
 		}
 	}
 }

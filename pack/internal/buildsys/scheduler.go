@@ -317,7 +317,7 @@ func runRecipeWithPrefix(workspace *config.Workspace, definition config.Recipe, 
 	if err != nil {
 		return recipe, logPath, err
 	}
-	hasher.Invalidate(discovered.Files...)
+	hasher.invalidateFiles(discovered.Files)
 	discoveredInputs, err := snapshotDiscoveredInputs(workspace, discovered.Files, hasher, true)
 	if err != nil {
 		return recipe, logPath, err

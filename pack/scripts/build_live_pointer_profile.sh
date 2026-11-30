@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-toolchain="${PACHAOS_DESKTOP_TOOLCHAIN:-$repo/.artifacts/build/pine2-gtk-toolchain-b8cd1c9615669ce41e465ae5}"
+toolchain="${PACHAOS_DESKTOP_TOOLCHAIN:-$repo/.artifacts/build/pine2-gtk-toolchain}"
 output="$repo/.artifacts/live-pointer-profile"
 mkdir -p "$output"
 bwrap --unshare-user --uid 0 --gid 0 --ro-bind "$toolchain" / \

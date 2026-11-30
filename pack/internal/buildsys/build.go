@@ -78,6 +78,10 @@ func BuildKernel(workspace *config.Workspace, opts KernelOptions) (KernelResult,
 	if step == "" {
 		step = "limine"
 	}
+	if _, err := scheduleRecipes(workspace, workspace.Kernel.Needs, false, hasher, span); err != nil {
+		span.Fail("kernel prerequisites failed")
+		return KernelResult{}, err
+	}
 	span.Set(1, "hashing kernel output")
 	kernelDir := workspace.Path(workspace.Kernel.Dir)
 	output := KernelOutputPath(workspace, step)
@@ -286,7 +290,7 @@ func publishFileApp(workspace *config.Workspace, plan fileAppPlan, runs map[stri
 	}
 	recipe, recipeRan := runs[plan.RecipeID]
 	if sourceInfo.IsDir() {
-		digest, err := treeDigest(plan.SourcePath)
+		digest, err := treeDigestFor(plan.SourcePath, true, hasher)
 		if err != nil {
 			return fileAppResult{}, err
 		}
@@ -298,14 +302,17 @@ func publishFileApp(workspace *config.Workspace, plan fileAppPlan, runs map[stri
 		if err != nil {
 			return fileAppResult{}, err
 		}
-		changed := linked || !exists || !bytes.Equal(previous, digest)
+		var updatedDigest []byte
+		if !exists || !bytes.Equal(previous, digest) {
+			updatedDigest = digest
+		}
 		current := recipeOutputState{Path: plan.Source.Path, Kind: "dir", Digest: hex.EncodeToString(digest)}
 		before, existed := recipe.Before[plan.SourcePath]
 		return fileAppResult{
 			Rebuilt:         recipeRan && (!existed || !sameOutputDigest(before, current)),
-			ArtifactChanged: changed,
+			ArtifactChanged: linked || updatedDigest != nil,
 			Directory:       true,
-			DirectoryDigest: digest,
+			DirectoryDigest: updatedDigest,
 		}, nil
 	}
 	copied, err := copyFileIfChanged(plan.SourcePath, plan.Artifact, hasher)
@@ -455,10 +462,6 @@ type treeDigestEntry struct {
 	content    string
 }
 
-func treeDigest(path string) ([]byte, error) {
-	return treeDigestFor(path, true, nil)
-}
-
 func treeOutputDigest(path string, hasher *Hasher) ([]byte, error) {
 	return treeDigestFor(path, false, hasher)
 }
@@ -473,7 +476,7 @@ func treeDigestFor(path string, includeMtime bool, hasher *Hasher) ([]byte, erro
 		if err != nil {
 			return err
 		}
-		info, err := os.Lstat(item)
+		info, err := entry.Info()
 		if err != nil {
 			return err
 		}
@@ -498,6 +501,8 @@ func treeDigestFor(path string, includeMtime bool, hasher *Hasher) ([]byte, erro
 			var hashErr error
 			if hasher == nil {
 				content, hashErr = hashFileUncached(item)
+			} else if includeMtime {
+				content, hashErr = hasher.hashCurrentWithInfo(item, info)
 			} else {
 				content, hashErr = hasher.Hash(item)
 			}

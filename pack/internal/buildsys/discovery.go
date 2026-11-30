@@ -30,9 +30,27 @@ type kbuildWorkingDir struct {
 	Source string
 }
 
+type kbuildResolver struct {
+	sourceDir   string
+	buildDir    string
+	statCache   map[string]bool
+	sourceIndex map[string][]string
+}
+
 var makeWildcardPattern = regexp.MustCompile(`\$\(\s*wildcard\s+([^)]*)\)`)
 
 func discoverRecipeInputs(workspace *config.Workspace, recipe config.Recipe, env map[string]string) (discoveredPaths, error) {
+	if len(recipe.Discover) == 0 {
+		return discoveredPaths{}, nil
+	}
+	owners := make(map[string]string)
+	// Config validation prevents different recipes from declaring overlapping
+	// outputs, so a path has at most one owner.
+	for id, producer := range workspace.RecipesMap {
+		for _, output := range producer.Outputs {
+			owners[workspace.Path(output)] = id
+		}
+	}
 	files := make(map[string]bool)
 	negative := make(map[string]bool)
 	for _, source := range recipe.Discover {
@@ -54,7 +72,7 @@ func discoverRecipeInputs(workspace *config.Workspace, recipe config.Recipe, env
 			return discoveredPaths{}, fmt.Errorf("recipe %s %s discovery: %w", recipe.ID, source.Kind, err)
 		}
 		for _, path := range found.Files {
-			path, keep, err := classifyDiscoveredPath(workspace, recipe, path)
+			path, keep, err := classifyDiscoveredPath(workspace, recipe, owners, path)
 			if err != nil {
 				return discoveredPaths{}, err
 			}
@@ -64,7 +82,7 @@ func discoverRecipeInputs(workspace *config.Workspace, recipe config.Recipe, env
 			}
 		}
 		for _, path := range found.Negative {
-			path, keep, err := classifyDiscoveredPath(workspace, recipe, path)
+			path, keep, err := classifyDiscoveredPath(workspace, recipe, owners, path)
 			if err != nil {
 				return discoveredPaths{}, err
 			}
@@ -77,7 +95,7 @@ func discoverRecipeInputs(workspace *config.Workspace, recipe config.Recipe, env
 	return result, nil
 }
 
-func classifyDiscoveredPath(workspace *config.Workspace, consumer config.Recipe, path string) (string, bool, error) {
+func classifyDiscoveredPath(workspace *config.Workspace, consumer config.Recipe, owners map[string]string, path string) (string, bool, error) {
 	if !filepath.IsAbs(path) {
 		path = workspace.Path(path)
 	}
@@ -87,16 +105,15 @@ func classifyDiscoveredPath(workspace *config.Workspace, consumer config.Recipe,
 	}
 	abs = filepath.Clean(abs)
 	owner := ""
-	for _, recipe := range workspace.Recipes() {
-		for _, output := range recipe.Outputs {
-			if pathWithinAbs(abs, workspace.Path(output)) {
-				owner = recipe.ID
-				break
-			}
-		}
-		if owner != "" {
+	for candidate := abs; ; {
+		if owner = owners[candidate]; owner != "" {
 			break
 		}
+		parent := filepath.Dir(candidate)
+		if parent == candidate {
+			break
+		}
+		candidate = parent
 	}
 	if owner == consumer.ID {
 		return abs, false, nil
@@ -125,10 +142,7 @@ func discoverKbuild(buildDir string) (discoveredPaths, error) {
 	if err != nil {
 		return discoveredPaths{}, err
 	}
-	sourceIndex, err := kbuildSourceIndex(srctree)
-	if err != nil {
-		return discoveredPaths{}, err
-	}
+	resolver := kbuildResolver{sourceDir: srctree, buildDir: buildDir, statCache: make(map[string]bool)}
 	var commandFiles []string
 	err = filepath.WalkDir(buildDir, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -152,14 +166,13 @@ func discoverKbuild(buildDir string) (discoveredPaths, error) {
 	sort.Strings(commandFiles)
 	files := make(map[string]bool)
 	negative := make(map[string]bool)
-	wildcardState := make(map[string]bool)
 	for _, commandFile := range commandFiles {
 		data, readErr := os.ReadFile(commandFile)
 		if readErr != nil {
 			return discoveredPaths{}, readErr
 		}
 		values := kbuildDependencyValues(string(data))
-		workingDirs, workingDirErr := kbuildWorkingDirs(values, srctree, buildDir, commandFile, sourceIndex)
+		workingDirs, workingDirErr := resolver.workingDirs(values, commandFile)
 		if workingDirErr != nil {
 			return discoveredPaths{}, workingDirErr
 		}
@@ -167,15 +180,9 @@ func discoverKbuild(buildDir string) (discoveredPaths, error) {
 			workingDir := workingDirs[dependency.Target]
 			for _, match := range makeWildcardPattern.FindAllStringSubmatch(dependency.Value, -1) {
 				for _, token := range splitMakeWords(match[1]) {
-					resolved, exists, resolveErr := resolveKbuildPath(token, srctree, buildDir, workingDir)
+					resolved, exists, resolveErr := resolver.resolve(token, workingDir)
 					if resolveErr != nil {
 						return discoveredPaths{}, resolveErr
-					}
-					cachedExists, known := wildcardState[resolved]
-					if !known {
-						wildcardState[resolved] = exists
-					} else {
-						exists = cachedExists
 					}
 					if exists {
 						files[resolved] = true
@@ -189,7 +196,7 @@ func discoverKbuild(buildDir string) (discoveredPaths, error) {
 				if token == "" || strings.Contains(token, "$(") {
 					continue
 				}
-				resolved, exists, resolveErr := resolveKbuildPath(token, srctree, buildDir, workingDir)
+				resolved, exists, resolveErr := resolver.resolve(token, workingDir)
 				if resolveErr != nil {
 					return discoveredPaths{}, resolveErr
 				}
@@ -281,11 +288,11 @@ func kbuildSourceIndex(srctree string) (map[string][]string, error) {
 	return result, err
 }
 
-func kbuildWorkingDirs(values []kbuildDependencyValue, srctree, buildDir, commandFile string, sourceIndex map[string][]string) (map[string]kbuildWorkingDir, error) {
+func (r *kbuildResolver) workingDirs(values []kbuildDependencyValue, commandFile string) (map[string]kbuildWorkingDir, error) {
 	result := make(map[string]kbuildWorkingDir)
-	commandDir, err := filepath.Rel(buildDir, filepath.Dir(commandFile))
+	commandDir, err := filepath.Rel(r.buildDir, filepath.Dir(commandFile))
 	if err != nil || commandDir == ".." || filepath.IsAbs(commandDir) || strings.HasPrefix(commandDir, ".."+string(filepath.Separator)) {
-		return nil, fmt.Errorf("command file %s is outside build directory %s", commandFile, buildDir)
+		return nil, fmt.Errorf("command file %s is outside build directory %s", commandFile, r.buildDir)
 	}
 	var candidates []string
 	for current := filepath.Clean(commandDir); ; current = filepath.Dir(current) {
@@ -311,7 +318,7 @@ func kbuildWorkingDirs(values []kbuildDependencyValue, srctree, buildDir, comman
 		}
 		for _, candidate := range candidates {
 			workingDir := kbuildWorkingDir{Build: candidate, Source: candidate}
-			_, exists, resolveErr := resolveKbuildPath(source, srctree, buildDir, workingDir)
+			_, exists, resolveErr := r.resolve(source, workingDir)
 			if resolveErr != nil {
 				return nil, resolveErr
 			}
@@ -323,7 +330,14 @@ func kbuildWorkingDirs(values []kbuildDependencyValue, srctree, buildDir, comman
 		if _, exists := result[dependency.Target]; exists {
 			continue
 		}
-		matches := sourceIndex[filepath.Base(source)]
+		// Only a relocated submake source can require the full source scan.
+		if r.sourceIndex == nil {
+			r.sourceIndex, err = kbuildSourceIndex(r.sourceDir)
+			if err != nil {
+				return nil, err
+			}
+		}
+		matches := r.sourceIndex[filepath.Base(source)]
 		var matched string
 		for _, candidate := range matches {
 			candidate = filepath.Clean(candidate)
@@ -347,31 +361,34 @@ func kbuildWorkingDirs(values []kbuildDependencyValue, srctree, buildDir, comman
 	return result, nil
 }
 
-func resolveKbuildPath(path, srctree, buildDir string, workingDir kbuildWorkingDir) (string, bool, error) {
+// Each object repeats many of the same include and wildcard paths. Keep the
+// existence checks local to one discovery pass; the next pass observes newly
+// created inputs, including negative dependencies.
+func (r *kbuildResolver) exists(path string) (bool, error) {
+	if found, ok := r.statCache[path]; ok {
+		return found, nil
+	}
+	_, err := os.Lstat(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	r.statCache[path] = err == nil
+	return err == nil, nil
+}
+
+func (r *kbuildResolver) resolve(path string, workingDir kbuildWorkingDir) (string, bool, error) {
 	if filepath.IsAbs(path) {
 		clean := filepath.Clean(path)
-		_, err := os.Lstat(clean)
-		if err == nil {
-			return clean, true, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", false, err
-		}
-		return clean, false, nil
+		found, err := r.exists(clean)
+		return clean, found, err
 	}
-	buildRelative := filepath.Join(workingDir.Build, filepath.FromSlash(path))
-	buildPath := filepath.Clean(filepath.Join(buildDir, buildRelative))
-	if _, err := os.Lstat(buildPath); err == nil {
-		return buildPath, true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", false, err
+	buildPath := filepath.Join(r.buildDir, workingDir.Build, filepath.FromSlash(path))
+	if found, err := r.exists(buildPath); found || err != nil {
+		return buildPath, found, err
 	}
-	sourceRelative := filepath.Join(workingDir.Source, filepath.FromSlash(path))
-	sourcePath := filepath.Clean(filepath.Join(srctree, sourceRelative))
-	if _, err := os.Lstat(sourcePath); err == nil {
-		return sourcePath, true, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", false, err
+	sourcePath := filepath.Join(r.sourceDir, workingDir.Source, filepath.FromSlash(path))
+	if found, err := r.exists(sourcePath); found || err != nil {
+		return sourcePath, found, err
 	}
 	return buildPath, false, nil
 }
@@ -614,6 +631,10 @@ func globDoubleStar(root, pattern string) ([]string, error) {
 		patternPath = filepath.Join(root, filepath.FromSlash(patternPath))
 	}
 	patternPath = filepath.Clean(patternPath)
+	match, err := compilePathPattern(filepath.ToSlash(patternPath))
+	if err != nil {
+		return nil, err
+	}
 	prefix := patternPath
 	for containsGlobMeta(filepath.Base(prefix)) {
 		prefix = filepath.Dir(prefix)
@@ -622,18 +643,14 @@ func globDoubleStar(root, pattern string) ([]string, error) {
 		prefix = filepath.Dir(prefix)
 	}
 	var matches []string
-	err := filepath.WalkDir(prefix, func(path string, entry os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(prefix, func(path string, entry os.DirEntry, walkErr error) error {
 		if errors.Is(walkErr, os.ErrNotExist) {
 			return nil
 		}
 		if walkErr != nil {
 			return walkErr
 		}
-		matched, matchErr := matchPathPattern(filepath.ToSlash(patternPath), filepath.ToSlash(path))
-		if matchErr != nil {
-			return matchErr
-		}
-		if matched && entry.Type().IsRegular() {
+		if entry.Type().IsRegular() && match.MatchString(filepath.ToSlash(path)) {
 			matches = append(matches, filepath.Clean(path))
 		}
 		return nil
@@ -649,7 +666,7 @@ func containsGlobMeta(value string) bool {
 	return strings.ContainsAny(value, "*?[")
 }
 
-func matchPathPattern(pattern, value string) (bool, error) {
+func compilePathPattern(pattern string) (*regexp.Regexp, error) {
 	var expression strings.Builder
 	expression.WriteByte('^')
 	for index := 0; index < len(pattern); {
@@ -673,7 +690,7 @@ func matchPathPattern(pattern, value string) (bool, error) {
 		case '[':
 			end := strings.IndexByte(pattern[index+1:], ']')
 			if end < 0 {
-				return false, fmt.Errorf("invalid glob pattern %q", pattern)
+				return nil, fmt.Errorf("invalid glob pattern %q", pattern)
 			}
 			end += index + 1
 			expression.WriteString(pattern[index : end+1])
@@ -684,29 +701,47 @@ func matchPathPattern(pattern, value string) (bool, error) {
 		}
 	}
 	expression.WriteByte('$')
-	compiled, err := regexp.Compile(expression.String())
-	if err != nil {
-		return false, err
+	return regexp.Compile(expression.String())
+}
+
+type inputExclusion struct {
+	match    *regexp.Regexp
+	basename bool
+}
+
+func compileInputExclusions(input config.RecipeInput) ([]inputExclusion, error) {
+	compiled := make([]inputExclusion, 0, len(input.Exclude))
+	for _, pattern := range input.Exclude {
+		pattern = filepath.ToSlash(pattern)
+		match, err := compilePathPattern(pattern)
+		if err != nil {
+			return nil, err
+		}
+		compiled = append(compiled, inputExclusion{match: match, basename: !strings.Contains(pattern, "/")})
 	}
-	return compiled.MatchString(value), nil
+	return compiled, nil
+}
+
+func isExcludedInput(patterns []inputExclusion, relative string) bool {
+	relative = filepath.ToSlash(relative)
+	for _, pattern := range patterns {
+		candidate := relative
+		if pattern.basename {
+			candidate = filepath.Base(relative)
+		}
+		if pattern.match.MatchString(candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 func excludedInput(input config.RecipeInput, relative string) (bool, error) {
-	relative = filepath.ToSlash(relative)
-	for _, pattern := range input.Exclude {
-		candidate := relative
-		if !strings.Contains(pattern, "/") {
-			candidate = filepath.Base(relative)
-		}
-		matched, err := matchPathPattern(filepath.ToSlash(pattern), candidate)
-		if err != nil {
-			return false, err
-		}
-		if matched {
-			return true, nil
-		}
+	patterns, err := compileInputExclusions(input)
+	if err != nil {
+		return false, err
 	}
-	return false, nil
+	return isExcludedInput(patterns, relative), nil
 }
 
 func mapKeys(values map[string]bool) []string {

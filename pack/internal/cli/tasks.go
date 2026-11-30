@@ -57,10 +57,33 @@ func buildCommand(ctx *context) *cobra.Command {
 		Use:   "build",
 		Short: "Build artifacts",
 	}
+	cmd.AddCommand(buildAllCommand(ctx))
 	cmd.AddCommand(buildKernelCommand(ctx))
 	cmd.AddCommand(buildUserlandCommand(ctx))
 	cmd.AddCommand(buildLiveBootfsCommand(ctx))
 	cmd.AddCommand(buildLiveImageCommand(ctx))
+	return cmd
+}
+
+func buildAllCommand(ctx *context) *cobra.Command {
+	var image bool
+	cmd := &cobra.Command{
+		Use:   "all",
+		Short: "Build the Limine kernel and all enabled userland recipes",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			selection := allStages()
+			if image {
+				return prepareLimineBootImage(ctx, &qemu.Options{}, selection)
+			}
+			_, userland, err := buildLimineArtifacts(ctx, selection)
+			if err != nil {
+				return err
+			}
+			return markDirtyArtifacts(ctx, userland.ChangedArtifacts)
+		},
+	}
+	cmd.Flags().BoolVar(&image, "image", false, "also sync rootfs and package a Limine boot image")
 	return cmd
 }
 
@@ -309,8 +332,9 @@ func qemuLimineCommand(ctx *context) *cobra.Command {
 	return cmd
 }
 
-func prepareLimineBootImage(ctx *context, opts *qemu.Options, selection prepareSelection) error {
+func buildLimineArtifacts(ctx *context, selection prepareSelection) (string, buildsys.UserlandResult, error) {
 	kernelOutput := buildsys.KernelOutputPath(ctx.workspace, "limine")
+	var userland buildsys.UserlandResult
 	if selection.Kernel {
 		ui.Task("build:kernel:limine")
 		kernel, err := buildsys.BuildKernel(ctx.workspace, buildsys.KernelOptions{
@@ -318,7 +342,7 @@ func prepareLimineBootImage(ctx *context, opts *qemu.Options, selection prepareS
 			Progress:     ui.NewProgressReporter(),
 		})
 		if err != nil {
-			return err
+			return "", userland, err
 		}
 		ui.KeyValues("Kernel", [][2]string{
 			{"step", kernel.Step},
@@ -326,20 +350,26 @@ func prepareLimineBootImage(ctx *context, opts *qemu.Options, selection prepareS
 			{"output", ctx.workspace.Rel(kernel.Output)},
 		})
 	} else if err := requireFile(kernelOutput, "kernel output (add --only kernel)"); err != nil {
-		return err
+		return "", userland, err
 	}
 
-	var userland buildsys.UserlandResult
 	if selection.Userland {
 		ui.Task("build:userland")
 		result, err := buildsys.BuildUserland(ctx.workspace, buildsys.UserlandOptions{AppIDs: selection.Apps, Progress: ui.NewProgressReporter()})
 		if err != nil {
-			return err
+			return "", userland, err
 		}
 		printUserland(result)
 		userland = result
 	}
+	return kernelOutput, userland, nil
+}
 
+func prepareLimineBootImage(ctx *context, opts *qemu.Options, selection prepareSelection) error {
+	kernelOutput, userland, err := buildLimineArtifacts(ctx, selection)
+	if err != nil {
+		return err
+	}
 	if err := runRootfsSync(ctx, userland, false); err != nil {
 		return err
 	}

@@ -108,11 +108,11 @@ func TestKbuildDiscoveryResolvesSubmakeVpath(t *testing.T) {
 
 func TestDiscoveredCrossRecipeOutputRequiresNeeds(t *testing.T) {
 	root := t.TempDir()
-	producer := filepath.Join(root, ".artifacts", "producer.out")
+	producer := filepath.Join(root, ".artifacts", "producer", "include", "generated.h")
 	mustWriteDiscoveryFile(t, producer, "generated")
 	mustWriteDiscoveryFile(t, filepath.Join(root, ".artifacts", "deps", "app.d"), "app: "+producer+"\n")
 	workspace := &config.Workspace{Root: root, Artifacts: ".artifacts", RecipesMap: map[string]config.Recipe{
-		"producer": {ID: "producer", Outputs: []string{".artifacts/producer.out"}},
+		"producer": {ID: "producer", Outputs: []string{".artifacts/producer"}},
 		"consumer": {ID: "consumer", Discover: []config.Discovery{{Kind: "depfile", Glob: ".artifacts/deps/*.d"}}},
 	}}
 	_, err := discoverRecipeInputs(workspace, workspace.RecipesMap["consumer"], environmentMap(os.Environ()))

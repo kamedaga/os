@@ -31,6 +31,12 @@ KBUILD_KCONFIG="$kbuild_kconfig" \
     "$source_tree/kobox/manifest/profiles/virtio_gpu_virgl.config" \
     "$source_tree/kobox/task/config" \
     "$source_tree/kobox/boot/config"
+# Keep ARCH consistent with the provider build, and choose 64-bit explicitly
+# because tinyconfig can select 32-bit. Match the hosted AMDGPU driver's CPU ABI.
+"$source_tree/scripts/config" --file "$canonical/.config" --enable 64BIT \
+    --disable VMAP_STACK --disable X86_KERNEL_IBT \
+    --disable X86_INTEL_MEMORY_PROTECTION_KEYS --disable X86_VSYSCALL_EMULATION \
+    --disable ISA_DMA_API
 make -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 \
     KBUILD_KCONFIG="$kbuild_kconfig" olddefconfig
 pacgo_make "$jobs" -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 \

@@ -12,6 +12,7 @@ storage:
 kernel:
   dir: "kernel"
   step: "limine"
+  needs: ["live_console_assets"]
 disk:
   image: ".artifacts/disk.img"
   sizeMiB: 4096
@@ -132,13 +133,13 @@ recipes:
     outputs: [".artifacts/userland-fixtures/virtio-gpu-sysfs/dev/udmabuf"]
   wsl_alpine_clang:
     run: ["bash", "tools/build_wsl_alpine_clang.sh"]
-    tools: ["bash", "awk", "curl", "dirname", "du", "grep", "mkdir", "mktemp", "mv", "python3", "readelf", "rm", "sha256sum", "tar"]
-    inputs: ["tools/build_wsl_alpine_clang.sh"]
+    tools: ["bash", "awk", "curl", "dirname", "du", "grep", "mkdir", "mktemp", "mv", "python3", "readelf", "rm", "sed", "sha256sum", "tar"]
+    inputs: ["tools/build_wsl_alpine_clang.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock"]
     outputs: [".artifacts/userland-fixtures/alpine-clang-root"]
   wsl_drm_prime_smoke:
     run: ["bash", "tools/build_wsl_drm_prime_smoke.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_drm_prime_smoke.sh", "userland/fixtures/src/wsl_musl/lpr_drm_prime_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_drm_prime_smoke.elf"]
   wsl_alpine_mesa:
@@ -152,17 +153,17 @@ recipes:
     tools: ["bash", "python3"]
     needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_alpine_input.sh", "tools/build_wsl_alpine_mesa.sh"]
-    outputs: [".artifacts/userland-fixtures/alpine-input-root"]
+    outputs: [".artifacts/userland-fixtures/alpine-input-root", ".artifacts/userland-fixtures/alpine-input-dev-root"]
   wsl_alpine_sway:
     run: ["bash", "tools/build_wsl_alpine_sway.sh"]
     tools: ["bash", "python3"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "wsl_alpine_input"]
     inputs: ["tools/build_wsl_alpine_sway.sh", "tools/build_wsl_alpine_mesa.sh", "tools/build_wsl_alpine_input.sh", "tools/copy_lpr_linux_musl.sh"]
     outputs: [".artifacts/userland-fixtures/alpine-sway-root"]
   wsl_alpine_xfce:
     run: ["bash", "tools/build_wsl_alpine_xfce.sh"]
     tools: ["bash", "python3"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "wsl_alpine_input"]
     inputs: ["tools/build_wsl_alpine_xfce.sh", "tools/rootfs_overlay.py", "tools/stage_void_webkit.py", "tools/manifests/alpine-epiphany-v3.22-x86_64.lock", "tools/manifests/void-webkit-x86_64-musl.lock", "tools/manifests/void-linux-public.pem", "userland/fixtures/linux/epiphany-launcher.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock", "tools/manifests/alpine-libreoffice-v3.22-x86_64.lock", "userland/fixtures/linux/libreoffice-launcher.sh", "tools/build_wsl_alpine_mesa.sh", "tools/build_wsl_alpine_input.sh", "tools/copy_lpr_linux_musl.sh"]
     outputs: [".artifacts/userland-fixtures/alpine-xfce-root"]
   alpine_plasma:
@@ -192,7 +193,7 @@ recipes:
     run: ["bash", "tools/build_wsl_pine2_gtk.sh", ".artifacts/userland-fixtures/pine2-gtk-root"]
     tools: ["bash", "cmake", "python3", "meson"]
     inputs: ["tools/build_wsl_pine2_gtk.sh", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-pine2-build-v3.22-x86_64.lock", "third_party/pine2-gtk/meson.build", "third_party/pine2-gtk/.dockerignore", "third_party/pine2-gtk/src", "third_party/pine2-gtk/data", "third_party/pine2-gtk/tools/build-musl.sh", "third_party/pine2-gtk/tools/Dockerfile.musl", "third_party/pine2-gtk/LICENSE", "third_party/pine2-gtk/LICENSE.md", "third_party/pine2-gtk/LICENSE.txt", "third_party/pine2-gtk/COPYING", "third_party/pine2-gtk/COPYING.md", "third_party/pine2-gtk/COPYING.txt", "pack/scripts/lib/jobs.sh"]
-    outputs: [".artifacts/userland-fixtures/pine2-gtk-root"]
+    outputs: [".artifacts/userland-fixtures/pine2-gtk-root", ".artifacts/build/pine2-gtk-toolchain/.ready"]
   wsl_sway_launcher_lpr_tsc_calibrate:
     run: ["bash", "tools/build_wsl_sway_launcher.sh", ".artifacts/userland-fixtures/lpr_tsc_calibrate.elf", "userland/fixtures/src/wsl_musl/lpr_tsc_calibrate.c"]
     tools: ["bash"]
@@ -208,7 +209,7 @@ recipes:
   wsl_glycin_app_probe:
     run: ["bash", "tools/build_wsl_glycin_app_probe.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_xfce"]
     inputs: ["tools/build_wsl_glycin_app_probe.sh", "tools/build_wsl_alpine_xfce.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock", "userland/fixtures/src/wsl_musl/lpr_glycin_app_probe.c"]
     outputs: [".artifacts/userland-fixtures/lpr_glycin_app_probe.elf"]
   wsl_glycin_timing_trace:
@@ -220,7 +221,7 @@ recipes:
   wsl_udev_discovery:
     run: ["bash", "tools/build_wsl_udev_discovery.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_input"]
     inputs: ["tools/build_wsl_udev_discovery.sh", "userland/fixtures/src/wsl_musl/lpr_udev_discovery.c", "tools/build_wsl_alpine_input.sh"]
     outputs: [".artifacts/userland-fixtures/lpr_udev_discovery.elf"]
   wsl_sway_launcher_default:
@@ -235,16 +236,21 @@ recipes:
     needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_sway_launcher.sh", "userland/fixtures/src/wsl_musl/lpr_sway_event_monitor.c"]
     outputs: [".artifacts/userland-fixtures/lpr_sway_event_monitor.elf"]
+  alpine_wayland_dev:
+    run: ["bash", "pack/scripts/fetch_alpine_wayland_dev.sh"]
+    tools: ["bash", "python3", "tar"]
+    inputs: ["pack/scripts/fetch_alpine_wayland_dev.sh", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-wayland-dev-v3.22-x86_64.lock"]
+    outputs: [".artifacts/userland-fixtures/alpine-wayland-dev-root"]
   wsl_wayland_shm_client:
     run: ["bash", "tools/build_wsl_wayland_shm_client.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_xfce", "alpine_wayland_dev"]
     inputs: ["tools/build_wsl_wayland_shm_client.sh", "pack/scripts/fetch_alpine_wayland_dev.sh", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-wayland-dev-v3.22-x86_64.lock", "tools/build_wsl_alpine_xfce.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock", "userland/fixtures/src/wsl_musl/lpr_wayland_shm_client.c"]
     outputs: [".artifacts/userland-fixtures/lpr_wayland_shm_client.elf"]
   wsl_wayland_animation_bench:
     run: ["bash", "tools/build_wsl_wayland_animation_bench.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_xfce", "alpine_wayland_dev"]
     inputs: ["tools/build_wsl_wayland_animation_bench.sh", "pack/scripts/fetch_alpine_wayland_dev.sh", "pack/scripts/alpine_packages.py", "tools/manifests/alpine-wayland-dev-v3.22-x86_64.lock", "tools/build_wsl_alpine_xfce.sh", "tools/manifests/alpine-xfce-v3.22-x86_64.lock", "userland/fixtures/src/wsl_musl/lpr_wayland_animation_bench.c", "userland/gpud/include/gpud/drm_kms_abi.h", "userland/inputd/include/inputd/ipc_protocol.h"]
     outputs: [".artifacts/userland-fixtures/lpr_wayland_animation_bench.elf"]
   wsl_alpine_go:
@@ -289,12 +295,14 @@ recipes:
     outputs: [".artifacts/installer-tools/sbin/mkfs.fat", ".artifacts/installer-tools/sbin/mke2fs", ".artifacts/installer-tools/sbin/e2fsck", ".artifacts/installer-tools/etc/mke2fs.conf", ".artifacts/installer-tools/usr/bin/mtools", ".artifacts/installer-tools/usr/lib/libblkid.so.1.1.0", ".artifacts/installer-tools/usr/lib/libeconf.so.0.6.2", ".artifacts/installer-tools/usr/lib/libcom_err.so.2.1", ".artifacts/installer-tools/usr/lib/libe2p.so.2.3", ".artifacts/installer-tools/usr/lib/libext2fs.so.2.4", ".artifacts/installer-tools/usr/lib/libuuid.so.1.3.0"]
   live_frame_profile:
     run: ["bash", "pack/scripts/build_live_frame_profile.sh"]
-    tools: ["bash", "gcc"]
+    tools: ["bash", "bwrap", "readelf"]
+    needs: ["wsl_pine2_gtk"]
     inputs: ["pack/scripts/build_live_frame_profile.sh", "tests/live_desktop_frame_profile.c", "tests/live_clock_rate.c", "tests/live_desktop_frame_profile.h", "tests/live_desktop_frame_trace.c", "tests/live_desktop_frame_trace_unit.c"]
     outputs: [".artifacts/live-desktop-frame-profile/frame-profile.tar.gz"]
   live_pointer_profile:
     run: ["bash", "pack/scripts/build_live_pointer_profile.sh"]
-    tools: ["bash", "gcc"]
+    tools: ["bash", "bwrap", "readelf"]
+    needs: ["wsl_pine2_gtk"]
     inputs: ["pack/scripts/build_live_pointer_profile.sh", "tests/live_pointer_profile.c"]
     outputs: [".artifacts/live-pointer-profile/pointer-profile.elf"]
   installer_progress:
@@ -638,7 +646,7 @@ recipes:
   wsl_libinput_smoke:
     run: ["bash", "tools/build_wsl_libinput_smoke.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_input"]
     inputs: ["tools/build_wsl_libinput_smoke.sh", "tools/build_wsl_alpine_input.sh", "userland/fixtures/src/wsl_musl/lpr_libinput_seatd_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_libinput_seatd_smoke.elf"]
   lpr_pthread_smoke_lpr_exec_pipe_race_smoke:
@@ -662,31 +670,31 @@ recipes:
   wsl_mesa_inventory_default:
     run: ["bash", "tools/build_wsl_mesa_inventory.sh"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_mesa_inventory.sh", "tools/build_wsl_alpine_mesa.sh", "userland/fixtures/src/wsl_musl/lpr_mesa_inventory.c"]
     outputs: [".artifacts/userland-fixtures/lpr_mesa_inventory.elf"]
   wsl_mesa_inventory_lpr_drm_restart_smoke:
     run: ["bash", "tools/build_wsl_mesa_inventory.sh", ".artifacts/userland-fixtures/lpr_drm_restart_smoke.elf", "userland/fixtures/src/wsl_musl/lpr_drm_restart_smoke.c"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_mesa_inventory.sh", "tools/build_wsl_alpine_mesa.sh", "userland/fixtures/src/wsl_musl/lpr_drm_restart_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_drm_restart_smoke.elf"]
   wsl_mesa_inventory_lpr_mesa_cube_smoke:
     run: ["bash", "tools/build_wsl_mesa_inventory.sh", ".artifacts/userland-fixtures/lpr_mesa_cube_smoke.elf", "userland/fixtures/src/wsl_musl/lpr_mesa_cube_smoke.c"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_mesa_inventory.sh", "tools/build_wsl_alpine_mesa.sh", "userland/fixtures/src/wsl_musl/lpr_mesa_cube_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_mesa_cube_smoke.elf"]
   wsl_mesa_inventory_lpr_mesa_multi_smoke:
     run: ["bash", "tools/build_wsl_mesa_inventory.sh", ".artifacts/userland-fixtures/lpr_mesa_multi_smoke.elf", "userland/fixtures/src/wsl_musl/lpr_mesa_multi_smoke.c"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_mesa_inventory.sh", "tools/build_wsl_alpine_mesa.sh", "userland/fixtures/src/wsl_musl/lpr_mesa_multi_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_mesa_multi_smoke.elf"]
   wsl_mesa_inventory_lpr_drm_page_flip_smoke:
     run: ["bash", "tools/build_wsl_mesa_inventory.sh", ".artifacts/userland-fixtures/lpr_drm_page_flip_smoke.elf", "userland/fixtures/src/wsl_musl/lpr_drm_page_flip_smoke.c"]
     tools: ["bash"]
-    needs: ["wsl_alpine_clang", "copy_lpr_linux_musl"]
+    needs: ["wsl_alpine_mesa", "copy_lpr_linux_musl"]
     inputs: ["tools/build_wsl_mesa_inventory.sh", "tools/build_wsl_alpine_mesa.sh", "userland/fixtures/src/wsl_musl/lpr_drm_page_flip_smoke.c"]
     outputs: [".artifacts/userland-fixtures/lpr_drm_page_flip_smoke.elf"]
   kobox2_protocol_check:
@@ -772,8 +780,8 @@ recipes:
     outputs: [".artifacts/userland-fixtures/lpr-chibicc-toolchain-root"]
   libuinet:
     run: ["bash", "pack/scripts/download_libuinet.sh", ".artifacts/third_party/libuinet"]
-    tools: ["bash"]
-    inputs: ["pack/scripts/download_libuinet.sh"]
+    tools: ["bash", "git", "dirname", "mkdir", "rm", "cat", "cp", "grep", "perl"]
+    inputs: ["pack/scripts/download_libuinet.sh", "pack/scripts/apply_libuinet_pachaos_overlay.sh", "third_party/libuinet/pachaos_overlay"]
     outputs: [".artifacts/third_party/libuinet"]
   cmake_app_pachaos_capsule:
     run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/pachaos_capsule/CMakeLists.txt", ".artifacts/cmake/pachaos_capsule", "pachaos_capsule"]
@@ -791,7 +799,7 @@ recipes:
     outputs: [".artifacts/cmake/unixd/unixd.elf"]
   cmake_app_netd:
     run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/netd/CMakeLists.txt", ".artifacts/cmake/netd", "netd"]
-    tools: ["bash", "clang", "cmake", "ninja", "python3", "ar", "ld.lld", "sed", "grep", "cat", "cp", "dirname", "ln", "mkdir", "mv", "readlink", "realpath", "rm", "sort", "tr", "xargs", "ranlib"]
+    tools: ["bash", "clang", "cmake", "ninja", "python3", "ar", "ld.lld", "sed", "grep", "cat", "cp", "dirname", "ln", "mkdir", "mv", "readlink", "realpath", "rm", "sort", "tr", "xargs", "ranlib", "git", "make", "perl"]
     needs: ["native_syscall_numbers", "musl_libc"]
     inputs: ["userland/netd/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
     discover: [{kind: ninja, dir: ".artifacts/cmake/netd"}]
@@ -863,7 +871,7 @@ recipes:
     tools: ["bash", "clang-18", "make", "python3", "nix"]
     needs: ["kobox2_protocol_check"]
     inputs: ["pack/scripts/build_storage_package.sh", "pack/scripts/lib/jobs.sh", {path: "kobox2/linux-sandbox/kobox", exclude: ["*.c", "*.h", "*.S"]}, "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src"]
-    discover: [{kind: kbuild, dir: ".artifacts/kobox2-storage-production-canonical"}, {kind: kbuild-dir-file, dir: ".artifacts/kobox2-storage-production/provider-kbuild-dir"}, {kind: depfile, glob: ".artifacts/kobox2-storage-production/runtime/**/*.d"}, {kind: depfile, glob: ".artifacts/kobox2-storage-production/provider/**/*.d"}, {kind: depfile, glob: ".artifacts/kobox2-storage-production/manifest-build/**/*.d"}]
+    discover: [{kind: kbuild, dir: ".artifacts/kobox2-storage-production-canonical"}, {kind: kbuild-dir-file, dir: ".artifacts/kobox2-storage-production/provider-kbuild-dir"}, {kind: depfile, glob: ".artifacts/kobox2-storage-production/runtime/**/*.d"}, {kind: depfile, glob: ".artifacts/kobox2-storage-production/manifest-build/**/*.d"}]
     outputs: [".artifacts/kobox2-storage-production/pci-package"]
   storage_sandbox:
     run: ["bash", "pack/scripts/build_storage_sandbox.sh"]
@@ -1004,7 +1012,7 @@ recipes:
     outputs: [".artifacts/third_party/zydis-v4.1.1/tree"]
   live_console_assets:
     run: ["bash", "pack/scripts/prepare_live_console_assets.sh"]
-    tools: ["bash", "git", "flock", "sha256sum", "perl", "gzip", "xxd", "cp", "dirname", "mkdir", "mv", "rm"]
+    tools: ["bash", "git", "flock", "sha256sum", "perl", "gzip", "xxd", "curl", "dpkg-deb", "cp", "dirname", "mkdir", "mv", "rm"]
     inputs: ["pack/scripts/prepare_live_console_assets.sh"]
     outputs: [".artifacts/third_party/libvterm-0.3.3/build"]
   filed:

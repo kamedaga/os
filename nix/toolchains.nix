@@ -99,6 +99,7 @@ in
     gcc
     go
     gptfdisk
+    limine
     lld
     linuxLlvm18
     mtools

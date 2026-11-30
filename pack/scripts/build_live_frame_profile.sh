@@ -3,7 +3,7 @@
 # Build our diagnostic client/interposer, never modify the OSS dependency tree.
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
-toolchain="${PACHAOS_DESKTOP_TOOLCHAIN:-$repo/.artifacts/build/pine2-gtk-toolchain-b8cd1c9615669ce41e465ae5}"
+toolchain="${PACHAOS_DESKTOP_TOOLCHAIN:-$repo/.artifacts/build/pine2-gtk-toolchain}"
 output="$repo/.artifacts/live-desktop-frame-profile"
 [[ -x "$toolchain/usr/bin/gcc" && -f "$toolchain/usr/include/GL/glx.h" ]] || {
     echo 'Desktop development toolchain missing; set PACHAOS_DESKTOP_TOOLCHAIN.' >&2

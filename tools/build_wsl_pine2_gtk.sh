@@ -57,8 +57,8 @@ if [[ ! -f "${archive}" ]] ||
 fi
 
 toolchain_key="$(sha256sum "${lock}" "${dockerfile}" | sha256sum | cut -c1-24)"
-toolchain="${repo_root}/.artifacts/build/pine2-gtk-toolchain-${toolchain_key}"
-if [[ ! -f "${toolchain}/.ready" ]]; then
+toolchain="${repo_root}/.artifacts/build/pine2-gtk-toolchain"
+if [[ ! -f "${toolchain}/.ready" || "$(cat "${toolchain}/.ready")" != "${toolchain_key}" ]]; then
   rm -rf "${toolchain}"
   python3 "${package_helper}" materialize \
     --lock "${lock}" --branch v3.22 --arch x86_64 \
@@ -84,7 +84,7 @@ if [[ ! -f "${toolchain}/.ready" ]]; then
       cmake --install /build
     ' sh "$inner_jobs"
   pacgo_release_jobs
-  touch "${toolchain}/.ready"
+  printf '%s\n' "${toolchain_key}" > "${toolchain}/.ready"
 fi
 
 build_key="$(sha256sum "${lock}" "${dockerfile}" "${project_dir}/meson.build" \

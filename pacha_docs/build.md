@@ -30,6 +30,19 @@ nix develop
 
 ## Build
 
+カーネルと有効な userland レシピをまとめてビルドする。既存の rootfs は更新しない。
+
+```bash
+./pacgo build all
+```
+
+Alpine のミラーから lock にある APK を取得できない場合は、同じ版を保持する
+ミラーを `ALPINE_MIRROR` と `PACHAOS_ALPINE_MIRROR` で指定する。固定版の
+APK は lock に記録した SHA-256 で検証する。
+
+QEMU を起動せずに rootfs、BOOTFS、Limine イメージまで更新する場合は
+`./pacgo build all --image` を使う。rootfs にあるゲスト内の変更については下記「Sync」の注意を参照。
+
 userland の生成物を更新（既存 rootfs は変更しない）:
 
 ```bash
@@ -155,7 +168,8 @@ app の外にある source は独立した recipe とし、consumer は `needs` 
 - `zydis_source`: `pack/scripts/download_zydis.sh` が pin した Zydis / Zycore を lock 下で
   一度だけ取得し、`.git` のない tree を `.artifacts/third_party/zydis-v4.1.1/tree` に置く。
 - `live_console_assets`: libvterm の生成 table と console font を
-  `.artifacts/third_party/libvterm-0.3.3/build` に組み立てる。
+  `.artifacts/third_party/libvterm-0.3.3/build` に組み立てる。カーネルと
+  `seed0root` のビルドがこのレシピを実行する。
 - `kobox2_protocol_check`: `kobox2/protocol/schema` から生成済み header が最新かを検査する。
   protocol の consumer は schema ではなく `arch`、`generated`、`include`、`src` を宣言し、
   この check を `needs` にする。

@@ -33,8 +33,9 @@ type Workspace struct {
 }
 
 type Kernel struct {
-	Dir  string `yaml:"dir"`
-	Step string `yaml:"step"`
+	Dir   string   `yaml:"dir"`
+	Step  string   `yaml:"step"`
+	Needs []string `yaml:"needs"`
 }
 
 type Disk struct {
@@ -250,6 +251,11 @@ func (w *Workspace) defaults() {
 }
 
 func (w *Workspace) validate() error {
+	for _, need := range w.Kernel.Needs {
+		if _, ok := w.RecipesMap[need]; !ok {
+			return fmt.Errorf("kernel needs unknown recipe %s", need)
+		}
+	}
 	ids := make([]string, 0, len(w.RecipesMap))
 	for id := range w.RecipesMap {
 		ids = append(ids, id)

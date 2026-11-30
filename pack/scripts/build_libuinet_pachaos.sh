@@ -2,7 +2,9 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-src_rel="${LIBUINET_SOURCE_DIR:-.artifacts/third_party/libuinet}"
+# make config and make clean write into their checkout. Keep them away from
+# the tree published by pacgo's libuinet source recipe.
+src_rel="${LIBUINET_SOURCE_DIR:-.artifacts/build/libuinet-source}"
 src="${repo_root}/${src_rel}"
 out_rel="${LIBUINET_PACHAOS_OUT:-.artifacts/libuinet-pachaos}"
 out="${repo_root}/${out_rel}"

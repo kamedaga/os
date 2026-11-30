@@ -138,6 +138,10 @@ func snapshotRecipeInputs(workspace *config.Workspace, recipe config.Recipe, has
 			continue
 		}
 		input := configured[filepath.Clean(dependency)]
+		patterns, err := compileInputExclusions(input)
+		if err != nil {
+			return nil, fmt.Errorf("recipe %s input %s exclude: %w", recipe.ID, input.Path, err)
+		}
 		err = filepath.WalkDir(dependency, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
@@ -156,11 +160,7 @@ func snapshotRecipeInputs(workspace *config.Workspace, recipe config.Recipe, has
 			if relErr != nil {
 				return relErr
 			}
-			excluded, excludeErr := excludedInput(input, relative)
-			if excludeErr != nil {
-				return fmt.Errorf("recipe %s input %s exclude: %w", recipe.ID, input.Path, excludeErr)
-			}
-			if excluded {
+			if isExcludedInput(patterns, relative) {
 				return nil
 			}
 			return addFile(path)
