@@ -8,6 +8,7 @@ mkdir -p .artifacts/fs-cutover-filed-tests
   -fsanitize=address,undefined -fno-omit-frame-pointer \
   -Ikobox2/protocol/include -Ikobox2/protocol/generated/include \
   -Iuserland/filed/include -Iuserland/libipc/include -Iuserland/libpacha/include \
+  -Iuserland/personality/include \
   userland/filed/tests/abi_test.c userland/filed/src/exec_payload.c \
   userland/filed/src/exec/linux_lpr/script.c \
   -o .artifacts/fs-cutover-filed-tests/abi-test
@@ -16,7 +17,7 @@ mkdir -p .artifacts/fs-cutover-filed-tests
   -fsanitize=address,undefined -fno-omit-frame-pointer \
   -Ikobox2/protocol/include -Ikobox2/protocol/generated/include \
   -Iuserland/filed/include -Iuserland/libipc/include -Iuserland/libpacha/include \
-  -Iuserland/filed/src \
+  -Iuserland/filed/src -Iuserland/personality/include \
   userland/filed/tests/shebang_test.c userland/filed/src/exec_payload.c \
   userland/filed/src/exec/linux_lpr/script.c \
   -o .artifacts/fs-cutover-filed-tests/shebang-test

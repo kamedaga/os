@@ -42,25 +42,6 @@ void lpr_linux_register_thread_signal_hint(lpr_signal_thread_state_t *state)
 enum {
     LPR_SIGNAL_FRAME_MAGIC = 0x5349474652414d45ull,
     LPR_SIGNAL_RED_ZONE = 128,
-    LPR_GREG_R8 = 0,
-    LPR_GREG_R9 = 1,
-    LPR_GREG_R10 = 2,
-    LPR_GREG_R11 = 3,
-    LPR_GREG_R12 = 4,
-    LPR_GREG_R13 = 5,
-    LPR_GREG_R14 = 6,
-    LPR_GREG_R15 = 7,
-    LPR_GREG_RDI = 8,
-    LPR_GREG_RSI = 9,
-    LPR_GREG_RBP = 10,
-    LPR_GREG_RBX = 11,
-    LPR_GREG_RDX = 12,
-    LPR_GREG_RAX = 13,
-    LPR_GREG_RCX = 14,
-    LPR_GREG_RSP = 15,
-    LPR_GREG_RIP = 16,
-    LPR_GREG_EFL = 17,
-    LPR_GREG_CSGSFS = 18,
 };
 
 typedef struct lpr_pacha_trap_frame {
@@ -97,36 +78,6 @@ typedef struct lpr_pacha_signal_frame {
     unsigned char x_state[832];
 } lpr_pacha_signal_frame_t;
 
-typedef struct lpr_linux_siginfo {
-    int32_t si_signo;
-    int32_t si_errno;
-    int32_t si_code;
-    uint32_t reserved0;
-    uint64_t payload[14];
-} lpr_linux_siginfo_t;
-
-typedef struct lpr_linux_stack {
-    uint64_t ss_sp;
-    uint32_t ss_flags;
-    uint32_t reserved0;
-    uint64_t ss_size;
-} lpr_linux_stack_t;
-
-typedef struct lpr_linux_mcontext {
-    uint64_t gregs[23];
-    uint64_t fpregs;
-    uint64_t reserved[8];
-} lpr_linux_mcontext_t;
-
-typedef struct lpr_linux_ucontext {
-    uint64_t uc_flags;
-    uint64_t uc_link;
-    lpr_linux_stack_t uc_stack;
-    lpr_linux_mcontext_t uc_mcontext;
-    uint64_t uc_sigmask[16];
-    unsigned char fpregs_mem[512];
-} lpr_linux_ucontext_t;
-
 typedef struct lpr_linux_signal_frame {
     uint64_t magic;
     uint64_t signo;
@@ -147,9 +98,6 @@ _Static_assert(__builtin_offsetof(lpr_pacha_signal_frame_t, size) == PACHAOS_PRO
 _Static_assert(LPR_NATIVE_SIGNAL_RED_ZONE_BYTES == LPR_SIGNAL_RED_ZONE, "native signal red zone size");
 _Static_assert(LPR_NATIVE_SIGNAL_FRAME_BYTES == PACHAOS_PROCESS_SIGNAL_FRAME_SIZE, "native signal frame layout size");
 _Static_assert(LPR_NATIVE_SIGNAL_RUNTIME_STACK_BYTES == PACHAOS_PROCESS_SIGNAL_RUNTIME_STACK_SIZE, "native signal runtime stack size");
-_Static_assert(sizeof(lpr_linux_siginfo_t) == 128, "Linux siginfo size");
-_Static_assert(sizeof(lpr_linux_mcontext_t) == 256, "Linux mcontext size");
-_Static_assert(sizeof(lpr_linux_ucontext_t) == 936, "Linux ucontext size");
 _Static_assert(offsetof(lpr_linux_signal_frame_t, handler) == 16, "signal handler offset");
 _Static_assert(offsetof(lpr_linux_signal_frame_t, info) == 1056, "signal info offset");
 _Static_assert(offsetof(lpr_linux_signal_frame_t, ucontext) == 1184, "signal ucontext offset");

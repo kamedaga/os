@@ -4,11 +4,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int lpr_exec_script_space(unsigned char c)
-{
-    return c == ' ' || c == '\t';
-}
-
 int lpr_exec_parse_shebang(
     const unsigned char *prefix,
     size_t prefix_length,
@@ -17,61 +12,8 @@ int lpr_exec_parse_shebang(
     char *out_argument,
     size_t argument_capacity)
 {
-    if (prefix == NULL || out_interpreter == NULL || interpreter_capacity == 0 ||
-        out_argument == NULL || argument_capacity == 0 ||
-        prefix_length > LPR_EXEC_SCRIPT_PREFIX_BYTES)
-    {
-        return -22;
-    }
-    out_interpreter[0] = '\0';
-    out_argument[0] = '\0';
-    if (prefix_length == LPR_EXEC_SCRIPT_PREFIX_BYTES) {
-        prefix_length--;
-    }
-    if (prefix_length < 2 || prefix[0] != '#' || prefix[1] != '!') {
-        return 0;
-    }
-
-    size_t line_end = 2;
-    while (line_end < prefix_length && prefix[line_end] != '\n' && prefix[line_end] != '\0') {
-        ++line_end;
-    }
-    while (line_end > 2 && lpr_exec_script_space(prefix[line_end - 1u])) {
-        --line_end;
-    }
-
-    size_t interpreter_start = 2;
-    while (interpreter_start < line_end && lpr_exec_script_space(prefix[interpreter_start])) {
-        ++interpreter_start;
-    }
-    if (interpreter_start == line_end) {
-        return -8;
-    }
-    size_t interpreter_end = interpreter_start;
-    while (interpreter_end < line_end && !lpr_exec_script_space(prefix[interpreter_end])) {
-        ++interpreter_end;
-    }
-    const size_t interpreter_length = interpreter_end - interpreter_start;
-    if (interpreter_length + 1u > interpreter_capacity) {
-        return -8;
-    }
-    memcpy(out_interpreter, prefix + interpreter_start, interpreter_length);
-    out_interpreter[interpreter_length] = '\0';
-
-    size_t argument_start = interpreter_end;
-    while (argument_start < line_end && lpr_exec_script_space(prefix[argument_start])) {
-        ++argument_start;
-    }
-    if (argument_start < line_end) {
-        const size_t argument_length = line_end - argument_start;
-        if (argument_length + 1u > argument_capacity) {
-            out_interpreter[0] = '\0';
-            return -8;
-        }
-        memcpy(out_argument, prefix + argument_start, argument_length);
-        out_argument[argument_length] = '\0';
-    }
-    return 1;
+    return lpr_parse_shebang(prefix, prefix_length, out_interpreter, interpreter_capacity,
+                             out_argument, argument_capacity);
 }
 
 static int append_string(char *strings, size_t capacity, uint64_t *used,

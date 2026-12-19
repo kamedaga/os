@@ -265,6 +265,10 @@ static void test_linux_line_cutoff(void)
         1);
     if (strlen(interpreter) != 252) fail("255 byte interpreter length");
     expect_string("byte 256 ignored", argument, "");
+    prefix[254] = 'x';
+    expect_status("truncated interpreter rejected",
+        lpr_exec_parse_shebang(prefix, sizeof(prefix), interpreter, sizeof(interpreter),
+                               argument, sizeof(argument)), -8);
 }
 
 int main(void)

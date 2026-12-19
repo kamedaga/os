@@ -1,12 +1,13 @@
 #pragma once
 
 #include <stddef.h>
+#include <personality/lpr_shebang.h>
 
 #include "filed/payload.h"
 
 enum {
     /* Match the pinned Linux BINPRM_BUF_SIZE, not the old inline ABI budget. */
-    LPR_EXEC_SCRIPT_PREFIX_BYTES = 256,
+    LPR_EXEC_SCRIPT_PREFIX_BYTES = LPR_SHEBANG_PREFIX_BYTES,
     LPR_EXEC_SCRIPT_MAX_DEPTH = 4,
 };
 

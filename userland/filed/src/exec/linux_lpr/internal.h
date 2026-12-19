@@ -1,3 +1,4 @@
+#include <personality/lpr_elf_load.h>
 #include <pacha/abi.h>
 #pragma once
 
@@ -155,19 +156,9 @@ static inline int lpr_exec_align_up(uint64_t value, uint64_t *out)
 static inline int lpr_exec_load_range(const unsigned char *ph, uint64_t size,
     uint64_t *begin, uint64_t *end)
 {
-    const uint64_t offset = lpr_exec_rd64(ph + 8);
-    const uint64_t va = lpr_exec_rd64(ph + 16);
-    const uint64_t filesz = lpr_exec_rd64(ph + 32);
-    const uint64_t memsz = lpr_exec_rd64(ph + 40);
-    if (filesz > memsz || offset > size || filesz > size - offset ||
-        va > UINT64_MAX - memsz || (va & 4095u) != (offset & 4095u))
-        return -8;
-    *begin = lpr_exec_align_down(va);
-    if (!memsz) {
-        *end = *begin;
-        return 0;
-    }
-    return lpr_exec_align_up(va + memsz, end);
+    return lpr_elf_load_range(lpr_exec_rd64(ph + 8), lpr_exec_rd64(ph + 16),
+                              lpr_exec_rd64(ph + 32), lpr_exec_rd64(ph + 40),
+                              size, begin, end);
 }
 
 int lpr_exec_choose_layout(const lpr_exec_layout_image_t *main,
