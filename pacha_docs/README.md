@@ -2,6 +2,8 @@
 
 このディレクトリは、PachaOS を触る人向けの案内を置く場所です。
 
+- [新カーネルの構造設計案 — 状態遷移・ファイル構成・Frama-C・障害調査](./kernel-structure.md)
+- [FDを維持するカーネル再設計案](./kernel-redesign.md)
 - [PachaOS の設計思想](./architecture.md) — LPR、FD capability、service 分離を最初に読む
 - [Build and boot](./build.md)
 - [FD-based object microkernel roadmap](./fd-based-refactor-roadmap.md)

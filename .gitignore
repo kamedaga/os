@@ -2,6 +2,7 @@
 .artifacts/
 .temp-docs/
 tools/*
+!tools/kernel_design/
 !tools/perf/
 !tools/perf/**
 !tools/java25/
