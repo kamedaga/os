@@ -16,7 +16,7 @@ int plan_replace(const struct slot *src, const struct slot *dst,
     if (src == dst || !src->object || !(src->rights & FD_DUP) ||
         (rights & src->rights) != rights || dst->generation == UINT64_MAX)
         return 0;
-    /* Even replacement by an alias must invalidate the old subscription. */
+    /* 同じ対象への置換でも、古い購読は失効させる。 */
     *out = (struct slot){src->object, dst->generation + 1, rights};
     return 1;
 }

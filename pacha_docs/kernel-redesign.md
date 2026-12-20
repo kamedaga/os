@@ -1,6 +1,6 @@
 # FDを維持するカーネル再設計案
 
-検討用。現行の起動経路とABIは未変更。実装合計30,000行未満を採否条件にする。最初に決めるのは、機能を増やしたときにどこまで変更が伝わるか。
+旧中核の削除前に作成した比較資料。最新の[構造と新ABI](kernel-structure.md#abi)を参照。実装合計30,000行未満を採否条件にする。最初に決めるのは、機能を増やしたときにどこまで変更が伝わるか。
 
 ## 何が実装を大きくするか
 
@@ -19,7 +19,7 @@
 
 ## FDを一つの名前空間として残す
 
-ネイティブFDがプロセス内のcapabilityを指す。別の整数handle表は作らない。Linuxの番号割当やサービス内のファイル状態は各所有者に残す。FDを廃止しても、委譲可能な権限、参照、失効、再利用の隔離を提供するなら同等の仕組みが要る。FD固有のコストは最小空き番号の探索、指定番号への置換、記述子フラグや継承規則など。これらが全体を支配するという根拠はない。
+ネイティブFDがTask内のcapabilityを指す。別の整数handle表は作らない。Linuxの番号割当やサービス内のファイル状態は各所有者に残す。FDを廃止しても、委譲可能な権限、参照、失効、再利用の隔離を提供するなら同等の仕組みが要る。FD固有のコストは最小空き番号の探索、指定番号への置換、記述子フラグや継承規則など。これらが全体を支配するという根拠はない。
 
 | 状態 | 正本 | 更新する契機 |
 |---|---|---|
@@ -48,7 +48,7 @@ CPU 0がFD 7を監視し、CPU 1が同じオブジェクトをFD 7へ再dupし�
 - waitは完了権と休眠だけを管理する。futexの比較と登録、IPCの返信権消費、pipeの書込み可能バイト数は資源側に残す。勝者確定前の不可逆な消費を禁止する。
 - FDを閉じても既存mappingやDMAが直ちに消えるとは限らない。新規取得を止め、CPUの古い変換、デバイスの進行中アクセス、保持中の参照がそれぞれ解消した後にページを返す。停止失敗時は再試行の所有者と保持資源を記録する。
 - VMでは公開前の失敗なら予約だけを戻す。公開後の無効化と回収は完了まで追跡する。全操作を一つの汎用トランザクション言語にしない。
-- 待機先がN個なら登録には最大N件必要。全解除をIRQ内で行う設計は避ける。永続購読は毎回の再登録を減らす代わりに逆引きと失効処理を増やす。通常待機と同一の完了処理を使い、登録コストと取消遅延を別々に測る。
+- 待機先がN個なら登録には最大N件必要。全解除をIRQ内で行う設計は避ける。永続購読は毎回の再登録を減らす代わりに逆引きと失効処理を増やす。通常待機と同一の完了処理を使う。
 
 ## 実装予算と検証順序
 
@@ -58,22 +58,22 @@ CPU 0がFD 7を監視し、CPU 1が同じオブジェクトをFD 7へ再dupし�
 |---|---:|
 | 起動・CPU・割込・時刻 | 4,000 |
 | PCI・ACPI・デバイス・IOMMU | 4,500 |
-| 物理メモリ・VM・ページテーブル・pager | 5,500 |
-| FD・資源寿命・IPC・待機・futex | 4,000 |
-| プロセス・スレッド・スケジューラ | 3,500 |
+| Buddy・Slab・物理メモリ・VM・ページテーブル・pager | 5,500 |
+| Factory・FD・資源寿命・IPC・待機・futex | 4,000 |
+| Task・Thread・スケジューラ | 3,500 |
 | syscall・ユーザーコピー・同期・診断 | 2,500 |
 | 合計 | 24,000 |
 
 残り5,999行は未配分。テスト、コメント、空行、ACSLを除く。出荷するC、Zig、アセンブリ、生成実装、共有ヘッダーを重複なく数える。言語の移動で予算を増やさない。userlandの純増も併記する。これは予算で、成立の見積もりはまだない。
 
 1. FD置換と失効を小さい決定関数で試す。続いて上の競合例をホストで順序全探索する。待機元を一つ追加して既存の起床元やCPU移動に変更が必要なら境界を再設計する。
-2. 新しいCスケジューラに通常切替と直接切替を通す。既存のverified_schedとscheduler_connectionはリンクしない。ZigはCPU状態の保存・復元と同期を担当し、Cに退避完了を返す。Frama-Cの証明対象は排他を仮定した状態遷移。実機上の排他と進行は別途検証する。
+2. 新しいCスケジューラで通常切替を検証する。既存のverified_schedとscheduler_connectionはリンクしない。ZigはCPU状態の保存・復元と同期を担当し、Cに退避完了を返す。Frama-Cの証明対象は排他を仮定した状態遷移。実機上の排他と進行は別途検証する。
 3. 同一ページをCPUとDMAで共有してunmap、終了、停止失敗を試す。両者の完了前に再割当できないこと、完了後に回収できることを確認する。
-4. 比較対象を同一機能・同一負荷に固定し、IPC往復、waitの登録と解除、CPU移動、ページフォルト、回収遅延を測る。ホスト試験だけでSMPやデバイスの動作を合格にしない。
+4. 初期開発では性能計測を行わず、競合時の状態遷移と資源回収を検査する。ホスト試験だけでSMPやデバイスの動作を合格にしない。
 
-## syscallの整理案
+## 履歴資料　旧15入口案
 
-入口ごとに権限の取得元、引数の検証、完了方法をそろえる。操作ごとの引数型と権限は必須。通常の追加は該当する公開ヘッダーとハンドラに閉じる。IPCの直接経路は通常経路と同じ権限検査・状態遷移を使う。下表は移行先候補で、番号やレジスタ配置は未確定。
+入口ごとに権限の取得元、引数の検証、完了方法をそろえる。操作ごとの引数型と権限は必須。通常の追加は該当する公開ヘッダーとハンドラに閉じる。IPCの直接経路は通常経路と同じ権限検査・状態遷移を使う。この表は旧114操作を機械的に分類した当初案。新ABIの入口、操作名、番号には使わない。
 
 | 入口案 | 現行名から syscall_ を除いたもの |
 |---|---|
@@ -110,3 +110,101 @@ python3 tools/kernel_design/interleavings.py
 試作は表と参照を保持した呼び出し側を仮定する。Cの置換案と世代照合をZigから呼び、権限拡大、同一対象への置換、空き、自己置換、世代上限を検査する。公開、並行処理、参照回収、Frama-Cによる証明は未実施。
 
 独立した順序モデルは登録済みの待機1件を対象に、休眠確定→退避完了、置換→取消の順だけを固定し、IRQと期限を含む6イベントの180通りを確認した。世代照合の省略、二重完了、退避中の実行キュー投入、起床保留の欠落を個別に仮定すると各反例が出る。各イベントは直列化可能と仮定しており、実装がその前提を満たすことや、通知欠落時の進行までは検査しない。
+
+## 旧機能の確認表
+
+左欄は削除した定義から syscall_ を除いた名前。右欄は[新ABI](kernel-structure.md#abi)の対応先。複数名の併記は同じ経路に統合する候補を示す。旧引数や戻り値の互換性は要求しない。対応先の存在だけでは実行結果の同等性を保証できない。
+
+| 旧操作 | 新操作または移管理由 |
+|---|---|
+| `fd_table` | `fd.table` |
+| `fd_get_info` | `fd.inspect` |
+| `fd_dup` | `fd.dup` |
+| `fd_set_flags` | `fd.flags` |
+| `fd_close` | `fd.close` |
+| `pipe_create` | `io.pipe` |
+| `eventfd_create` | `io.event` |
+| `fd_read fd_readv` | `io.read` |
+| `fd_write fd_writev` | `io.write` |
+| `process_create` | `task.create` |
+| `process_clone` | `task.clone` |
+| `process_exec_from` | `task.replace` |
+| `process_kill process_stop process_continue` | `task.control` |
+| `process_exit` | `task.exit` |
+| `process_wait` | `task.inspect` と `wait.once` |
+| `process_signal` | `task.signal` |
+| `process_memory_barrier` | `task.barrier` |
+| `thread_create` | `thread.create` |
+| `thread_start` | `thread.start` |
+| `thread_context` | `thread.context` |
+| `thread_set_fs_base thread_set_gs_base` | `thread.tls` |
+| `thread_signal` | `thread.signal` |
+| `process_signal_ctl` | `thread.signal_state` |
+| `thread_kill` | `thread.kill` |
+| `thread_exit` | `thread.exit` |
+| `thread_wait` | `thread.result` |
+| `getpid gettid` | `thread.self` |
+| `yield` | `thread.yield` |
+| `fd_poll fd_wait_many` | `wait.once` |
+| `nanosleep` | `wait.sleep` |
+| `ipc_endpoint_create` | `ipc.endpoint` |
+| `ipc_channel_create` | `ipc.pair` |
+| `ipc_send` | `ipc.send` |
+| `ipc_recv ipc_recv_wait` | `ipc.receive` |
+| `ipc_call` | `ipc.call` |
+| `ipc_reply` | `ipc.reply` |
+| `ipc_reply_recv` | `ipc.reply_receive` |
+| `ipc_notify` | `ipc.notify` |
+| `ipc_notify_wait` | `ipc.take` |
+| `futex_wait` | `futex.wait` |
+| `futex_wake` | `futex.wake` |
+| `futex_wake_wait` | `futex.exchange` |
+| `futex_requeue` | `futex.requeue` |
+| `futex_wake_op` | `futex.update` |
+| `futex_pi` | `futex.pi` |
+| `vmo_create` | `memory.create` |
+| `vmo_grow` | `memory.resize` |
+| `vmo_discard` | `memory.discard` |
+| `vmo_cache_policy` | `device.mmio` で属性を固定。通常RAMはWB、異属性の別名を拒否 |
+| `vmo_create_page_view` | `memory.map` で元FDの非連続範囲を対象Taskへ一括写像 |
+| `vmo_refresh_page_view` | `memory.map` の置換指定で対象Taskの範囲を差し替える |
+| `vmo_collect_dirty` | `pager.writeback_begin` と `pager.writeback_end` でファイル書戻し中の再変更を追跡 |
+| `vmo_revoke` | `memory.unmap` でMAP権限を持つTaskの指定範囲を撤去。元FDからの一斉失効は行わない |
+| `mmap process_map process_map_batch` | `memory.map` |
+| `munmap process_unmap` | `memory.unmap` |
+| `mprotect` | `memory.protect` |
+| `mremap` | `memory.move` |
+| `vm_query` | `memory.query` |
+| `madvise` | `memory.advise` |
+| `pager_port_create` | `pager.create` |
+| `pager_attach` | `pager.attach` |
+| `pager_wait` | `pager.receive` |
+| `pager_supply` | `pager.supply` |
+| `pager_fail` | `pager.fail` |
+| `capsule_platform_enumerate capsule_pci_enumerate` | `device.list` |
+| `capsule_platform_claim capsule_pci_claim` | `device.claim` |
+| `capsule_query capsule_pci_bar_info` | `device.inspect` |
+| `capsule_io_read capsule_io_write capsule_pci_config_read capsule_pci_config_write` | `device.access` |
+| `capsule_derive_mmio` | `device.mmio` |
+| `capsule_derive_dma_buffer` | `device.buffer` |
+| `capsule_dma_pool_create` | `device.pool` |
+| `capsule_derive_dma_mapping capsule_derive_dma_mapping_pages capsule_derive_dma_mapping_from_buffer` | `device.map` |
+| `capsule_dma_set_enabled` | `device.enable` |
+| `capsule_derive_irq` | `device.irq` |
+| `capsule_irq_route capsule_irq_set_mask` | `device.route` |
+| `capsule_irq_poll` | `device.ack` |
+| `capsule_irq_quiesce capsule_irq_retire` | `device.quiesce` |
+| `clock_read clock_gettime clock_getres` | `time.read` |
+| `clock_page_open` | `time.page` |
+| `timerfd_create` | `time.timer` |
+| `timerfd_settime` | `time.arm` |
+| `timerfd_gettime` | `time.query` |
+| `system_info` | `system.info` |
+| `getrandom` | `system.random` |
+| `log` | `system.log_write` |
+| `kernel_log_read` | `system.log_read` |
+| `system_control` | `system.shutdown` |
+| `fd_fcntl` | userlandのLPRでコマンドを解釈し、記述子属性と複製はfd.flagsとfd.dupに振り分ける |
+| `fd_ioctl` | userlandのサービスが装置固有要求を解釈する。特権操作だけをdevice入口へ渡す |
+| `fd_stat` | userlandのfiledがファイル属性を構築し、ネイティブ種別はfd.inspectで取得する |
+| `ipc_reply_extract` | `ipc.receive` で返信権をFDとして同時に返すため独立した抽出は廃止 |

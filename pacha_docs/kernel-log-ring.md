@@ -1,34 +1,22 @@
-# Debug kernel log ring
+# ログFDの読書き
 
-The normal kernel keeps its serial output and one-time boot-log handoff. For
-runtime diagnostics, build the Limine kernel with
-`cd kernel && zig build limine -Dkernel-log-ring=true`. The option is off by
-default and is independent of `-Dkernel-debug` (symbol retention).
+[初期TaskのFD 2](../kernel/platform/x86_64/system.c) が指すログには、直近16 KiBのバイト列が残る。初期Taskが動く前の[起動ログ](kernel-log-design.md)と、ユーザー空間からの書込みが対象になる。リングは揮発性で、古いバイトから上書きされる。
 
-The debug kernel retains the most recent 64 KiB of **kernel-originated** text.
-Native syscall `KERNEL_LOG_READ` (slot 2, request version 1) copies at most
-1024 bytes per call and returns the next/oldest cursors, an overrun flag and a
-count of fragments dropped under writer contention. The syscall slot exists in
-all builds; a kernel without the ring returns `NOT_READY`. The input header
-and size are checked before a bounded snapshot; output is copied to user
-memory after the ring lock is released. The ring never shares the global
-kernel-state lock.
+## 読取り
 
-`logd` reads the ring only when enabled and publishes a separate, recent
-64 KiB `/run/pacha/kernel.log` on the RAM root. User-originated `syscall_log`
-and serial-FD writes remain on serial and are not inserted into that file.
-`/run/pacha/service.log` remains the userland service log. A file read during
-publication may see a partial snapshot; the cursor and overrun indication in
-the native syscall are authoritative for loss detection.
+`READ` 権を持つFDに対して `system.log_read` を呼ぶ。[引数とヘッダーの定義](../abi/include/pacha/system.h) はカーネルとユーザー空間で共有する。
 
-This is a debug-build interface, not a production audit log: all native
-processes can read it, it is volatile, and a contended kernel writer may drop
-a fragment instead of blocking an interrupt/fault path. The added ABI slot
-renumbered subsequent native syscalls, so a debug kernel must be deployed with
-the matching rebuilt bootfs and init application, not swapped alone.
+1. 初回は `cursor = 0` にする。`capacity` にヘッダー込みの出力バッファ長を指定する。
+2. 成功時の戻り値はヘッダーと本文の合計バイト数。本文はヘッダーの直後から始まり、行の途中でも区切られる。
+3. 上書きされたバイト数は `lost` で分かる。先頭位置は `cursor + lost`。続きは返された `next` から読む。読み手ごとにカーソルを保持する。
+4. 末尾なら `AGAIN`、末尾を超えるカーソルなら `INVALID`。未読データがあってもヘッダーの後に1バイトも入らなければ `LIMIT` が返る。
 
-The matching live image was booted under QEMU with AMD IOMMU and reached SSH.
-`/run/pacha/kernel.log` contained kernel boot and IOMMU lines (918 bytes),
-while user-originated `seed0boot` messages stayed out of that file. The
-physical-board cache-transition reason still needs a fresh boot and probe;
-QEMU does not reproduce that failure.
+例として、位置0から20,000バイト書いた直後に先頭から本文を128バイト読むと、`lost = 3616`、`next = 3744` になる。
+
+## 書込みとシリアル転送
+
+- 起動時のBSPは時刻付きの行をLFまでまとめて記録し、同じ行をUARTへ直接送る。シリアル用のバナーの色指定と、改行時に補うCRはリングに含めない。
+- `WRITE` 権での `system.log_write` と `io.write` は入力したバイト列をそのまま記録する。戻り値は記録したバイト数。UARTへの送信は後でBSPが行う。
+- [転送処理](../kernel/platform/x86_64/log.c)は1回に最大64バイト分進め、未送信分は300 µs後に再試行する。32回続けて進まなければ、その時点までの未送信分を飛ばし、次の書込みで再開する。UARTの進捗は読取りの `next`・`lost` に影響しない。
+
+[ホスト試験](../kernel/tests/x86/log.c)で上書きとUARTの停止・再開を、[Ring 3試験](../userland/boot_smoke/runtime.c)で起動行の分割読取りと書込み内容の一致を確認する。

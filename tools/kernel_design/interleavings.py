@@ -1,9 +1,9 @@
-"""Finite model of one armed wait. Each event is one serialized transition."""
+"""登録済みの待機一件を扱う有限モデル。各イベントは直列化された一回の遷移を表す。"""
 from itertools import permutations
 
 
 def run(order, fault=None):
-    # One pinned table, one FD, same object before and after replacement.
+    # 保持中の表とFDは一つずつ。置換前後で同じ対象を参照する。
     generation = 1
     cpu = "running"
     winner = None

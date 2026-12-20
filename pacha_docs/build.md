@@ -2,6 +2,53 @@
 
 WSL Linux 上で動作確認を行っている。
 
+## 新カーネルと初期サービスの起動
+
+リポジトリ直下から実行する。下記の試験は専用のEFIイメージを作り、rootfsを使わずに起動する。
+
+```sh
+cd kernel
+zig build test core kernel
+tests/x86/run.sh
+tests/boot/run.py
+python3 -B tests/boot/native.py
+```
+
+通常版は `kernel/zig-out/bin/kernel.elf`。新ABI向けの[seed0boot](../userland/seed0boot/native/main.c)から
+[logd](../userland/logd/native/main.c)を別Taskで起動する。`seed0boot supervising logd` はELFの実行とIPC応答の確認後に出る。
+この構成はメモリ上で動作する。既存rootfsのマウント、filed、LPR、デスクトップの起動は含まない。
+`native.py` で通常版の1・2・4 CPUと電源断・再起動を試す。
+
+`run.py` はRing 3試験版（`zig build kernel -Dsmoke=true`）と例外試験版を
+`.artifacts/phase9/` に別途ビルドする。QEMU TCGで1・2・4 CPUの各構成を
+max（256 MiB）とqemu64（512 MiB）で起動する。APIC IDが不連続な4 CPU、
+NX非対応、例外試験版、RDSEEDとRDRANDを片方ずつ外した場合を含む11構成に、[デバイス管理とDMA](kernel-device.md)の25構成を加えた計36構成。
+シリアル出力、CPU別レジスタ、装置のトレース、転送中の表から読み取った `*.dma.json` は同ディレクトリに残る。
+Ring 3試験版は[起動ログ](kernel-log-design.md)に `Starting the initial task` を出した後、独立リンクした [初期プログラム](../userland/boot_smoke/main.c) をRing 3で実行する。
+書込み保護試験で `User fault` が1回出る。全Taskを回収するとCPU別の記録と
+`User tasks finished` を出して停止する。[SMP同期設計](kernel-smp.md)と[検証記録](../kernel/tests/README.md)を参照。
+
+Zig 0.16.0、Python 3、nm、mtools、Limine、OVMF、QEMU x86_64 8.2.2を使用した。
+装置試験にはQEMUのedu、e1000e、pci-testdev、nvme、intel-iommu、amd-iommu、userネットワークとトレース機能が必要。
+NICは `restrict=on` で外部接続を制限し、割込みの発生にパケット送受信を必要としない。
+必要に応じて `LIMINE_EFI` にBOOTX64.EFI、`OVMF_DIR` にOVMF_CODE_4M.fdとOVMF_VARS_4M.fdの
+あるディレクトリ、`CAPOS_QEMU` にQEMU実行ファイルを指定する。
+
+`CAPOS_QEMU_AMD_PCIE` に `amd-iommu,dma-remap=on` 対応のQEMU（11.1.2で確認）を指定すると、
+AMD-ViでPCIeポート直下のNVMeも試し、合計37構成になる。通常の36構成ではAMD-ViのNVMeをルートバスに置く。
+NVMeには媒体を接続せず、Identify ControllerでDMAを確認する。
+VT-dの撤去済みIOVAに対する試験では `iova=0x202fc0` の変換失敗が意図的に発生する。
+[判定処理](../kernel/tests/boot/devices.py)は要求元・原因・書込み範囲を照合する。
+
+物理番地の上位ビットまで使う試験は `kernel/` で `python3 -Bu tests/boot/memory.py` を実行する。
+128 MiB〜8 GiBのゲストを順番に起動し、標準6構成、`CAPOS_QEMU_AMD_PCIE` 指定時は7構成を検査する。
+`python3 -Bu tests/boot/memory.py --combined` では同じ起動中に8 CPUでIPCの連続試験と装置試験を行う。
+標準4構成、追加のAMD-Vi PCIeを含めると5構成になる。
+
+[連続試験](../kernel/tests/boot/stress.py)は `kernel/` で `python3 -Bu tests/boot/stress.py --rounds 131072` を実行する。
+既定は1・2・4・8 CPU。回数は各CPUのIPC往復数で、`--cpus 4 8` のように絞れる。
+生成先は起動試験と同様に `CAPOS_TEST_OUT` で指定できる。
+
 ## 構成
 
 | Path | Role |

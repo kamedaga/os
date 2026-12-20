@@ -2,8 +2,8 @@
 #define DESIGN_FD_H
 #include <stdint.h>
 
-/* Internal model only. The caller pins the table and objects, validates
- * descriptors and holds exclusion until the proposed change is committed. */
+/* 検討用のモデル。呼出側は表と対象を保持してFDを検査し、
+ * 置換案を確定するまで排他を続ける。 */
 struct slot {
     uint64_t object;
     uint64_t generation;
