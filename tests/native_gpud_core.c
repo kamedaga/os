@@ -5,7 +5,7 @@
 #include "../userland/gpud/launch.h"
 #include "../userland/gpud/lifecycle.h"
 #include "../userland/gpud/process.h"
-#include "../userland/seed0boot/src/bootfs_reader.h"
+#include "../userland/archive/bootfs/bootfs_reader.h"
 #include "native_gpud_core_common.h"
 #include "native_kobox2_ipc_common.h"
 #include <kobox2/closure.h>
@@ -19,7 +19,7 @@
 #include "../userland/gpud/gpu_rpc.h"
 #include "../userland/kobox2_adapter/gpu_query_message.h"
 #include "../userland/kobox2_adapter/gpu_queue_message.h"
-#include "../userland/seed0boot/src/bootstrap_abi.h"
+#include "../userland/archive/bootfs/bootstrap_abi.h"
 #include <kobox2/gpu_session.h>
 #include <kobox2/pci_function_layout.h>
 #include <kobox2/virtqueue_x86_64.h>

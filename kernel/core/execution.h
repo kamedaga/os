@@ -50,6 +50,9 @@ int signal_remove(struct signal_queue *, uint64_t number, uint64_t *value);
 
 struct task {
     struct object object;
+    struct job *job;
+    struct task *job_next, **job_link;
+    struct watch_list watches;
     struct charge body;
     struct fd_table files;
     struct klock access;
@@ -73,6 +76,7 @@ struct affinity {
 
 struct thread {
     struct object object;
+    struct watch_list watches;
     struct charge body;
     struct task *task;
     struct thread *next_member;

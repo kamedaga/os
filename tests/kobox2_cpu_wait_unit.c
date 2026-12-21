@@ -22,7 +22,7 @@ _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result) {
     fprintf(stderr, "%s:%u result=%llu\n", file, line, (unsigned long long)result);
     abort();
 }
-void ph_exception(struct pacha_native_fault_frame *frame) {
+void ph_exception(struct pacha_signal_frame *frame) {
     (void)frame;
     abort();
 }
@@ -35,12 +35,10 @@ void *ph_alloc(size_t size) {
     return memory;
 }
 void ph_free(void *base, size_t size) { (void)size; free(base); }
-long pacha_syscall3(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    /* Only the fiber guard page; the host test does not enforce it. */
-    assert(nr == PACHA_VM_SYSCALL_MPROTECT && a && b == PH_PAGE_SIZE && !c);
-    return 0;
-}
-/* Native thread operations: no origin thread exists in this test. */
+int ph_guard_page(void *base) { assert(base); return 0; }
+int ph_join_thread(int fd) { (void)fd; abort(); }
+_Noreturn void ph_exit_thread(void) { abort(); }
+
 long pacha_syscall1(uint64_t nr, uint64_t a) { (void)nr; (void)a; abort(); }
 long pacha_syscall4(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     (void)nr; (void)a; (void)b; (void)c; (void)d;
@@ -51,8 +49,8 @@ long pacha_syscall6(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
     (void)nr; (void)a; (void)b; (void)c; (void)d; (void)e; (void)f;
     abort();
 }
-long pacha_syscall2(uint64_t nr, uint64_t fd, uint64_t signo) {
-    assert(nr == PACHA_THREAD_SYSCALL_SIGNAL && fd == 17 && signo == PH_NOTIFICATION_SIGNAL);
+int ph_notify_thread(int fd, unsigned signo) {
+    assert(fd == 17 && signo == PH_NOTIFICATION_SIGNAL);
     ++signals;
     return 0;
 }
@@ -95,10 +93,6 @@ static void reset(void) {
     current_task = &thread;
 }
 static void irq_enable_publication(void) {
-    struct pacha_native_signal_frame frame = {
-        .magic = PACHA_PROCESS_SIGNAL_FRAME_MAGIC,
-        .signo = PH_NOTIFICATION_SIGNAL,
-    };
     uint64_t previous;
 
     reset();
@@ -109,9 +103,9 @@ static void irq_enable_publication(void) {
      * the real signal body: the syscall stub alone does not deliver upcalls.
      * Two counts must survive a single deferred hint. */
     notify();
-    ph_notification_body(&frame);
+    assert(defer_notification());
     notify();
-    ph_notification_body(&frame);
+    assert(defer_notification());
     assert(signals == 2 && !delivered && thread.notification_deferred == 1);
     assert(!ph_notifications_restore(previous) && delivered == 2);
     assert(!thread.notification_deferred &&
@@ -121,7 +115,7 @@ static void irq_enable_publication(void) {
     assert(!ph_notifications_save(&previous));
     assert(!irq_disable(0) && !irq_disable(0));
     notify();
-    ph_notification_body(&frame);
+    assert(defer_notification());
     assert(!irq_enable(0) && !delivered);
     assert(!irq_enable(0) && delivered == 1);
     assert(!ph_notifications_restore(previous) && delivered == 1);
@@ -130,10 +124,6 @@ static void irq_enable_publication(void) {
 /* A NEW fiber runs as port.c's task_bootstrap would: it must enter the CPU
  * the switch handed over, then switch back as Linux would. */
 static void *successor_entry(void *argument) {
-    struct pacha_native_signal_frame frame = {
-        .magic = PACHA_PROCESS_SIGNAL_FRAME_MAGIC,
-        .signo = PH_NOTIFICATION_SIGNAL,
-    };
 
     assert(argument == &owner && ph_current_fiber() == successor);
     assert(successor->state == PH_FIBER_RUNNING && owner.state == PH_FIBER_SWITCHED);
@@ -144,7 +134,7 @@ static void *successor_entry(void *argument) {
      * successor enters its CPU cannot run Linux; cpu_enter must drain it. */
     assert(atomic_load(&thread.notification_mask) == PH_NOTIFICATION_MASK);
     notify();
-    ph_notification_body(&frame);
+    assert(defer_notification());
     assert(signals == 1 && !delivered && thread.notification_deferred &&
            kobox_machine_domain_pending(&cpus[0].domain));
     assert(!cpu_enter(0, successor));

@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* Minimal support for the freestanding sandbox launcher, not Linux primitives. */
 #include "host.h"
+#include "runtime_native.h"
 #include "tail_trace.h"
 #include <elf.h>
 
@@ -96,8 +97,7 @@ int strcmp(const char *left, const char *right) {
 }
 
 void ph_log(const char *text) {
-    /* Native user-log syscall; no file service is required during boot. */
-    (void)pacha_syscall2(1, (uintptr_t)text, strlen(text));
+    ph_console_write(text, strlen(text));
 }
 
 void ph_number(const char *name, uint64_t value) {
@@ -125,17 +125,17 @@ void ph_number(const char *name, uint64_t value) {
 }
 
 static void (*failure_reporter)(const char *, unsigned, uint64_t);
-static void (*exception_reporter)(const struct pacha_native_fault_frame *);
+static void (*exception_reporter)(const struct pacha_signal_frame *);
 
 void ph_set_failure_reporter(void (*reporter)(const char *, unsigned, uint64_t)) {
     failure_reporter = reporter;
 }
 
-void ph_set_exception_reporter(void (*reporter)(const struct pacha_native_fault_frame *)) {
+void ph_set_exception_reporter(void (*reporter)(const struct pacha_signal_frame *)) {
     exception_reporter = reporter;
 }
 
-void ph_report_exception(const struct pacha_native_fault_frame *frame) {
+void ph_report_exception(const struct pacha_signal_frame *frame) {
     if (exception_reporter) exception_reporter(frame);
 }
 
@@ -147,29 +147,22 @@ _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result) {
     ph_log(file);
     ph_number("line", line);
     ph_number("result", result);
-    (void)pacha_syscall1(PACHA_PROCESS_SYSCALL_EXIT, 1);
-
-    for (;;) {
-        __asm__ volatile("pause");
-    }
+    ph_exit(1);
 }
 
 void *ph_alloc(size_t size) {
     PH_CHECK(size != 0 && size <= SIZE_MAX - PH_PAGE_SIZE);
     size = (size + PH_PAGE_SIZE - 1) & ~(PH_PAGE_SIZE - 1);
 
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, 0, 0, size,
-        PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS, 0);
-    if (address < (long)PH_PAGE_SIZE) {
-        ph_fail(__FILE__, __LINE__, address);
-    }
-    return (void *)(uintptr_t)address;
+    void *address = NULL;
+    PH_OK(ph_allocate_private(size, &address));
+    return address;
 }
 
 void ph_free(void *base, size_t size) {
     size_t mapped_size = (size + PH_PAGE_SIZE - 1) & ~(PH_PAGE_SIZE - 1);
 
-    PH_OK(pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP, (uintptr_t)base, mapped_size));
+    PH_OK(ph_unmap(base, mapped_size));
 }
 
 void ph_wait(atomic_uint *word, unsigned expected) {
@@ -185,8 +178,7 @@ void ph_wait(atomic_uint *word, unsigned expected) {
     atomic_store_explicit(&task->diagnostic_wait_expected, expected, memory_order_relaxed);
     atomic_store_explicit(&task->diagnostic_wait_word, (uintptr_t)word, memory_order_release);
 #endif
-    long result = pacha_syscall4(PACHA_RUNTIME_SYSCALL_FUTEX_WAIT,
-        (uintptr_t)word, expected, 0, PACHA_WAIT_UNINTERRUPTIBLE);
+    int result = ph_wait_word(word, expected);
     ph_tail_end(2, (uintptr_t)word, tail_begin);
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
     /* A native notification may perform a nested wait on this same thread. */
@@ -194,16 +186,11 @@ void ph_wait(atomic_uint *word, unsigned expected) {
     atomic_store_explicit(&task->diagnostic_wait_word, previous_wait, memory_order_release);
 #endif
 
-    /* NOT_READY means the producer changed the word before we could sleep. */
-    if (result != 0 && result != PACHA_SYSCALL_ERR_NOT_READY)
-        ph_fail(__FILE__, __LINE__, result);
+    PH_OK(result);
 }
 
 void ph_wake(atomic_uint *word) {
-    long result = pacha_syscall2(PACHA_RUNTIME_SYSCALL_FUTEX_WAKE,
-        (uintptr_t)word, UINT64_MAX);
-
-    PH_CHECK(result >= 0);
+    PH_OK(ph_wake_all(word));
 }
 
 void ph_lock(atomic_uint *lock) {
@@ -228,4 +215,16 @@ void ph_unlock(atomic_uint *lock) {
     if (atomic_exchange_explicit(lock, 0, memory_order_release) == 2) {
         ph_wake(lock);
     }
+}
+
+/* 自分自身のスレッドFDを生成する操作はない。起動した側が開始前に公開し、
+ * 実行用スレッドの終了までTaskが保持する。 */
+int ph_main_thread;
+extern void ph_main_entry(void);
+_Noreturn void ph_start_main(uintptr_t stack)
+{
+    ph_main_thread = ph_new_thread((uintptr_t)ph_main_entry, stack, 0);
+    if (ph_main_thread < 0) ph_fail(__FILE__, __LINE__, ph_main_thread);
+    PH_OK(ph_start_thread(ph_main_thread));
+    ph_exit_thread();
 }

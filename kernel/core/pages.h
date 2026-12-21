@@ -18,6 +18,7 @@ struct frame {
     uint64_t generation;
     /* 縮小の準備中だけ使う。失敗した場合は未公開のコピーを辿って返す。 */
     struct frame *staged;
+    struct memory_record *shares; /* このフレームを共有するPager側の記録。 */
     struct vm_entry *target;
 };
 

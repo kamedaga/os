@@ -26,6 +26,7 @@ struct ipc_slot {
 
 struct endpoint {
     struct object object;
+    struct watch_list watches;
     struct endpoint *peer;
     struct sys_node *node; /* 対の両端から同じ回収記録を指す。 */
     struct wait_source source;

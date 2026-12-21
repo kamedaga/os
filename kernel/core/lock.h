@@ -3,7 +3,7 @@
 #include "object.h"
 
 enum lock_rank {
-    LOCK_FACTORY = 1, LOCK_FD, LOCK_RESOURCE, LOCK_THREAD, LOCK_CPU
+    LOCK_FACTORY = 1, LOCK_FD, LOCK_RESOURCE, LOCK_SUBSCRIPTION, LOCK_THREAD, LOCK_CPU
 };
 
 struct klock {

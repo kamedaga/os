@@ -1,0 +1,4 @@
+[service.logd]
+image = "../../logd/native/main.c"
+provides = [{ name = "write", fd = 5, rights = ["RECV"], capacity = 8 }]
+restart = { attempts = 3, window_ms = 60000, delay_ms = 250 }

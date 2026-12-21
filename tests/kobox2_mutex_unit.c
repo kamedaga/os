@@ -14,36 +14,32 @@
 #include <stdlib.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include <pacha/abi.h>
+#include "kobox2_invoke.h"
+#include "../userland/kobox2_adapter/runtime_native.c"
 
 void ph_lock(atomic_uint *lock);
 void ph_unlock(atomic_uint *lock);
 static atomic_uint lock_word, waits, wakes, delay_wait, entered_wait;
 static unsigned protected_count;
 
-long pacha_syscall1(uint64_t nr, uint64_t a0) {
-    (void)nr; (void)a0;
-    abort();
-}
-
-long pacha_syscall2(uint64_t nr, uint64_t a0, uint64_t a1) {
-    if (nr == 1) {
-        return write(STDERR_FILENO, (const void *)(uintptr_t)a0, a1);
+static int64_t dispatch(uint64_t group, uint64_t op, int64_t fd, const void *in,
+                        uint64_t size, void *out, uint64_t capacity)
+{
+    assert(group == PACHA_SYS_FUTEX && fd == PACHA_NO_FD && !out && !capacity);
+    if (op == PACHA_FUTEX_WAKE) {
+        const struct pacha_wake *wake = in;
+        assert(size == sizeof *wake && wake->limit == UINT32_MAX);
+        atomic_fetch_add(&wakes, 1);
+        return syscall(SYS_futex, (void *)wake->address, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     }
-    assert(nr == PACHA_RUNTIME_SYSCALL_FUTEX_WAKE);
-    atomic_fetch_add(&wakes, 1);
-    return syscall(SYS_futex, (void *)(uintptr_t)a0, FUTEX_WAKE_PRIVATE,
-                   a1 > INT_MAX ? INT_MAX : (int)a1, NULL, NULL, 0);
-}
-
-long pacha_syscall4(uint64_t nr, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t flags) {
-    assert(nr == PACHA_RUNTIME_SYSCALL_FUTEX_WAIT && a2 == 0 && flags == PACHA_WAIT_UNINTERRUPTIBLE);
+    const struct pacha_futex_wait *wait = in;
+    assert(op == PACHA_FUTEX_WAIT && size == sizeof *wait && wait->deadline == PACHA_FOREVER);
     atomic_fetch_add(&waits, 1);
     atomic_store(&entered_wait, 1);
     while (atomic_load(&delay_wait)) sched_yield();
-    long rc = syscall(SYS_futex, (void *)(uintptr_t)a0, FUTEX_WAIT_PRIVATE,
-                      (unsigned)a1, NULL, NULL, 0);
-    if (rc == -1 && errno == EAGAIN) return PACHA_SYSCALL_ERR_NOT_READY;
+    long rc = syscall(SYS_futex, (void *)wait->address, FUTEX_WAIT_PRIVATE,
+                      wait->expected, NULL, NULL, 0);
+    if (rc == -1 && errno == EAGAIN) return PACHA_AGAIN;
     assert(rc == 0);
     return rc;
 }

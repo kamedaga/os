@@ -37,14 +37,17 @@ static struct descriptor completion_write(uint32_t token)
     return (struct descriptor){(UINT64_C(1) << 60) | completion_pa | STORE_FLUSH, token};
 }
 
-static void publish(struct pci_function *p, uint64_t root, uint32_t token)
+static void publish(struct pci_function *p, uint64_t root, uint32_t token, bool live)
 {
     struct device_entry *entry = &entries[p->slot.info.id];
-    /* V=0では未変換のまま通る。遮断時はV=1、TV=0を保つ。割込み権限は
-     * 別の語にあり、DMAを有効にしても装置からの任意のMSIを許さない。 */
-    uint64_t mode = (UINT64_C(3) << 61) | (3 << 9) | TRANSLATE;
-    entry->translation = DTE_VALID | (root ? root | mode : 0);
-    iommu_clean(entry, sizeof *entry);
+    /* 葉の更新中も既存のキューと割込みの経路は有効なまま保つ。 */
+    if (!live) {
+        /* V=0では未変換のまま通る。遮断時はV=1、TV=0を保つ。割込み権限は
+         * 別の語にあり、DMAを有効にしても装置からの任意のMSIを許さない。 */
+        uint64_t mode = (UINT64_C(3) << 61) | (3 << 9) | TRANSLATE;
+        entry->translation = DTE_VALID | (root ? root | mode : 0);
+        iommu_clean(entry, sizeof *entry);
+    }
     /* この装置のDTE、同じドメインの中間表と葉の順に無効化する。
      * 他のドメインの変換を捨てず、Flush付き完了書込みまでを一組で発行する。 */
     const struct descriptor commands[] = {

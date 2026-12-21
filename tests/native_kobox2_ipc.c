@@ -8,7 +8,7 @@
 #include <kobox2/closure_manifest.h>
 #include <kobox2/resource_grant.h>
 #include <kobox2/sha256.h>
-#include "../userland/seed0boot/src/bootfs_reader.h"
+#include "../userland/archive/bootfs/bootfs_reader.h"
 
 struct ipc_test_child { struct gpud_native_launch launch; };
 

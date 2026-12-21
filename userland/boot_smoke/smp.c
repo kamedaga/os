@@ -369,6 +369,14 @@ static _Noreturn void client(int endpoint)
 static void conversations(void)
 {
     unsigned pairs = cpu_count() >= 4 ? 2 : 1;
+    /* 各組が端点二つ、Thread二つ、返信先のFD一つを同時に使う。
+     * 起動時の管理FDの数に依存せず、clone用の一枠も先に確保する。 */
+    struct pacha_table_info table;
+    struct pacha_value capacity = {0};
+    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
+    capacity.value = table.capacity - table.free + 1 + 5 * pairs;
+    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
+
     struct pacha_pair ends[2];
     int servers[2], clients[2];
     for (unsigned i = 0; i < pairs; ++i)

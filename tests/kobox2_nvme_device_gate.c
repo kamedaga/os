@@ -3,7 +3,7 @@
 #include "device.h"
 #include "bootfs.h"
 #include "boot/module_launch.h"
-#include "../userland/seed0boot/src/bootstrap_abi.h"
+#include "../userland/archive/bootfs/bootstrap_abi.h"
 #include <errno.h>
 
 static struct ph_device device;

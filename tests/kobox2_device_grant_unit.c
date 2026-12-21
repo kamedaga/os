@@ -1,17 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 /* Verified-package output and native syscall oracle, not hardware evidence. */
-#include "../userland/kobox2_adapter/device_grant.h"
+#include "kobox2_invoke.h"
+#include "../userland/kobox2_adapter/device_grant.c"
 #include <kobox2/pci_function_layout.h>
 #include <kobox2/sha256.h>
-#include <pacha/capsule.h>
-#include <pacha/syscall.h>
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
 
 static struct pacha_fd_info info;
-static struct pacha_capsule_info capsule;
+static struct pacha_resource window;
 static long info_result, query_result, close_result;
 static unsigned int calls;
 static struct ph_package package;
@@ -19,23 +18,21 @@ static struct ph_bootstrap_receiver bundle;
 static struct ph_device_authority authority;
 static uint8_t manifest_bytes[4096], grant_bytes[4096];
 
-long pacha_syscall1(uint64_t nr, uint64_t fd) {
+static int64_t dispatch(uint64_t group, uint64_t op, int64_t fd, const void *in,
+                        uint64_t size, void *out, uint64_t capacity)
+{
     ++calls;
-    assert(nr == PACHA_FD_SYSCALL_CLOSE && (fd == 100 || fd == 101));
-    return close_result;
-}
-
-long pacha_syscall2(uint64_t nr, uint64_t fd, uint64_t output) {
-    ++calls;
-    assert(nr == PACHA_FD_SYSCALL_GET_INFO && (fd == 100 || fd == 101));
-    *(struct pacha_fd_info *)(uintptr_t)output = info;
-    return info_result;
-}
-
-long pacha_syscall3(uint64_t nr, uint64_t fd, uint64_t output, uint64_t words) {
-    ++calls;
-    assert(nr == PACHA_CAPSULE_SYSCALL_QUERY && (fd == 100 || fd == 101) && words == 11);
-    *(struct pacha_capsule_info *)(uintptr_t)output = capsule;
+    assert(fd == 100 || fd == 101);
+    if (group == PACHA_SYS_FD) {
+        if (op == PACHA_FD_CLOSE) return close_result;
+        assert(op == PACHA_FD_INSPECT && capacity == sizeof info);
+        memcpy(out, &info, sizeof info);
+        return info_result;
+    }
+    assert(group == PACHA_SYS_DEVICE && op == PACHA_DEVICE_INSPECT);
+    assert(size == sizeof(uint64_t) && *(const uint64_t *)in == PACHA_DMA_INFO);
+    assert(capacity == sizeof window);
+    memcpy(out, &window, sizeof window);
     return query_result;
 }
 
@@ -79,17 +76,15 @@ static void prepare_count(unsigned count) {
     package.common.artifact_count = 1;
     bundle = (struct ph_bootstrap_receiver){.generation = 7, .artifact_count = 1,
         .resource_count = count, .received = 3 + count, .complete = 1};
-    bundle.items[3].capability = (struct pacha_ipc_fd){.fd = 100,
-        .rights = PH_DEVICE_ADMITTED_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC};
-    if (count == 2) bundle.items[4].capability = (struct pacha_ipc_fd){.fd = 101,
-        .rights = PH_DEVICE_ADMITTED_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC};
+    bundle.items[3].capability = (struct ph_ipc_fd){.fd = 100,
+        .rights = PH_DEVICE_FUNCTION_RIGHTS};
+    if (count == 2) bundle.items[4].capability = (struct ph_ipc_fd){.fd = 101,
+        .rights = PH_DEVICE_FUNCTION_RIGHTS};
     authority = (struct ph_device_authority){.generation = 7, .object_id = 23,
         .native_device = 42, .slot_id = 1, .node_id = 1};
-    info = (struct pacha_fd_info){.rights = PH_DEVICE_ADMITTED_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC};
-    capsule = (struct pacha_capsule_info){.fd = 100, .kind = PACHA_CAPSULE_KIND_DEVICE,
-        .device = 42, .rights = PH_DEVICE_ADMITTED_RIGHTS, .flags = PACHA_CAPSULE_DMA_TRANSLATED};
-    info_result = close_result = 0;
-    query_result = 11;
+    info = (struct pacha_fd_info){.type = PACHA_DEVICE, .rights = PH_DEVICE_FUNCTION_RIGHTS};
+    window = (struct pacha_resource){.id = 42, .kind = PACHA_DMA_WINDOW, .bytes = 4096};
+    info_result = close_result = query_result = 0;
     calls = 0;
 }
 
@@ -110,24 +105,14 @@ int main(void) {
     prepare(); bundle.complete = 0; rejected(-EINVAL, 0);
     prepare(); bundle.resource_count = 0; --bundle.received; rejected(-EINVAL, 0);
     prepare(); bundle.items[3].capability.fd = PH_IPC_NO_FD; rejected(-EACCES, 0);
-    prepare(); bundle.items[3].capability.rights |= PACHA_FD_RIGHT_TRANSFER; rejected(-EACCES, 0);
-    prepare(); info.rights |= PACHA_FD_RIGHT_TRANSFER; rejected(-EACCES, 1);
-    prepare(); info.flags = 0; rejected(-EACCES, 1);
-    prepare(); info_result = PACHA_SYSCALL_ERR_NOT_READY; rejected(-EAGAIN, 1);
-#if defined(PH_SANDBOX_I915) && PH_SANDBOX_I915
-    prepare(); bundle.items[3].capability.rights &= ~PACHA_FD_RIGHT_CPU_READ; rejected(-EACCES, 0);
-    prepare(); info.rights &= ~PACHA_FD_RIGHT_CPU_WRITE; rejected(-EACCES, 1);
-    prepare(); capsule.rights &= ~PACHA_FD_RIGHT_CPU_READ; rejected(-EACCES, 2);
-#else
-    prepare(); bundle.items[3].capability.rights |= PACHA_FD_RIGHT_CPU_READ; rejected(-EACCES, 0);
-#endif
-    prepare(); capsule.device = 43; rejected(-EACCES, 2);
-    prepare(); capsule.kind = PACHA_CAPSULE_KIND_IRQ; rejected(-EACCES, 2);
-    prepare(); capsule.rights &= ~PACHA_FD_RIGHT_DERIVE_IRQ; rejected(-EACCES, 2);
-    prepare(); capsule.flags |= PACHA_CAPSULE_DMA_QUARANTINED; rejected(-ENODEV, 2);
-    prepare(); capsule.flags = 0; rejected(-ENODEV, 2);
-    prepare(); query_result = 0; rejected(-EPROTO, 2);
-    prepare(); query_result = PACHA_SYSCALL_ERR_ALLOC; rejected(-ENOMEM, 2);
+    prepare(); bundle.items[3].capability.rights |= PACHA_R_TRANSFER; rejected(-EACCES, 0);
+    prepare(); info.rights |= PACHA_R_TRANSFER; rejected(-EACCES, 1);
+    prepare(); info.type = PACHA_MEMORY; rejected(-EACCES, 1);
+    prepare(); info_result = PACHA_BAD_FD; rejected(-EBADF, 1);
+    prepare(); window.id = 43; rejected(-ENODEV, 2);
+    prepare(); window.kind = 0; rejected(-ENODEV, 2);
+    prepare(); window.bytes = 0; rejected(-ENODEV, 2);
+    prepare(); query_result = PACHA_DENIED; rejected(-ENODEV, 2);
     prepare();
     struct ph_device_grant output = {0};
     assert(!ph_device_grant_take(&output, &bundle, &package, &authority));
@@ -135,16 +120,16 @@ int main(void) {
     assert(bundle.items[3].capability.fd == PH_IPC_NO_FD && calls == 2);
     assert(ph_device_grant_take(&output, &bundle, &package, &authority) == -EBUSY);
     assert(ph_device_grant_close(&output, 6) == -ESTALE && calls == 2);
-    close_result = PACHA_SYSCALL_ERR_NOT_READY;
-    assert(ph_device_grant_close(&output, 7) == -EAGAIN && output.fd == 100);
+    close_result = PACHA_BAD_FD;
+    assert(ph_device_grant_close(&output, 7) == -EBADF && output.fd == 100);
     close_result = 0;
-    assert(!ph_device_grant_close(&output, 7) && !output.fd && output.generation == 7);
+    assert(!ph_device_grant_close(&output, 7) && !output.owned && output.generation == 7);
     assert(ph_device_grant_take(&output, &bundle, &package, &authority) == -ESTALE);
     assert(!ph_device_grant_close(&output, 7) && calls == 4);
     prepare_count(2);
     struct ph_device_grant first = {0}, second = {0};
     assert(!ph_device_grant_take(&first, &bundle, &package, &authority));
-    authority.object_id = 24; authority.native_device = 43; capsule.device = 43;
+    authority.object_id = 24; authority.native_device = 43; window.id = 43;
     assert(!ph_device_grant_take(&second, &bundle, &package, &authority));
     assert(first.fd == 100 && second.fd == 101 &&
         bundle.items[3].capability.fd == PH_IPC_NO_FD &&

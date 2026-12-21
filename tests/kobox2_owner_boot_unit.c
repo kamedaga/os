@@ -51,7 +51,7 @@ int pacha_fd_close(pacha_fd_t fd) {
     return 0;
 }
 
-int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation) {
+int ph_ipc_init(struct ph_ipc *ipc, int fd, uint64_t generation) {
     if (fail_adopt)
         return -EIO;
     *ipc = (struct ph_ipc){.fd = fd, .generation = generation, .admitted = 1};

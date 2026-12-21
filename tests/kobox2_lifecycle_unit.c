@@ -45,7 +45,7 @@ void *ph_image_lookup(void *image, const char *name) {
     return NULL;
 }
 
-int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation) {
+int ph_ipc_init(struct ph_ipc *ipc, int fd, uint64_t generation) {
     (void)ipc;
     (void)fd;
     (void)generation;
@@ -66,15 +66,14 @@ long pacha_syscall2(uint64_t op, uint64_t arg, uint64_t count) {
     return ++pressure_polls == 1;
 }
 
-long pacha_ipc_registers(uint64_t op, uint64_t fd, uint64_t flags,
-    uint64_t timeout, uint64_t words[4], struct pacha_ipc_extension *extension,
-    int *committed) {
-    (void)words;
-    assert(op == PACHA_IPC_SYSCALL_RECV && fd == (uint64_t)lifecycle.pressure.fd);
+int ph_ipc_now(uint64_t *now) { (void)now; abort(); }
+
+int ph_ipc_words(int fd, const uint64_t request[4], uint64_t reply[4], uint64_t deadline)
+{
+    assert(!request && reply && !deadline && fd == lifecycle.pressure.fd);
     assert(!pthread_equal(pthread_self(), receiver));
-    assert(!flags && !timeout && !extension && !committed);
     ++pressure_receives;
-    return PACHA_SYSCALL_ERR_EMPTY;
+    return -EAGAIN;
 }
 
 static void pressure_stop(void) {
@@ -143,7 +142,7 @@ static int notify(uint32_t cpu, enum kobox_linux_task_notification kind) {
 
 const struct kobox_linux_task_host_operations ph_task_ops = {.cpu_notify = notify};
 
-int ph_ipc_send(struct ph_ipc *ipc, struct ph_ipc_packet *packet) {
+int ph_ipc_send(struct ph_ipc *ipc, const struct ph_ipc_packet *packet) {
     assert(ipc->generation == packet->generation && packet->operation == PH_LIFECYCLE_READY);
     if (ready_mode) {
         assert(pthread_equal(pthread_self(), ready_owner));
@@ -240,9 +239,11 @@ long ph_wait_readable(struct pacha_pollfd *descriptors, size_t count) {
     }
     abort(); /* All packets are already queued in the packet-only race. */
 }
-long ph_wait_many_retained(struct ph_wait_retained *cache,
-    struct pacha_pollfd *fds, size_t count, uint64_t timeout) {
-    (void)cache;
+long ph_poll(struct pacha_pollfd *fds, size_t count, uint64_t timeout) {
+    if (!timeout)
+        return pacha_syscall2(PACHA_FD_SYSCALL_POLL, (uintptr_t)fds, count) ? 1 : PACHA_SYSCALL_ERR_NOT_READY;
+    if (fds[0].events & PACHA_FD_EVENT_WRITABLE)
+        return pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY, (uintptr_t)fds, count, timeout, 0);
     assert(timeout == PACHA_FD_WAIT_FOREVER);
     long result = ph_wait_readable(fds, count);
     if (result > 0) fds[0].revents = PACHA_FD_EVENT_READABLE;

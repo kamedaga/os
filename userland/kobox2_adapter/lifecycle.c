@@ -2,7 +2,7 @@
 #include "lifecycle.h"
 #include "lifecycle_message.h"
 #include <errno.h>
-#include <pacha/pressure.h>
+#include "pressure.h"
 
 enum { WORK_IDLE, WORK_READY, WORK_BUSY, WORK_DONE };
 
@@ -13,8 +13,7 @@ static int wait_ready_writable(struct ph_ipc *ipc) {
         event.revents = 0;
         /* The opening Linux task may migrate between native threads, so this
          * wait is transient rather than borrowing a thread's retained set. */
-        long status = pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY,
-            (uintptr_t)&event, 1, PACHA_FD_WAIT_FOREVER, 0);
+        long status = ph_poll(&event, 1, PACHA_FD_WAIT_FOREVER);
         if (status == PACHA_SYSCALL_ERR_NOT_READY && !event.revents) continue;
         if (status < 0) return (int)status;
         if (status != 1 || !event.revents || (event.revents & ~event.events)) return -EIO;
@@ -220,38 +219,20 @@ static int pressure_wake(void *context) { (void)context; return 0; }
 static int pressure_advance(struct ph_lifecycle *l) {
     if (l->pressure_pending && !l->pressure_result_ready) {
         int error = l->pressure_collect(&l->pressure_result);
-        if (error && error != -EAGAIN) return error;
-        if (!error) l->pressure_result_ready = 1;
+        if (error == -EAGAIN) return 0;
+        if (error) return error;
+        l->pressure_result_ready = 1;
     }
     if (l->pressure_result_ready) {
-        struct pacha_ipc_msg ack = {
-            .word0=pacha_pressure_tag(l->pressure_sequence, PACHA_PRESSURE_ACK),
-            .word1=l->pressure_result.requested_pages,
-            .word2=l->pressure_result.linux_freed_pages,
-            .word3=l->pressure_result.reported_ok_pages};
-        long error = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_SEND,
-            l->pressure.fd, &ack, NULL, 0, 0, NULL);
-        if (error == PACHA_SYSCALL_ERR_NOT_READY || error == PACHA_SYSCALL_ERR_EMPTY) return 0;
+        int error = ph_pressure_ack(l->pressure.fd, l->pressure_sequence, &l->pressure_result);
+        if (error == -EAGAIN) return 0;
         if (error) return -EPIPE;
         l->pressure_pending = l->pressure_result_ready = 0;
     }
     if (l->pressure_pending) return 0;
-    struct pacha_ipc_msg request = {0};
-    long error = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_RECV,
-        l->pressure.fd, NULL, &request, 0, 0, NULL);
-    if (error == PACHA_SYSCALL_ERR_NOT_READY || error == PACHA_SYSCALL_ERR_EMPTY) return 0;
-    if (error || request.fd_count || (request.word0 & 0xffff) != PACHA_PRESSURE_REQUEST ||
-        (request.word0 >> 16) <= l->pressure_sequence || !request.word1 ||
-        request.word1 > PACHA_PRESSURE_MAX_PAGES || request.word3) return -EPROTO;
-    uint64_t time[2] = {0};
-    if (pacha_syscall2(PACHA_RUNTIME_SYSCALL_CLOCK_GETTIME, 1, (uintptr_t)time)) return -EIO;
-    uint64_t now = time[0]*UINT64_C(1000000000)+time[1];
-    if (now >= request.word2) return -ETIMEDOUT;
-    uint64_t budget = request.word2-now;
-    if (budget > UINT64_C(100000000)) budget = UINT64_C(100000000);
-    error = l->pressure_submit(request.word1, budget);
-    if (error) return (int)error;
-    l->pressure_sequence = request.word0 >> 16;
+    int error = ph_pressure_request(l->pressure.fd, &l->pressure_sequence, l->pressure_submit);
+    if (error == -EAGAIN) return 0;
+    if (error) return error;
     l->pressure_pending = 1;
     return 0;
 }
@@ -386,10 +367,9 @@ static int async_finish(void *context, void *service) {
     return result > 0 ? -EPROTO : result;
 }
 
-static long wait_receiver(struct ph_wait_retained *wait_set,
-    struct pacha_pollfd *events, size_t count, uint64_t timeout) {
+static long wait_receiver(struct pacha_pollfd *events, size_t count, uint64_t timeout) {
     for (;;) {
-        long status = ph_wait_many_retained(wait_set, events, count, timeout);
+        long status = ph_poll(events, count, timeout);
         size_t ready = 0;
         for (size_t i = 0; i < count; ++i) ready += events[i].revents != 0;
         if (status > 0 && (size_t)status == ready) return status;
@@ -401,8 +381,7 @@ static long wait_receiver(struct ph_wait_retained *wait_set,
     }
 }
 
-static int receive_async(struct ph_lifecycle *lifecycle,
-    struct ph_wait_retained *wait_set) {
+static int receive_async(struct ph_lifecycle *lifecycle) {
     for (;;) {
         if (atomic_load_explicit(&lifecycle->work, memory_order_acquire) == WORK_DONE)
             return 0;
@@ -426,7 +405,7 @@ static int receive_async(struct ph_lifecycle *lifecycle,
                 .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP},
                 {.fd = lifecycle->ipc->fd,
                 .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP}};
-            result = wait_receiver(wait_set, events, 2, PACHA_FD_WAIT_FOREVER) < 0 ? -EIO : 0;
+            result = wait_receiver(events, 2, PACHA_FD_WAIT_FOREVER) < 0 ? -EIO : 0;
         }
         if (atomic_load_explicit(&lifecycle->work, memory_order_acquire) == WORK_DONE)
             return 0;
@@ -457,13 +436,12 @@ static bool pressure_needs_dispatch(struct ph_lifecycle *lifecycle) {
         .fd = lifecycle->pressure.fd,
         .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP,
     };
-    return pacha_syscall2(PACHA_FD_SYSCALL_POLL, (uintptr_t)&pressure, 1) != 0;
+    return ph_poll(&pressure, 1, 0) != PACHA_SYSCALL_ERR_NOT_READY;
 }
 
 static void *receive(void *context) {
     struct ph_lifecycle *lifecycle = context;
     /* ph_thread_create gives this receiver a stable native thread. */
-    struct ph_wait_retained wait_set = {0};
     unsigned int start;
     while (!(start = atomic_load_explicit(&lifecycle->start, memory_order_acquire)))
         ph_wait(&lifecycle->start, 0);
@@ -474,7 +452,7 @@ static void *receive(void *context) {
         return NULL;
     }
     if (lifecycle->service.advance) {
-        (void)receive_async(lifecycle, &wait_set);
+        (void)receive_async(lifecycle);
         return NULL;
     }
     int result;
@@ -517,7 +495,7 @@ static void *receive(void *context) {
         struct pacha_pollfd events[2] = {{.fd = lifecycle->ipc->fd,
             .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP}};
         size_t count = 1;
-        if (lifecycle->service.wake_fd >= 16)
+        if (lifecycle->service.consume_wake && lifecycle->service.wake_fd >= 0)
             events[count++] = (struct pacha_pollfd){
                 .fd = lifecycle->service.wake_fd,
                 .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
@@ -526,7 +504,7 @@ static void *receive(void *context) {
              * time while this native receiver has no incoming IPC. Polling
              * only this inspection profile bounds its join to one second.
              */
-            long waited = wait_receiver(&wait_set, events, count, lifecycle->pressure.admitted ? 100 : 1000);
+            long waited = wait_receiver(events, count, lifecycle->pressure.admitted ? 100 : 1000);
             size_t ready = 0;
             for (size_t i = 0; i < count; ++i)
                 ready += events[i].revents != 0;
@@ -538,7 +516,7 @@ static void *receive(void *context) {
                 break;
             }
         } else {
-            PH_CHECK(wait_receiver(&wait_set, events, count, PACHA_FD_WAIT_FOREVER) > 0);
+            PH_CHECK(wait_receiver(events, count, PACHA_FD_WAIT_FOREVER) > 0);
         }
         if (count == 2 && events[1].revents && lifecycle->service.consume_wake) {
             result = lifecycle->service.consume_wake(lifecycle->service.context);
@@ -576,7 +554,7 @@ static int start_service(struct ph_lifecycle *lifecycle, struct ph_ipc *ipc,
         !service->complete || !service->release)) return -EINVAL;
     if (service && service->advance) {
         if (!service->start || !service->finish || !service->wake ||
-            service->wake_fd < 16 || service->dispatch || service->next ||
+            service->wake_fd < 0 || service->dispatch || service->next ||
             service->poll_ready || monitored) return -EINVAL;
     } else if (service && (!service->dispatch || service->start || service->finish ||
         service->wake)) return -EINVAL;

@@ -12,6 +12,7 @@ const core = &.{
     "core/sys_vm.c",
     "core/sys_execution.c",
     "core/sys_wait.c",
+    "core/subscription.c",
     "core/parallel.c",
     "core/lock.c",
     "core/channel.c",
@@ -29,6 +30,7 @@ const core = &.{
     "core/object.c",
     "core/factory.c",
     "core/fd.c",
+    "core/job.c",
     "core/task.c",
     "core/thread.c",
     "core/signal_queue.c",
@@ -133,6 +135,11 @@ fn addKernel(b: *std.Build) void {
     });
     const probe = b.option(bool, "boot-test", "Run the boot exception probes") orelse false;
     const smoke = b.option(bool, "smoke", "Boot the Ring 3 test suite") orelse false;
+    const initial = b.option([]const u8, "initial-elf", "Boot a static userspace ELF with the native launcher");
+    const storage = b.option(bool, "initial-storage", "Delegate the boot NVMe function to the selected storage launcher") orelse false;
+    const supervisor = b.option(bool, "initial-supervisor", "Allow the selected initial ELF to spawn tasks") orelse false;
+    if ((supervisor or storage) and initial == null) @panic("Supervisor mode requires -Dinitial-elf");
+    if (initial != null and (probe or smoke)) @panic("Select only one initial program");
     const options = b.addOptions();
     options.addOption(bool, "probe", probe);
     options.addOption(bool, "smoke", smoke);
@@ -148,7 +155,7 @@ fn addKernel(b: *std.Build) void {
         .strip = false,
     });
     module.addOptions("boot_options", options);
-    if (!probe) module.addAnonymousImport("initial", .{ .root_source_file = userImage(b, smoke) });
+    if (!probe) module.addAnonymousImport("initial", .{ .root_source_file = userImage(b, smoke, initial, supervisor, storage) });
     module.addAnonymousImport("limine", .{ .root_source_file = b.path("../bootloader/limine/protocol.zig") });
     module.addAnonymousImport("serial", .{ .root_source_file = b.path("src/serial.zig") });
     module.addIncludePath(b.path("core"));
@@ -176,9 +183,8 @@ fn addKernel(b: *std.Build) void {
 }
 
 // 初期プログラムは専用のアドレスで独立リンクし、カーネルのシンボルを参照させない。
-fn userImage(b: *std.Build, smoke: bool) std.Build.LazyPath {
+fn userImage(b: *std.Build, smoke: bool, initial: ?[]const u8, supervisor: bool, storage: bool) std.Build.LazyPath {
     const module = b.createModule(.{
-        .root_source_file = if (smoke) null else b.path("../userland/seed0boot/native/image.zig"),
         .target = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .freestanding }),
         .optimize = .ReleaseSmall,
         .pic = false,
@@ -196,21 +202,31 @@ fn userImage(b: *std.Build, smoke: bool) std.Build.LazyPath {
         module.addCMacro("POWER_TEST", if (action == .off) "PACHA_POWEROFF" else "PACHA_REBOOT");
     }
     if (!smoke) {
-        const flags = &.{ "-std=c11", "-ffreestanding", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror" };
-        const service = b.createModule(.{
-            .target = module.resolved_target.?,
-            .optimize = .ReleaseSmall,
-            .strip = true,
-            .pic = false,
-            .stack_protector = false,
-        });
-        service.addIncludePath(b.path("../abi/include"));
-        service.addIncludePath(b.path("../userland/seed0boot/native"));
-        service.addCSourceFile(.{ .file = b.path("../userland/logd/native/main.c"), .flags = flags });
-        const logd = b.addExecutable(.{ .name = "logd", .root_module = service });
-        module.addAnonymousImport("service", .{ .root_source_file = logd.getEmittedBin() });
-        module.addCSourceFiles(.{ .root = b.path("../userland/seed0boot/native"), .files = &.{ "main.c", "elf.c" }, .flags = flags });
-    } else module.addCSourceFiles(.{ .root = b.path("../userland/boot_smoke"), .files = &.{ "main.c", "runtime.c", "pager.c", "smp.c", "device.c", "dma.c" }, .flags = &.{
+        const bootstrap = b.addSystemCommand(&.{ "python3", "-B" });
+        bootstrap.addFileArg(b.path("../userland/bootstrap/build.py"));
+        bootstrap.addArg("--mode");
+        if (initial) |path| {
+            bootstrap.addArg(if (storage) "storage" else if (supervisor) "supervisor" else "program");
+            bootstrap.addFileArg(.{ .cwd_relative = path });
+        } else {
+            const root = b.addSystemCommand(&.{ "python3", "-B" });
+            root.addFileArg(b.path("../userland/root/build.py"));
+            if (b.option([]const u8, "root-profile", "Service configuration TOML")) |path| {
+                root.addArg("--profile");
+                root.addFileArg(.{ .cwd_relative = path });
+            }
+            // 構成が参照するソース集合はユーザー空間のビルドで解決する。
+            root.has_side_effects = true;
+            bootstrap.addArg("root");
+            bootstrap.addFileArg(root.addOutputFileArg("root.elf"));
+        }
+        bootstrap.has_side_effects = true;
+        const elf = bootstrap.addOutputFileArg("bootstrap.elf");
+        return b.addObjCopy(elf, .{ .format = .bin, .only_section = ".image" }).getOutput();
+    }
+    module.addIncludePath(b.path("../kobox2/linux-sandbox/kobox"));
+    module.addIncludePath(b.path("../musl/upstream/arch/generic"));
+    module.addCSourceFiles(.{ .root = b.path("../userland/boot_smoke"), .files = &.{ "main.c", "runtime.c", "pager.c", "smp.c", "device.c", "dma.c", "../kobox2_adapter/device_dma.c", "../kobox2_adapter/device_pci.c" }, .flags = &.{
         "-std=c11", "-ffreestanding", "-fno-stack-protector", "-Wall", "-Wextra", "-Werror",
     } });
     const exe = b.addExecutable(.{ .name = "initial", .root_module = module });

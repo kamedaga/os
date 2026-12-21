@@ -26,7 +26,7 @@ const (
 	OutputDir    = ".artifacts/live-bootfs"
 	ManifestName = "bootfs.generated.txt"
 	ImageName    = "BOOTFS.IMG"
-	// Conservative packaging budget for seed0boot and staging metadata. The
+	// Conservative packaging budget for boot app and staging metadata. The
 	// kernel scratch arena grows on demand; this is not a fixed allocation.
 	// Bootfs contents are staged in physical pages outside this budget.
 	bootScratchBytes = 32 * 1024 * 1024
@@ -139,6 +139,10 @@ func Build(workspace *config.Workspace, opts Options) (Result, error) {
 			return Result{}, fmt.Errorf("live bootfs: checksum for unselected app %s", appID)
 		}
 	}
+	initApp, ok := workspace.BootApp()
+	if !ok {
+		return Result{}, fmt.Errorf("live bootfs: missing enabled boot app")
+	}
 	if !opts.NoBuild {
 		// Build only this profile's apps. Never run the normal rootfs/ESP sync.
 		profile := *workspace
@@ -146,26 +150,18 @@ func Build(workspace *config.Workspace, opts Options) (Result, error) {
 		for id, app := range selected {
 			profile.AppsMap[id] = app
 		}
-		initApp, ok := workspace.App("seed0boot")
-		if !ok {
-			return Result{}, fmt.Errorf("live bootfs: missing seed0boot app")
-		}
-		profile.AppsMap["seed0boot"] = initApp
+		profile.AppsMap[initApp.ID] = initApp
 		profile.Skip = config.Skip{}
 		if _, err := buildsys.BuildUserland(&profile, buildsys.UserlandOptions{}); err != nil {
 			return Result{}, err
 		}
-	}
-	initApp, ok := workspace.App("seed0boot")
-	if !ok {
-		return Result{}, fmt.Errorf("live bootfs: missing seed0boot app")
 	}
 	initBytes, initLoadBytes, err := bootInitScratchUse(workspace.ArtifactPath(initApp))
 	if err != nil {
 		return Result{}, err
 	}
 	if !fitsBootScratch(initBytes, initLoadBytes, 0) {
-		return Result{}, fmt.Errorf("live bootfs: seed0boot alone exceeds %d-byte boot scratch", bootScratchBytes)
+		return Result{}, fmt.Errorf("live bootfs: boot app alone exceeds %d-byte boot scratch", bootScratchBytes)
 	}
 
 	outputDir := workspace.Path(OutputDir)
@@ -399,14 +395,14 @@ func validateAuthorizedKey(data []byte) error {
 func bootInitScratchUse(filename string) (imageBytes, loadBytes int64, err error) {
 	info, err := os.Stat(filename)
 	if err != nil {
-		return 0, 0, fmt.Errorf("live bootfs: seed0boot image: %w", err)
+		return 0, 0, fmt.Errorf("live bootfs: boot app image: %w", err)
 	}
 	if !info.Mode().IsRegular() || info.Size() <= 0 {
-		return 0, 0, fmt.Errorf("live bootfs: seed0boot image must be a nonempty regular file")
+		return 0, 0, fmt.Errorf("live bootfs: boot app image must be a nonempty regular file")
 	}
 	image, err := elf.Open(filename)
 	if err != nil {
-		return 0, 0, fmt.Errorf("live bootfs: seed0boot ELF: %w", err)
+		return 0, 0, fmt.Errorf("live bootfs: boot app ELF: %w", err)
 	}
 	defer image.Close()
 	var maxEnd uint64
@@ -415,7 +411,7 @@ func bootInitScratchUse(filename string) (imageBytes, loadBytes int64, err error
 			continue
 		}
 		if program.Vaddr >= bootScratchBytes || program.Memsz > bootScratchBytes-program.Vaddr {
-			return 0, 0, fmt.Errorf("live bootfs: seed0boot ELF load window exceeds %d-byte boot scratch", bootScratchBytes)
+			return 0, 0, fmt.Errorf("live bootfs: boot app ELF load window exceeds %d-byte boot scratch", bootScratchBytes)
 		}
 		end := program.Vaddr + program.Memsz
 		if end > maxEnd {
@@ -423,7 +419,7 @@ func bootInitScratchUse(filename string) (imageBytes, loadBytes int64, err error
 		}
 	}
 	if maxEnd == 0 {
-		return 0, 0, fmt.Errorf("live bootfs: seed0boot ELF has no loadable segments")
+		return 0, 0, fmt.Errorf("live bootfs: boot app ELF has no loadable segments")
 	}
 	return info.Size(), int64((maxEnd + 4095) &^ 4095), nil
 }

@@ -6,7 +6,7 @@ repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$repo_root/.artifacts/tests/kobox2-device-grant-unit/${CC:-cc}"
 mkdir -p "$out"
 sources=("$repo_root/tests/kobox2_device_grant_unit.c"
-  "$repo_root/userland/kobox2_adapter/device_grant.c"
+
   "$repo_root/kobox2/protocol/src/closure_manifest.c"
   "$repo_root/kobox2/protocol/src/resource_grant.c" "$repo_root/kobox2/protocol/src/sha256.c")
 for profile in default i915; do
@@ -21,6 +21,6 @@ if [[ "$profile" == i915 ]]; then flags=(-DPH_SANDBOX_I915=1); fi
   "${sources[@]}" -o "$out/device-grant-unit-$profile"
 "$out/device-grant-unit-$profile" | tee "$out/result-$profile.log"
 done
-sha256sum "${sources[@]}" "$repo_root/userland/kobox2_adapter/device_grant.h" \
+sha256sum "$repo_root/userland/kobox2_adapter/device_grant.c" "${sources[@]}" "$repo_root/userland/kobox2_adapter/device_grant.h" \
   "$repo_root/userland/kobox2_adapter/device_authority.h" \
   "$repo_root/tests/run-kobox2-device-grant-unit.sh" >"$out/inputs.sha256"

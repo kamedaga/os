@@ -1,4 +1,4 @@
-"""旧FD実装の抜粋とシステムコール一覧をPhase 0の設計と照合する。"""
+"""公開ABIを構造文書と照合し、旧操作の対応先とFD実装の内訳を確認する。"""
 from pathlib import Path
 from collections import Counter
 import re
@@ -45,8 +45,8 @@ for label, counts in [("state", state), ("syscall", calls),
 
 numbers = original("syscall/numbers.zig").split("pub const syscall_last:")[0]
 names = re.findall(r"^pub const syscall_(\w+):", numbers, re.M)
-doc = (root / "pacha_docs/kernel-redesign.md").read_text()
-structure = (root / "pacha_docs/kernel-structure.md").read_text()
+mapping = Path(__file__).with_name("syscall-map.tsv").read_text()
+structure = (root / "pacha_docs/kernel/kernel-structure.md").read_text()
 
 
 def check_abi(spec, history):
@@ -66,13 +66,14 @@ def check_abi(spec, history):
     public = root / "abi/include/pacha"
     manifest = (public / "calls.def").read_text()
     groups = re.findall(r"^PACHA_GROUP\((\w+), (\d+)\)$", manifest, re.M)
-    if groups != [(name.upper(), n) for n, name in entries]:
+    declared = re.findall(
+        r"^PACHA_OP\((\w+), (\w+), (\d+), \w+, (\w+), \w+, \w+\)$", manifest, re.M)
+    planned = [(name.upper(), n) for n, name in entries]
+    if groups != planned:
         raise ValueError("shared header and design disagree on entry numbers")
     codes = re.findall(r"PACHA_(\w+) = -(\d+)", (public / "base.h").read_text())
     if codes != [("IO_ERROR" if name == "IO" else name, n) for n, name in errors]:
         raise ValueError("shared header and design disagree on status codes")
-    declared = re.findall(
-        r"^PACHA_OP\((\w+), (\w+), (\d+), \w+, (\w+), \w+, \w+\)$", manifest, re.M)
     expected_calls = []
     operations = set()
     for n, group in entries:
@@ -96,13 +97,11 @@ def check_abi(spec, history):
         raise ValueError("shared header and design disagree on operation order or rights")
 
     # 旧システムコール名との対応は移行表だけで検査する。
-    comparison = history.split("## 旧機能の確認表")[1]
     mapped = Counter()
-    for old, target in re.findall(r"^\| `([\w ]+)` \| (.+) \|$", comparison, re.M):
+    for line in history.splitlines():
+        old, target = line.split("\t")
         mapped.update(old.split())
-        if target.startswith("userland"):
-            continue
-        if target.split()[0].strip("`") not in operations:
+        if target != "userland" and target not in operations:
             raise ValueError(f"unknown destination: {target}")
     expected = Counter(names)
     if mapped != expected:
@@ -110,5 +109,5 @@ def check_abi(spec, history):
     return len(entries), len(operations)
 
 
-entries, operations = check_abi(structure, doc)
+entries, operations = check_abi(structure, mapping)
 print(f"{entries} entries, {operations} operations, {len(names)} historical operations accounted for")

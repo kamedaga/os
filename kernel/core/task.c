@@ -82,6 +82,7 @@ int task_create(struct task *t, struct factory *f)
 static void finish(struct task *t)
 {
     t->state = EXITED;
+    watch_exit(&t->watches);
     /* 終了後の照会中も、本体の課金記録がFactoryを保持する。 */
     factory_unuse(t->object.owner);
 }
@@ -197,7 +198,7 @@ int task_replace_begin(struct task *t, struct task *image, uint32_t image_fd,
                        struct thread *caller)
 {
     if (t == image || caller->task != t || caller->state != RUNNING ||
-        t->object.owner != image->object.owner)
+        t->job != image->job || t->object.owner != image->object.owner)
         return INVALID;
     if (t->state != LIVE || image->state != LIVE || image->count ||
         t->replacing || image->replacing || caller->exiting)

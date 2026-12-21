@@ -1,0 +1,21 @@
+shutdown_ms = 1500
+
+[service.leaf]
+image = "fixture.c"
+uses = [
+  { from = "client.child", fd = 8, rights = ["SEND"] },
+]
+
+[service.client]
+image = "fixture.c"
+uses = [{ from = "provider.test", fd = 7, rights = ["CALL"] }]
+provides = [{ name = "child", fd = 6, rights = ["RECV"], capacity = 2 }]
+
+[service.provider]
+image = "fixture.c"
+restart = { attempts = 1, window_ms = 10000, delay_ms = 25 }
+provides = [{ name = "test", fd = 5, rights = ["RECV"], capacity = 2 }]
+
+[service.independent]
+image = "fixture.c"
+after = ["provider"]

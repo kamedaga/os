@@ -196,16 +196,20 @@ int64_t sys_vm(struct sys_context *c)
             pager_for(m, a.offset)->cookie = a.cookie;
         return error;
     }
+    case PACHA_PAGER_DETACH:
+        if (c->in.value.value > INT32_MAX)
+            return BAD_FD;
+        return pager_release(p, sys_cap(c, c->in.value.value));
     case PACHA_PAGER_RECEIVE: {
         int error = sys_page_request(c);
         return error == AGAIN ? sys_delay(c, c->in.value.value) : error;
     }
     case PACHA_PAGER_SUPPLY: {
         struct pacha_supply a = c->in.supply;
-        if (a.reserved)
+        if (a.mode > PACHA_SHARE)
             return INVALID;
         const struct capability *cap = sys_cap(c, a.source);
-        return cap ? pager_supply_fd(p, a.id, cap, a.offset) : BAD_FD;
+        return cap ? pager_supply_fd(p, a.id, cap, a.offset, a.mode == PACHA_SHARE) : BAD_FD;
     }
     case PACHA_PAGER_FAIL:
         if (c->in.failure.reserved)

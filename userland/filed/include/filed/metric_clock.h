@@ -15,7 +15,8 @@ static inline uint64_t filed_metric_now_ns(void)
 {
 #if FILED_WALL_TIME_METRICS
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 #else
     return 0;

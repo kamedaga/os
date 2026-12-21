@@ -3,7 +3,7 @@
 #define main native_device_contract_main
 #include "native_device_contract.c"
 #undef main
-#include "../userland/seed0boot/src/bootstrap_abi.h"
+#include "../userland/archive/bootfs/bootstrap_abi.h"
 #include "../userland/kobox2_adapter/device_dma.h"
 
 void *memcpy(void *destination, const void *source, size_t length) {

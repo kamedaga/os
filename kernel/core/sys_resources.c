@@ -6,7 +6,8 @@ int sys_init(struct sys_runtime *rt, struct vm_pool *vm, struct scheduler *s)
     if (!vm || !vm->ram || !s || !s->cpus || !s->count)
         return INVALID;
     *rt = (struct sys_runtime){ .vm = vm, .scheduler = s };
-    return slab_init(&rt->nodes, vm->ram, sizeof(struct sys_node));
+    int error = slab_init(&rt->nodes, vm->ram, sizeof(struct sys_node));
+    return error ? error : watch_pool_init(rt);
 }
 
 struct sys_node *sys_new(struct sys_runtime *rt, uint16_t type)
@@ -112,6 +113,7 @@ static bool collect_task(struct sys_runtime *rt, struct sys_node *n)
         return false;
     struct factory *last = NULL;
     if (!n->retired) {
+        job_leave(t);
         uint32_t cursor = 0;
         struct capability cap;
         while (task_drain(t, &cursor, &cap) == OK)
@@ -128,6 +130,7 @@ static bool collect_one(struct sys_runtime *rt, struct sys_node *n)
 {
     struct factory *last = NULL;
     switch (n->type) {
+    case OBJ_JOB: return job_reap(&n->job);
     case OBJ_FACTORY:
         return !n->factory.object.owner || factory_reap(&n->factory, &last) == OK;
     case OBJ_MEMORY:
@@ -149,7 +152,8 @@ static bool collect_one(struct sys_runtime *rt, struct sys_node *n)
     case OBJ_SUBSCRIPTION:
         if (!object_dead(&n->subscription.object))
             return false;
-        wait_unbind(&n->subscription.sub);
+        if (n->subscription.members || n->subscription.source.attached)
+            __builtin_trap();
         memory_refund(&n->subscription.body);
         return true;
     case OBJ_ENDPOINT:

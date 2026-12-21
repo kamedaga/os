@@ -1245,7 +1245,7 @@ long pacha_syscall6(
     return (long)(uintptr_t)active_vmo;
 }
 
-int ph_ipc_send(struct ph_ipc *ipc, struct ph_ipc_packet *packet) {
+int ph_ipc_send(struct ph_ipc *ipc, const struct ph_ipc_packet *packet) {
     assert(ipc->generation == packet->generation);
     sent = *packet;
     ++sends;
@@ -1280,7 +1280,7 @@ static void native_transport_case(uint64_t capability, int expected_error,
         .correlation = 99,
         .value = size,
         .fd_count = 1,
-        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS}}};
     assert(!ph_gpu_query_init_profile(&query, 9, 7, profile_kind, &service));
     packet.fds[0].rights ^= PACHA_FD_RIGHT_MAP_WRITE;
     assert(service.prepare(service.context, &packet) == -EACCES && !mapped);
@@ -2314,7 +2314,7 @@ static void native_fence_events(unsigned int order) {
     struct ph_ipc_packet packet = {
         .operation = PH_GPU_QUEUE_BIND, .generation = 9, .value = 27,
         .fd_count = 1,
-        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}},
+        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS}},
     };
     assert(service.prepare(service.context, &packet) == PH_LIFECYCLE_SERVICE_IDLE);
     uint64_t primary = 0, render = 0;
@@ -2452,7 +2452,7 @@ static void native_cpu_sync_case(void) {
         &kb2_vq_x86_64_atomics, &service));
     struct ph_ipc_packet packet = {.operation = PH_GPU_QUEUE_BIND, .generation = 9,
         .value = 27, .fd_count = 1,
-        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS}}};
     assert(service.prepare(service.context, &packet) == PH_LIFECYCLE_SERVICE_IDLE);
     const uint64_t flags[] = {1, 2, 3, 5, 6, 7, 0, 4, 8, UINT64_C(1)<<32|1, 3, 7};
     for (size_t i = 0; i < sizeof(flags)/sizeof(flags[0]); ++i) {
@@ -2527,7 +2527,7 @@ static void native_queue_case(unsigned int defect) {
         .generation = 9,
         .value = 27,
         .fd_count = 1,
-        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+        .fds = {{.fd = 16, .rights = PH_GPU_QUERY_RIGHTS}}};
     if (defect == 1)
         queue_vmo[0] ^= 1;
     if (defect == 2)

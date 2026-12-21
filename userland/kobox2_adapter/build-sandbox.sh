@@ -80,19 +80,19 @@ if (( resident_stress && !arena_lazy )); then
   echo '--resident-stress requires an opted-in lazy arena' >&2; exit 2
 fi
 mkdir -p "$(dirname "$out")"
-sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/entry.S"
-  "$adapter/native.c" "$adapter/wait_retained.c" "$adapter/fiber.S" "$adapter/machine.c" "$adapter/image.c" "$adapter/exception.c"
+sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/runtime_native.c" "$adapter/signal_native.c" "$adapter/entry.S"
+  "$adapter/native.c" "$adapter/wait.c" "$adapter/fiber.S" "$adapter/machine.c" "$adapter/image.c" "$adapter/image_native.c" "$adapter/exception.c"
   "$adapter/boot.c" "$adapter/package.c" "$adapter/module_package.c"
   "$adapter/lifecycle.c" "$adapter/ipc.c" "$adapter/bootstrap.c"
-  "$repo_root/userland/libpacha/src/syscall.c"
   "$sandbox/boot/package.c" "$sandbox/boot/fixed_image.c" "$sandbox/arch/x86_64/elf.c"
   "$sandbox/machine/domain.c" "$sandbox/boot/core.c"
   "$protocol/src/closure_manifest.c" "$protocol/src/resource_grant.c" "$protocol/src/sha256.c")
+if (( !filesystem )); then sources+=("$repo_root/userland/libpacha/src/syscall.c"); fi
 if (( vt )); then
   (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !gates )) || exit 2
   sources[0]="$sandbox/boot/vt_native.c"
 fi
-if (( arena_lazy )); then
+if (( arena_lazy && !filesystem )); then
   sources+=("$repo_root/userland/libipc/src/ipc.c")
 fi
 link_inputs=()
@@ -213,12 +213,12 @@ EOF
   elif [[ "$block" == 1 ]]; then
     :
   elif [[ "$filesystem" == 1 ]]; then
-    sources+=("$adapter/fs_queue.c" "$repo_root/userland/kobox2_owner/fs_channel.c"
+    sources+=("$adapter/fs_queue.c" "$adapter/pager_native.c" "$repo_root/userland/kobox2_owner/fs_channel.c"
       "$protocol/src/filesystem.c" "$protocol/src/virtqueue.c"
       "$protocol/src/virtqueue_memory.c" "$protocol/arch/x86_64/virtqueue_atomic.c"
       "$protocol/src/protocol.c")
   else
-    sources+=("$adapter/gpu_query.c" "$sandbox/boot/drm_query.c"
+    sources+=("$adapter/gpu_query.c" "$adapter/gpu_bar.c" "$sandbox/boot/drm_query.c"
       "$adapter/gpu_session_service.c" "$gpud/gpu_sessions.c"
       "$protocol/src/gpu_session.c" "$adapter/gpu_queue.c"
       "$gpud/gpu_channel.c" "$protocol/src/virtqueue.c"
@@ -230,7 +230,7 @@ EOF
     sources+=("$adapter/block_service.c" "$protocol/src/block_device.c")
   fi
   if [[ "$amdgpu" == 1 || "$i915" == 1 ]]; then
-    sources+=("$adapter/gpu_query.c" "$sandbox/boot/drm_query.c"
+    sources+=("$adapter/gpu_query.c" "$adapter/gpu_bar.c" "$sandbox/boot/drm_query.c"
       "$adapter/gpu_session_service.c" "$gpud/gpu_sessions.c"
       "$protocol/src/gpu_session.c" "$adapter/gpu_queue.c"
       "$gpud/gpu_channel.c" "$protocol/src/virtqueue.c"

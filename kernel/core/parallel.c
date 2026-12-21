@@ -155,7 +155,7 @@ static enum scope scope_of(const struct pacha_regs *r)
         return op == PACHA_DEVICE_ACK || op == PACHA_DEVICE_LIST ||
                op == PACHA_DEVICE_INSPECT ? LOCAL : EDIT;
     case PACHA_SYS_WAIT:
-        return op == PACHA_WAIT_SLEEP ? LOCAL : EDIT;
+        return op == PACHA_WAIT_SLEEP || op == PACHA_WAIT_NEXT ? LOCAL : EDIT;
     default:
         return EDIT;
     }

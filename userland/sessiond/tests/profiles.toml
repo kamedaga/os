@@ -1,0 +1,35 @@
+[profile.alpha]
+init = "../../lpr_supervisor/tests/init.c"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 4096
+
+[profile.beta]
+init = "../../lpr_supervisor/tests/survivor.c"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 8388608
+workload_pages = 2048
+
+[profile.exhausted]
+init = "../../lpr_supervisor/tests/init.c"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 1024
+workload_pages = 1
+
+[profile.silent]
+init = "silent.c"
+ready_timeout_ms = 150
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 8388608
+workload_pages = 2048
+
+[profile.oversized]
+init = "silent.c"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 67108864
+workload_pages = 16384

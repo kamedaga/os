@@ -50,8 +50,7 @@ static inline int ph_platform_grant_take(struct ph_bootstrap_receiver *bundle,
     }
     if (!visible) return -EACCES;
     struct ph_bootstrap_item *item = &bundle->items[2 + bundle->artifact_count];
-    if (item->size || item->capability.rights != PH_PLATFORM_CONTROLLER_RIGHTS ||
-        item->capability.flags != PACHA_FD_FLAG_CLOEXEC || item->capability.transfer_flags)
+    if (item->size || item->capability.rights != PH_PLATFORM_CONTROLLER_RIGHTS)
         return -EACCES;
     struct pacha_fd_info fd_info;
     if (pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, item->capability.fd, (uintptr_t)&fd_info) ||

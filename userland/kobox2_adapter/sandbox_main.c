@@ -150,19 +150,19 @@ static void report_device_progress(void *context, unsigned phase,
 }
 
 #if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
-static void report_device_exception(const struct pacha_native_fault_frame *fault) {
-    const uintptr_t ip = (uintptr_t)fault->signal.rip;
+static void report_device_exception(const struct pacha_signal_frame *fault) {
+    const uintptr_t ip = (uintptr_t)fault->context.rip;
     const uintptr_t base = (uintptr_t)ph_core.base;
     const unsigned core_relative = ip >= base && ip - base < ph_core.size;
     /* READY transfers channel ownership to the queue service. Keep runtime
      * diagnostics on the existing SEND-only log capability, not that queue. */
-    ph_boot_log_fault(fault->vector, fault->error_code, core_relative,
+    ph_boot_log_fault(fault->vector, fault->error, core_relative,
         core_relative ? ip - base : ip, fault->address);
     if (!bootstrap_ipc.admitted ||
         atomic_load_explicit(&lifecycle.start, memory_order_acquire)) return;
     struct ph_ipc_packet failure = {
         .operation = ph_lifecycle_fault_operation((unsigned)fault->vector,
-            (unsigned)fault->error_code, core_relative),
+            (unsigned)fault->error, core_relative),
         .generation = bootstrap_ipc.generation,
         .correlation = core_relative ? ip - base : ip,
         .value = fault->address,
@@ -311,9 +311,9 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
 #endif
 
 static uint64_t now(void) {
-    uint64_t time[2];
-    PH_OK(pacha_syscall2(PACHA_RUNTIME_SYSCALL_CLOCK_GETTIME, 1, (uintptr_t)time));
-    return time[0] * UINT64_C(1000000000) + time[1];
+    uint64_t ns;
+    PH_OK(ph_ipc_now(&ns));
+    return ns;
 }
 
 static void cleanup_fatal(void *context, long status) {
@@ -544,7 +544,9 @@ static void run_service(void *context) {
     PH_CHECK(report.loaded == modules.count && report.unloaded == modules.count && !report.result &&
              !report.cleanup_result && lifecycle.token);
 #if PH_SANDBOX_DEVICE
-#if PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO || PH_SANDBOX_FS
+#if PH_SANDBOX_FS
+    PH_CHECK(report.pci_bound == storage_device_count && report.pci_detached == storage_device_count);
+#elif PH_SANDBOX_PCI_INPUT || PH_SANDBOX_NET || PH_SANDBOX_BLOCK || PH_SANDBOX_AUDIO
     PH_CHECK(report.pci_bound && report.pci_detached);
 #elif PH_SANDBOX_PCI_GPU
     PH_CHECK(report.device.bound && report.device.primary_major &&
@@ -570,8 +572,6 @@ static void run_service(void *context) {
 #endif
 #endif
 #if PH_SANDBOX_FS
-    PH_CHECK(report.pci_bound == storage_device_count &&
-        report.pci_detached == storage_device_count);
     for (size_t i = storage_device_count; i--;) {
         PH_OK(ph_device_finish(&storage_devices[i], storage_grants[i].generation));
         PH_OK(ph_device_grant_close(&storage_grants[i], storage_grants[i].generation));
@@ -584,7 +584,7 @@ static void run_service(void *context) {
     PH_OK(ph_device_grant_close(&device_grant, device_grant.generation));
 #endif
 #if PH_SANDBOX_FS
-    ph_log("NATIVE_FS_DEVICE_LIFECYCLE=PASS granted-pci uuid-root vfs quiesce unmount detach\n");
+    if (storage_device_count) ph_log("NATIVE_FS_DEVICE_LIFECYCLE=PASS granted-pci uuid-root vfs quiesce unmount detach\n");
 #elif PH_SANDBOX_PCI_INPUT
     ph_log("NATIVE_USB_DEVICE_LIFECYCLE=PASS granted-pci bound unload detach\n");
 #elif PH_SANDBOX_BLOCK
@@ -713,10 +713,14 @@ void ph_main(void) {
 #endif
     PH_OK(ph_bootstrap_receiver_init(
         &bundle, config->identity.generation, config->artifact_count, config->resource_count));
+    PH_OK(ph_reserve_fds(config->artifact_count + config->resource_count + 2));
     uint64_t deadline = now() + UINT64_C(10000000000);
     while (!bundle.complete) {
         int result = ph_bootstrap_receive_next(&bundle, &bootstrap_ipc);
-        PH_CHECK(!result || result == -EAGAIN || result == -ENOMEM);
+        if (result == -EAGAIN) {
+            int ready = ph_ipc_wait(&bootstrap_ipc.fd, 1, 0, 1, deadline);
+            PH_CHECK(ready == 1);
+        } else PH_OK(result);
         PH_CHECK(now() < deadline);
     }
     PH_OK(ph_package_open(
@@ -768,7 +772,11 @@ void ph_main(void) {
 #endif
 #endif
     PH_OK(ph_bootstrap_release(&bundle));
+#if PH_SANDBOX_FS
+    ph_log("NATIVE_FS_CORE_PACKAGE=PASS verified-private-snapshots inputs-closed\n");
+#else
     ph_log("NATIVE_GPUD_CORE_PACKAGE=PASS verified-private-snapshots inputs-closed\n");
+#endif
     /* The package verifier selects the fixed core. Gate selection is a build
      * choice; the production sandbox enters the same upstream boot directly. */
 #ifdef PH_SANDBOX_FOUNDATION_GATES

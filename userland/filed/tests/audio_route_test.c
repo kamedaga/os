@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "../src/relay.c"
+#include "../src/dispatch/management.c"
 #include <assert.h>
 
 static unsigned controls, creates, closed[64], storage_closes;

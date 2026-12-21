@@ -226,8 +226,12 @@ func TestLargeLiveRootStagesDirectlyWithoutProcessSizedExpansion(t *testing.T) {
 		Root: root, Artifacts: ".artifacts",
 		AppsMap: map[string]config.App{},
 	}
-	for _, name := range []string{"profile", "filed", "seed0root", "payload", "seed0boot"} {
-		workspace.AppsMap[name] = config.App{ID: name, File: "unused", Out: name + ".bin"}
+	for _, name := range []string{"profile", "filed", "test-service", "payload", "test-init"} {
+		app := config.App{ID: name, File: "unused", Out: name + ".bin"}
+		if name == "test-init" {
+			app.Role = "boot"
+		}
+		workspace.AppsMap[name] = app
 		artifact := workspace.ArtifactPath(workspace.AppsMap[name])
 		if err := os.MkdirAll(filepath.Dir(artifact), 0o755); err != nil {
 			t.Fatal(err)
@@ -235,7 +239,7 @@ func TestLargeLiveRootStagesDirectlyWithoutProcessSizedExpansion(t *testing.T) {
 		data := []byte(name)
 		if name == "payload" {
 			data = bytes.Repeat([]byte("reproducible live RAM payload\n"), 4500000)
-		} else if name == "seed0boot" {
+		} else if name == "test-init" {
 			data = testBootInitELF()
 		}
 		if err := os.WriteFile(artifact, data, 0o644); err != nil {
@@ -245,7 +249,7 @@ func TestLargeLiveRootStagesDirectlyWithoutProcessSizedExpansion(t *testing.T) {
 	spec := "schema: 1\nfiles:\n" +
 		"  /etc/pacha/boot-profile: profile\n" +
 		"  /sbin/filed.elf: filed\n" +
-		"  /sbin/seed0root.elf: seed0root\n" +
+		"  /sbin/test-service.elf: test-service\n" +
 		"  /srv/payload.bin: payload\n"
 	if err := os.MkdirAll(filepath.Dir(workspace.Path(SpecPath)), 0o755); err != nil {
 		t.Fatal(err)
@@ -286,10 +290,10 @@ func TestBuildNoBuildLeavesNormalImagesUntouched(t *testing.T) {
 		Root: root, Artifacts: ".artifacts",
 		AppsMap: map[string]config.App{
 			"ash":       {ID: "ash", File: "unused", Out: "ASH.ELF"},
-			"seed0boot": {ID: "seed0boot", File: "unused", Out: "SEED0BT.ELF"},
+			"test-init": {ID: "test-init", Role: "boot", File: "unused", Out: "INIT.ELF"},
 		},
 	}
-	initArtifact := workspace.ArtifactPath(workspace.AppsMap["seed0boot"])
+	initArtifact := workspace.ArtifactPath(workspace.AppsMap["test-init"])
 	if err := os.MkdirAll(filepath.Dir(initArtifact), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "../kobox2_adapter/device_pci.h"
 
 enum { BUS = 1, EDU = 0x11e81234, E1000E = 0x10d38086, PCI_TEST = 0x00051b36, QEMU_NVME = 0x00101b36 };
 static const uint64_t rights = PACHA_R_INSPECT | PACHA_R_MAP | PACHA_R_CONFIG | PACHA_R_IRQ;
@@ -379,8 +380,22 @@ void test_devices(void)
     if (nvme.kind) {
         int fd = claim_with(nvme.id, rights | PACHA_R_DMA);
         REQUIRE(fd >= 0);
-        test_nvme(fd, registers(fd, QEMU_NVME, 0x3000000));
         struct pacha_range bars = {0x3000000, 2 * PAGE};
+        struct ph_pci pci = {0};
+        struct ph_pci_mapping slot;
+        struct ph_pci_config config = {
+            .device_fd = fd, .task_fd = SELF, .generation = 1,
+            .reservation = (void *)bars.address, .reservation_size = bars.bytes,
+            .mappings = &slot, .mapping_capacity = 1,
+        };
+        REQUIRE(ph_pci_init(&pci, &config) == 0 && pci.native_device == nvme.id);
+        REQUIRE(pci.host.window_count && pci.host.windows[0].length >= bars.bytes);
+        REQUIRE(pci.host.memory_map(&pci, config.reservation, pci.host.windows[0].start,
+            bars.bytes, KOBOX_LINUX_MEMORY_READ | KOBOX_LINUX_MEMORY_WRITE, KOBOX_MMIO_UC) == 0);
+        test_nvme(fd, config.reservation);
+        REQUIRE(ph_pci_revoke(&pci, 1) == 0);
+        REQUIRE(pci.host.memory_unmap(&pci, config.reservation, bars.bytes) == 0);
+        REQUIRE(ph_pci_destroy(&pci) == 0);
         REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, SELF, INPUT(bars), EMPTY) == 0);
         close_fd(fd);
     }

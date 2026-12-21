@@ -33,9 +33,9 @@ sha256sum "$repo_root/userland/kobox2_adapter/ipc.c" \
   "$repo_root/kobox2/linux-sandbox/kobox/arch/x86_64/elf.c" \
   "$repo_root/kobox2/protocol/src/closure_manifest.c" \
   "$repo_root/kobox2/protocol/src/resource_grant.c" "$repo_root/kobox2/protocol/src/sha256.c" \
-  "$repo_root/userland/seed0boot/src/bootfs_reader.c" \
-  "$repo_root/userland/seed0boot/src/bootfs_reader.h" \
-  "$repo_root/userland/seed0boot/src/bootstrap_abi.h" \
+  "$repo_root/userland/archive/bootfs/bootfs_reader.c" \
+  "$repo_root/userland/archive/bootfs/bootfs_reader.h" \
+  "$repo_root/userland/archive/bootfs/bootstrap_abi.h" \
   "$repo_root/tests/native_kobox2_ipc.c" "$repo_root/tests/native_kobox2_ipc_child.c" \
   "$repo_root/tests/native_kobox2_ipc_common.h" "$repo_root/tests/native_kobox2_ipc_child.ld" \
   "$repo_root/tests/native_test_init.c" \

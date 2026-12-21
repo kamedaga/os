@@ -8,7 +8,7 @@ cc="${CAPOS_FREESTANDING_CC:-clang}"
 ar="${CAPOS_AR:-ar}"
 target="${PACHAOS_MUSL_DRIVER_TARGET:-x86_64-linux-musl}"
 upstream="$repo_root/musl/upstream"
-app_src="${PACHAOS_MUSL_APP_SOURCE:-$repo_root/musl/pachaos/smoke/hello.c}"
+app_src="${PACHAOS_MUSL_APP_SOURCE:-$repo_root/musl/pachaos/smoke/initial.c}"
 app_out="${1:-$out_dir/hello-libc-scaffold.elf}"
 extra_sources="${PACHAOS_MUSL_EXTRA_SOURCES:-}"
 extra_include_dirs="${PACHAOS_MUSL_EXTRA_INCLUDE_DIRS:-}"
@@ -16,7 +16,7 @@ extra_cflags="${PACHAOS_MUSL_EXTRA_CFLAGS:-}"
 libc_extra_cflags="${PACHAOS_MUSL_LIBC_EXTRA_CFLAGS:-}"
 extra_link_flags="${PACHAOS_MUSL_EXTRA_LINK_FLAGS:-}"
 extra_link_inputs="${PACHAOS_MUSL_EXTRA_LINK_INPUTS:-}"
-static_pie="${PACHAOS_MUSL_STATIC_PIE:-1}"
+static_pie="${PACHAOS_MUSL_STATIC_PIE:-0}"
 case "$app_out" in /*) ;; *) app_out="$PWD/$app_out" ;; esac
 depfile="$app_out.d"
 
@@ -78,14 +78,14 @@ compile() {
 app_cflags=(
   -target "$target"
   --sysroot "$sysroot"
-  -std=c99
+  -std=c11
   -fno-stack-protector
   -fno-plt
   -mno-red-zone
   -O2
   -Wall
   -Wextra
-  -D_XOPEN_SOURCE=700
+  -D_DEFAULT_SOURCE
 )
 if [ "$static_pie" != "0" ]; then
   app_cflags+=("-fPIE")

@@ -45,7 +45,10 @@ static int wait_reply(struct ph_ipc *ipc, pacha_fd_t process_fd,
         /* The reply endpoint is the sole progress source. Bound the native
          * IPC wait so process death is still detected if a peer retains a
          * channel reference after the sandbox exits. */
-        int result = ph_ipc_receive_wait(ipc, ipc->generation, &reply, 100);
+        uint64_t now;
+        int result = ph_ipc_now(&now);
+        if (result) return result;
+        result = ph_ipc_receive_wait(ipc, ipc->generation, &reply, now + 100000000);
         if (result == -EAGAIN) {
             struct pacha_pollfd process = {.fd = process_fd,
                 .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
@@ -79,13 +82,11 @@ static int request(struct netd_kobox2_frame_client *client,
         .value = attach_fd >= 16 ? PH_NET_FRAME_SHARED_BYTES : 0};
     if (attach_fd >= 16) {
         packet.fd_count = 2;
-        packet.fds[0] = (struct pacha_ipc_fd){.fd = (uint64_t)attach_fd,
+        packet.fds[0] = (struct ph_ipc_fd){.fd = (uint64_t)attach_fd,
             .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE |
-                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE,
-            .flags = PACHA_FD_FLAG_CLOEXEC};
-        packet.fds[1] = (struct pacha_ipc_fd){.fd = (uint64_t)client->rx_wake_fd,
-            .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_WRITE,
-            .flags = PACHA_FD_FLAG_CLOEXEC};
+                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE};
+        packet.fds[1] = (struct ph_ipc_fd){.fd = (uint64_t)client->rx_wake_fd,
+            .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_WRITE};
     }
     int result = ph_ipc_send(ipc, &packet);
     if (result) return result;

@@ -120,7 +120,10 @@ static int fault_page(struct address_space *s, struct vm_entry *e, unsigned acce
             e->page = record->page;
         }
         if (write) {
+            /* 書込み可能な変換を渡す前に、同じ実体を読む全Pagerに記録する。 */
             record->dirty = true;
+            for (struct memory_record *r = record->page->shares; r; r = r->next_share)
+                r->dirty = true;
             e->value |= WRITABLE;
         }
     }

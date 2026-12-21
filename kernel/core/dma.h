@@ -20,17 +20,21 @@ struct dma_domain {
     enum dma_state state;
     uint64_t start_id, stop_id, limit;
     struct device *maps;
+    /* 稼働中の無効化完了までは対象と操作番号を固定する。NULLなら追加分の公開。 */
+    struct device *removing;
+    uint64_t update_id;
     void *tables;
 };
 struct dma_mapping {
     struct device *next;
     struct page_pin *pins;
     uint32_t count, sources;
+    bool published;
     struct shared_memory *memory[PACHA_BATCH];
     enum pacha_direction direction;
 };
 
-/* 変更中は装置のバスマスタを遮断する。switch_tableはNULLで遮断表へ戻し、
+/* 全表切替時だけバスマスタを遮断する。DMA_ONでは葉だけ更新する。switch_tableはNULLで遮断表へ戻し、
  * 無効化が完了した操作番号を返す。未完了なら待たずにAGAINを返す。
  * masterは変換の確定後にだけ呼び、MSIとDMAの送信許可を合成する。 */
 struct dma_ops {

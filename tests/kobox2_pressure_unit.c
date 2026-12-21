@@ -10,7 +10,7 @@ static uint64_t current_ns=2000000000;
 _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result) {
  fprintf(stderr,"%s:%u %llu\n",file,line,(unsigned long long)result); abort();
 }
-int ph_ipc_send(struct ph_ipc *ipc, struct ph_ipc_packet *packet) {
+int ph_ipc_send(struct ph_ipc *ipc, const struct ph_ipc_packet *packet) {
  (void)ipc; (void)packet; ++notifications; return 0;
 }
 long pacha_syscall2(uint64_t nr,uint64_t clock,uint64_t ptr) {

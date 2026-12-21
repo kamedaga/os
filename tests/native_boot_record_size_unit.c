@@ -11,7 +11,6 @@
 #include <usbd/boot_config.h>
 #include <termd/boot_config.h>
 #include <logd/boot_config.h>
-#include <storage_boot/boot_config.h>
 #include <pachaos_capsule/boot_config.h>
 #include <pacha/root_handoff.h>
 #include <pacha/live_bootstrap.h>
@@ -52,7 +51,7 @@ int main(void)
     assert(record.size == sizeof(record)); } while (0)
     CHECK_SIZE(gpud_boot_config); CHECK_SIZE(usbd_boot_config);
     CHECK_SIZE(termd_boot_config); CHECK_SIZE(logd_boot_config);
-    CHECK_SIZE(storage_boot_config); CHECK_SIZE(pachaos_capsule_boot_config);
+    CHECK_SIZE(pachaos_capsule_boot_config);
     CHECK_SIZE(pacha_root_handoff); CHECK_SIZE(pacha_live_root_bootstrap);
     CHECK_SIZE(unix_boot_config); CHECK_SIZE(unix_control);
     CHECK_SIZE(pacha_installer_bootstrap); CHECK_SIZE(pacha_installer_runner_plan);

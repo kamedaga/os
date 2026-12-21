@@ -22,7 +22,7 @@ struct iommu {
     uint64_t completion;
     volatile uint64_t *head, *doorbell;
     bool (*ready)(const struct iommu *);
-    void (*publish)(struct pci_function *, uint64_t root, uint32_t token);
+    void (*publish)(struct pci_function *, uint64_t root, uint32_t token, bool live);
 };
 
 /* 起動時に各ユニットの担当機能を登録する。キュー操作と各装置の切替は編集区間で直列化する。 */

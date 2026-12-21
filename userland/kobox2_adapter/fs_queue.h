@@ -9,10 +9,9 @@
 #include "boot/fs_worker.h"
 #include "boot/fs_backlight.h"
 #include "boot/fs_shared.h"
+#include "pager_native.h"
 #include "memory/reporting.h"
 
-#define PH_FS_QUEUE_RIGHTS (PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ | \
-    PACHA_FD_RIGHT_MAP_WRITE)
 
 struct ph_fs_queue_request;
 struct ph_fs_shared_export;
@@ -42,8 +41,8 @@ struct ph_fs_client_queue {
     struct ph_ipc ipc;
     uint64_t client;
     int release_requested;
-    /* The native helper alone receives this endpoint's doorbells, under
-     * watch_lock and only while watch_fd is nonzero (see drain_doorbells). */
+    /* FD 0も有効。監視状態と番号はwatch_lockで同時に更新する。 */
+    bool watching;
     pacha_fd_t watch_fd;
     atomic_int doorbell_fault; /* Set by the helper; the owner faults the client. */
 };
@@ -65,7 +64,7 @@ struct ph_fs_queue {
     pacha_fd_t pager_port;
     struct ph_task *pager_receiver;
     atomic_uint pager_state; /* idle, queued, stopping */
-    struct pacha_pager_event pager_event;
+    struct ph_page_request pager_event;
     int (*shared_fault)(struct kobox_linux_fs_service *, uint64_t, uint64_t, uint64_t, uint64_t);
     struct kobox_linux_fs_worker_config worker_config;
     int (*create)(struct kobox_linux_fs_service *,
@@ -100,7 +99,6 @@ struct ph_fs_queue {
     atomic_flag watch_lock;
     uint64_t watch_epoch, wait_after;
     /* receive_async owns this on its dedicated native receiver thread. */
-    struct ph_wait_retained wait_set;
     struct ph_ipc wake_tx, wake_rx;
 #ifdef PH_FS_STORAGE_PROFILE
     /* Private aggregate clocks, not part of the filesystem wire schema. */

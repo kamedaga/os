@@ -1,5 +1,6 @@
 #include "local.h"
 #include "pci.h"
+#include "vm_internal.h"
 
 extern void user_bases(uint64_t *, bool);
 extern _Noreturn void user_return(const struct pacha_context *);
@@ -229,7 +230,37 @@ _Noreturn void user_trap(struct pacha_context *frame, uint64_t vector, uint64_t 
     schedule();
 }
 
-_Noreturn void user_start(uint64_t root, uint32_t mask, const void *image, size_t bytes)
+extern void release_boot_module(const uint8_t *, size_t);
+
+/* 初期Taskにだけ読取りと転送を許す。元の領域にはローダーのデータが残り得るので、
+ * 最終ページもゼロ初期化したフレームへ実データ分だけコピーしてから公開する。
+ * 初期Taskはまだ非公開で、失敗時には他の初期資源と同様に起動を中止する。 */
+static void install_module(struct sys_context *setup, struct fd_table *files,
+                           const uint8_t *data, size_t bytes)
+{
+    struct sys_node *n = sys_new(setup->runtime, OBJ_MEMORY);
+    if (!n)
+        user_stop(NO_MEMORY);
+    size_t length = (bytes + PAGE_SIZE - 1) & ~(size_t)(PAGE_SIZE - 1);
+    check(memory_create(&n->memory, setup->runtime->vm, boot_factory(), length));
+    n->memory.object.flags = SYS_MANAGED;
+    /* 共有ページのリストはオフセット順。末尾から挿入すると先頭だけを調べればよい。 */
+    while (length) {
+        length -= PAGE_SIZE;
+        struct memory_record *record;
+        uint64_t request;
+        check(memory_fault(&n->memory, length, &record, &request));
+        size_t part = bytes - length;
+        page_copy(frame_data(sys_ram(setup), record->page), data + length,
+                  part < PAGE_SIZE ? part : PAGE_SIZE);
+    }
+    struct capability module = {&n->memory.object, R_READ | R_INSPECT | R_TRANSFER};
+    check(fd_install(files, 4, &module, 0));
+    release_boot_module(data, bytes);
+}
+
+_Noreturn void user_start(uint64_t root, uint32_t mask, const void *image, size_t bytes,
+                          const uint8_t *module, size_t module_size)
 {
     struct sys_runtime *rt = boot_runtime();
     struct factory *owner = boot_factory();
@@ -257,6 +288,12 @@ _Noreturn void user_start(uint64_t root, uint32_t mask, const void *image, size_
     check(device_install(rt, &pci_bus, &t->task.files, 1));
 
     install_system(&t->task.files);
+    check(job_root(rt, &t->task, PACHA_INITIAL_JOB));
+    struct capability budget;
+    check(cap_create(&owner->object, R_DELEGATE | R_TRANSFER | R_INSPECT, &budget));
+    check(fd_install(&t->task.files, PACHA_INITIAL_FACTORY, &budget, NO_INHERIT));
+    if (module)
+        install_module(&setup, &t->task.files, module, module_size);
     const uint64_t code = 0x400000, top = 0x800000;
     const unsigned rw = VM_READ | VM_WRITE, rx = VM_READ | VM_EXEC;
     if (!bytes || bytes > top - 16 * PAGE_SIZE - code)

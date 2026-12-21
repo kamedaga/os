@@ -93,33 +93,36 @@ static struct descriptor interrupt(uint64_t source, unsigned vector, bool level)
     };
 }
 
-static void publish(struct pci_function *p, uint64_t root, uint32_t token)
+static void publish(struct pci_function *p, uint64_t root, uint32_t token, bool live)
 {
     struct vtd *t = (struct vtd *)p->iommu;
-    unsigned bus = (unsigned)p->slot.info.id >> 8;
-    struct descriptor *table = bus ? p->slot.pool->domain.tables : t->contexts;
-    struct descriptor *context = &table[p->slot.info.id & 255];
-    if (root) {
-        /* 装置ごとのDIDと変換幅が見えてからPresentを立てる。 */
-        context->hi = (p->domain_id << 8) | (t->unit.levels - 2);
-        iommu_clean(context, sizeof *context);
-        context->lo = root | 1;
-        iommu_clean(context, sizeof *context);
-        t->bus_root[bus].lo = (bus ? root - PAGE_SIZE : t->context_pa) | 1;
-    } else {
-        context->lo = 0;
-        iommu_clean(context, sizeof *context);
-        context->hi = 0;
-        iommu_clean(context, sizeof *context);
-        /* 二次バスは直結の単一機能だけを登録する。バス0は別装置の表も生きる。 */
-        bool empty = true;
-        if (!bus)
-            for (unsigned i = 0; i < 256; ++i)
-                empty &= !t->contexts[i].lo;
-        if (empty)
-            t->bus_root[bus].lo = 0;
+    /* 葉の更新中も既存のキューと割込みの経路は有効なまま保つ。 */
+    if (!live) {
+        unsigned bus = (unsigned)p->slot.info.id >> 8;
+        struct descriptor *table = bus ? p->slot.pool->domain.tables : t->contexts;
+        struct descriptor *context = &table[p->slot.info.id & 255];
+        if (root) {
+            /* 装置ごとのDIDと変換幅が見えてからPresentを立てる。 */
+            context->hi = (p->domain_id << 8) | (t->unit.levels - 2);
+            iommu_clean(context, sizeof *context);
+            context->lo = root | 1;
+            iommu_clean(context, sizeof *context);
+            t->bus_root[bus].lo = (bus ? root - PAGE_SIZE : t->context_pa) | 1;
+        } else {
+            context->lo = 0;
+            iommu_clean(context, sizeof *context);
+            context->hi = 0;
+            iommu_clean(context, sizeof *context);
+            /* 二次バスは直結の単一機能だけを登録する。バス0は別装置の表も生きる。 */
+            bool empty = true;
+            if (!bus)
+                for (unsigned i = 0; i < 256; ++i)
+                    empty &= !t->contexts[i].lo;
+            if (empty)
+                t->bus_root[bus].lo = 0;
+        }
+        iommu_clean(&t->bus_root[bus], sizeof *t->bus_root);
     }
-    iommu_clean(&t->bus_root[bus], sizeof *t->bus_root);
     /* 旧DIDと不在エントリの両方を消す。読取り・書込み排出を指定したIOTLB
      * 無効化の後、フェンス付き完了書込みまでを同一のキューで順序付ける。 */
     const struct descriptor commands[] = {

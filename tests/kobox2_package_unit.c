@@ -2,9 +2,9 @@
 /* Actual package verifier/codecs and native backend; POSIX mappings model
  * native VMOs solely for syscall failure injection and protection checks. */
 #define _GNU_SOURCE
-#include "../userland/kobox2_adapter/package.h"
+#include "kobox2_invoke.h"
+#include "../userland/kobox2_adapter/package.c"
 #include "arch/x86_64/elf.h"
-#include <pacha/syscall.h>
 #include <kobox2/sha256.h>
 #include <assert.h>
 #include <elf.h>
@@ -32,62 +32,68 @@ static int fail_now(int *counter) {
 }
 
 static void fatal_cleanup(void *context, long status) {
-    assert(context == &fatal_expected && fatal_expected && status == PACHA_SYSCALL_ERR_MAP);
+    assert(context == &fatal_expected && fatal_expected && status == PACHA_INVALID);
     _exit(77);
 }
 
-long pacha_syscall2(uint64_t nr, uint64_t a0, uint64_t a1) {
-    if (nr == PACHA_FD_SYSCALL_GET_INFO) {
-        if (fail_now(&info_fail)) return PACHA_SYSCALL_ERR_ALLOC;
-        assert(a0 >= 100 && a0 < 104);
-        *(struct pacha_fd_info *)(uintptr_t)a1 = (struct pacha_fd_info){
-            .kind = wrong_kind ? PACHA_FD_KIND_EVENT : PACHA_FD_KIND_VMO,
-            .rights = PH_BOOTSTRAP_BLOB_RIGHTS, .size = 4096};
-        return 0;
-    }
-    assert(nr == PACHA_VM_SYSCALL_MUNMAP);
-    if (fail_now(&unmap_fail)) return PACHA_SYSCALL_ERR_MAP;
-    for (size_t i = 0; i < 16; ++i) {
-        if (mappings[i].address != (void *)(uintptr_t)a0) continue;
-        assert(mappings[i].size == a1 && !munmap(mappings[i].address, mappings[i].size));
-        mappings[i].address = NULL;
-        assert(live_mappings); --live_mappings;
-        return 0;
-    }
-    abort();
-}
-
-long pacha_syscall3(uint64_t nr, uint64_t address, uint64_t size, uint64_t prot) {
-    assert(nr == PACHA_VM_SYSCALL_MPROTECT && prot == PACHA_PROT_READ);
-    if (fail_now(&protect_fail)) return PACHA_SYSCALL_ERR_INVALID;
-    assert(!mprotect((void *)(uintptr_t)address, size, PROT_READ));
-    return 0;
-}
-
-long pacha_syscall6(uint64_t nr, uint64_t fd, uint64_t address, uint64_t size,
-    uint64_t prot, uint64_t flags, uint64_t offset) {
-    assert(nr == PACHA_VM_SYSCALL_MMAP && !address && !offset && size == 4096);
-    if (fail_now(&map_fail)) return PACHA_SYSCALL_ERR_ALLOC;
-    int native_flags, native_fd;
-    if (fd) {
-        assert(fd >= 100 && fd < 104 && flags == PACHA_MMAP_SHARED && prot == PACHA_PROT_READ);
-        native_flags = MAP_SHARED;
-        native_fd = sources[fd - 100].fd;
-    } else {
-        assert(flags == (PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS));
-        assert(prot == (PACHA_PROT_READ | PACHA_PROT_WRITE));
-        native_flags = MAP_PRIVATE | MAP_ANONYMOUS;
-        native_fd = -1;
-    }
-    void *mapped = mmap(NULL, size, fd ? PROT_READ : PROT_READ | PROT_WRITE,
-        native_flags, native_fd, 0);
+static void record_mapping(void *mapped, size_t size)
+{
     assert(mapped != MAP_FAILED);
     for (size_t i = 0; i < 16; ++i) {
         if (mappings[i].address) continue;
         mappings[i].address = mapped;
         mappings[i].size = size;
         ++live_mappings;
-        return (long)(uintptr_t)mapped;
+        return;
+    }
+    abort();
+}
+
+static int64_t dispatch(uint64_t group, uint64_t op, int64_t fd, const void *in,
+                        uint64_t size, void *out, uint64_t capacity)
+{
+    if (group == PACHA_SYS_FD) {
+        assert(op == PACHA_FD_INSPECT && fd >= 100 && fd < 104);
+        if (fail_now(&info_fail)) return PACHA_NO_MEMORY;
+        *(struct pacha_fd_info *)out = (struct pacha_fd_info){
+            .type = wrong_kind ? PACHA_EVENT : PACHA_MEMORY, .rights = PH_BOOTSTRAP_BLOB_RIGHTS};
+        return 0;
+    }
+    assert(group == PACHA_SYS_MEMORY && fd == PACHA_LIBC_SELF);
+    if (op == PACHA_MEMORY_MAP) {
+        const struct pacha_list *list = in;
+        assert(size == sizeof *list && list->count == 2 && capacity == 2 * sizeof(uint64_t));
+        const struct pacha_mapping *r = (void *)list->address;
+        assert(r[0].source >= 100 && r[0].source < 104 && r[0].protection == PACHA_VM_READ);
+        assert(r[1].source == PACHA_NO_FD && r[1].private_copy);
+        assert(r[1].protection == (PACHA_VM_READ | PACHA_VM_WRITE));
+        if (fail_now(&map_fail)) return PACHA_NO_MEMORY;
+        for (int i = 0; i < 2; ++i) {
+            assert(r[i].bytes == 4096 && !r[i].offset);
+            void *ptr = mmap(NULL, 4096, i ? PROT_READ | PROT_WRITE : PROT_READ,
+                i ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED, i ? -1 : sources[r[0].source - 100].fd, 0);
+            record_mapping(ptr, 4096);
+            ((uint64_t *)out)[i] = (uintptr_t)ptr;
+        }
+        return 0;
+    }
+    if (op == PACHA_MEMORY_PROTECT) {
+        const struct pacha_protect *p = in;
+        assert(p->protection == PACHA_VM_READ);
+        if (fail_now(&protect_fail)) return PACHA_INVALID;
+        assert(!mprotect((void *)p->range.address, p->range.bytes, PROT_READ));
+        return 0;
+    }
+    assert(op == PACHA_MEMORY_UNMAP);
+    if (fail_now(&unmap_fail)) return PACHA_INVALID;
+    const struct pacha_range *range = in;
+    for (size_t i = 0; i < 16; ++i) {
+        if (mappings[i].address != (void *)range->address) continue;
+        assert(mappings[i].size == range->bytes && !munmap(mappings[i].address, mappings[i].size));
+        mappings[i].address = NULL;
+        assert(live_mappings);
+        --live_mappings;
+        return 0;
     }
     abort();
 }
@@ -115,7 +121,7 @@ static void setup(int wrong_elf, uint64_t grant_generation) {
         .received = 4, .complete = 1};
     kb2_closure_manifest_artifact_t artifacts[2] = {0};
     for (size_t i = 0; i < 2; ++i) {
-        Elf64_Ehdr header = {.e_type = i ? ET_REL : ET_DYN,
+        Elf64_Ehdr header = {.e_type = i ? ET_REL : ET_EXEC,
             .e_machine = wrong_elf ? EM_AARCH64 : EM_X86_64,
             .e_version = EV_CURRENT, .e_ehsize = sizeof(header)};
         memcpy(header.e_ident, ELFMAG, SELFMAG);
@@ -144,7 +150,7 @@ static void setup(int wrong_elf, uint64_t grant_generation) {
     kb2_sha256(bytes, written, identity.grant_digest);
     for (size_t i = 0; i < 4; ++i) bundle.items[i] = (struct ph_bootstrap_item){
         .size = sources[i].size, .capability = {.fd = 100 + i,
-            .rights = PH_BOOTSTRAP_BLOB_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}};
+            .rights = PH_BOOTSTRAP_BLOB_RIGHTS}};
 }
 
 static void finish(void) {
@@ -202,7 +208,7 @@ static void snapshot_and_protection(void) {
 
 static void failures(void) {
     setup(0, 17);
-    for (int i = 0; i < 8; ++i) { map_fail = i; expect_failure(-ENOMEM); assert(map_fail == -1); }
+    for (int i = 0; i < 4; ++i) { map_fail = i; expect_failure(-ENOMEM); assert(map_fail == -1); }
     for (int i = 0; i < 4; ++i) { protect_fail = i; expect_failure(-EIO); assert(protect_fail == -1); }
     for (int i = 0; i < 4; ++i) { info_fail = i; expect_failure(-ENOMEM); assert(info_fail == -1); }
     wrong_kind = 1; expect_failure(-EINVAL); wrong_kind = 0;

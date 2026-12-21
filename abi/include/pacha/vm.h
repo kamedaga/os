@@ -18,7 +18,9 @@ struct pacha_region {
 };
 struct pacha_attachment { int32_t memory; uint32_t reserved; uint64_t offset, bytes, cookie; };
 struct pacha_fault { uint64_t id, offset, bytes, cookie; };
-struct pacha_supply { uint64_t id, offset; int32_t source; uint32_t reserved; };
+/* SHAREは匿名の完全な1ページだけを共有する。どの別名の書込みも書戻し対象。 */
+enum pacha_supply_mode { PACHA_LOAN, PACHA_SHARE };
+struct pacha_supply { uint64_t id, offset; int32_t source; uint32_t mode; };
 struct pacha_failure { uint64_t id; int32_t reason; uint32_t reserved; };
 struct pacha_writeback { struct pacha_attachment target; struct pacha_range output; };
 struct pacha_written { uint64_t id, count; };

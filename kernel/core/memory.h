@@ -133,9 +133,10 @@ int pager_take_completion(struct pager *, struct thread **, uint64_t *token);
 int pager_fail(struct pager *, uint64_t id, int error);
 /* 供給には独占したページを渡し、成功時だけその参照を消費する。 */
 int pager_supply(struct pager *, uint64_t id, struct frame *);
-/* 供給元の匿名ページを貸し出す。供給先から外れるまで元側のアクセスはBUSY。
- * 同じフレームを保持し、ページ課金は元のFactoryに残す。 */
-int pager_supply_fd(struct pager *, uint64_t id, const struct capability *, uint64_t offset);
+/* 匿名ページを貸出または共有する。どちらも課金は元のFactoryに残す。 */
+int pager_supply_fd(struct pager *, uint64_t id, const struct capability *, uint64_t offset, bool share);
+/* 全域に結んだMemoryの最後の利用者が、ページと接続をまとめて返す。 */
+int pager_release(struct pager *, const struct capability *);
 int pager_writeback_begin(struct pager *, struct shared_memory *, uint64_t offset,
                           uint64_t bytes, struct write_page *, uint32_t capacity,
                           uint32_t *count, uint64_t *id);

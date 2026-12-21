@@ -28,22 +28,34 @@ static const char *lpr_exec_interpreter_namespace_path(const char *interp_path)
 }
 
 static int lpr_exec_read_runtime_image(filed_runtime_t *runtime,
-    lpr_exec_runtime_choice_t *choice, lpr_exec_image_t *image, uint64_t *entry)
+                                       lpr_exec_runtime_choice_t *choice,
+                                       lpr_exec_image_t *image,
+                                       uint64_t *entry)
 {
     int status = lpr_exec_read_absolute_image(runtime, choice->path, image);
-    if (!status) status = lpr_exec_apply_runtime_note(image, choice);
-    if (!status) status = lpr_exec_image_find_symbol(image,
-        LPR_IMAGE_SYSCALL_ENTRY_SYMBOL, entry);
-    if (!status && !*entry) status = -8;
-    if (status) { free(image->bytes); memset(image, 0, sizeof(*image)); }
+    if (!status)
+        status = lpr_exec_apply_runtime_note(image, choice);
+    if (!status)
+        status = lpr_exec_image_find_symbol(image, LPR_IMAGE_SYSCALL_ENTRY_SYMBOL, entry);
+    if (!status && !*entry)
+        status = -8;
+    if (status) {
+        free(image->bytes);
+        memset(image, 0, sizeof(*image));
+    }
     return status;
 }
-static int lpr_exec_read_interpreter(filed_runtime_t *runtime, const char *path,
-    lpr_exec_file_t *file, lpr_exec_meta_t *meta)
+
+static int lpr_exec_read_interpreter(filed_runtime_t *runtime,
+                                     const char *path,
+                                     lpr_exec_file_t *file,
+                                     lpr_exec_meta_t *meta)
 {
     int status = lpr_exec_open_absolute_file(runtime, path, file);
-    if (!status) status = lpr_exec_read_meta(runtime, file, meta);
-    if (status) lpr_exec_close_file(runtime, file);
+    if (!status)
+        status = lpr_exec_read_meta(runtime, file, meta);
+    if (status)
+        lpr_exec_close_file(runtime, file);
     return status;
 }
 
@@ -102,32 +114,32 @@ enum {
 };
 
 static lpr_exec_stage_metric_t lpr_exec_stage_metrics[LPR_EXEC_STAGE_MAX] = {
-    [LPR_EXEC_STAGE_PREPARE_INHERIT_FDS] = { .name = "prepare_inherit_fds" },
-    [LPR_EXEC_STAGE_INIT_MAIN_FILE] = { .name = "init_main_file" },
-    [LPR_EXEC_STAGE_READ_MAIN_META] = { .name = "read_main_meta" },
-    [LPR_EXEC_STAGE_GET_INTERP] = { .name = "get_interp" },
-    [LPR_EXEC_STAGE_GET_LPR_RUNTIME] = { .name = "get_lpr_runtime" },
-    [LPR_EXEC_STAGE_PROCESS_CREATE] = { .name = "process_create" },
-    [LPR_EXEC_STAGE_LOAD_LPR_RUNTIME] = { .name = "load_lpr_runtime" },
-    [LPR_EXEC_STAGE_INSTALL_LOW_LAYOUT] = { .name = "install_low_layout" },
-    [LPR_EXEC_STAGE_LOAD_MAIN] = { .name = "load_main" },
-    [LPR_EXEC_STAGE_OPEN_INTERPRETER] = { .name = "open_interpreter" },
-    [LPR_EXEC_STAGE_READ_INTERPRETER_META] = { .name = "read_interpreter_meta" },
-    [LPR_EXEC_STAGE_LOAD_INTERPRETER] = { .name = "load_interpreter" },
-    [LPR_EXEC_STAGE_COMMIT_FILE_MAPS] = { .name = "commit_file_maps" },
-    [LPR_EXEC_STAGE_LOAD_PLAN] = { .name = "load_plan" },
-    [LPR_EXEC_STAGE_START_PLAN] = { .name = "start_plan" },
-    [LPR_EXEC_STAGE_START_STACK_VMO] = { .name = "start_stack_vmo" },
-    [LPR_EXEC_STAGE_START_STACK_MMAP] = { .name = "start_stack_mmap" },
-    [LPR_EXEC_STAGE_START_STACK_MAP_CHILD] = { .name = "start_stack_map_child" },
-    [LPR_EXEC_STAGE_START_STACK_BUILD] = { .name = "start_stack_build" },
-    [LPR_EXEC_STAGE_START_STACK_UNMAP] = { .name = "start_stack_unmap" },
-    [LPR_EXEC_STAGE_START_THREAD_CREATE] = { .name = "start_thread_create" },
-    [LPR_EXEC_STAGE_START_THREAD_START] = { .name = "start_thread_start" },
-    [LPR_EXEC_STAGE_TOTAL_BEFORE_REPLY] = { .name = "total_before_reply" },
+    [LPR_EXEC_STAGE_PREPARE_INHERIT_FDS] = {.name = "prepare_inherit_fds"},
+    [LPR_EXEC_STAGE_INIT_MAIN_FILE] = {.name = "init_main_file"},
+    [LPR_EXEC_STAGE_READ_MAIN_META] = {.name = "read_main_meta"},
+    [LPR_EXEC_STAGE_GET_INTERP] = {.name = "get_interp"},
+    [LPR_EXEC_STAGE_GET_LPR_RUNTIME] = {.name = "get_lpr_runtime"},
+    [LPR_EXEC_STAGE_PROCESS_CREATE] = {.name = "process_create"},
+    [LPR_EXEC_STAGE_LOAD_LPR_RUNTIME] = {.name = "load_lpr_runtime"},
+    [LPR_EXEC_STAGE_INSTALL_LOW_LAYOUT] = {.name = "install_low_layout"},
+    [LPR_EXEC_STAGE_LOAD_MAIN] = {.name = "load_main"},
+    [LPR_EXEC_STAGE_OPEN_INTERPRETER] = {.name = "open_interpreter"},
+    [LPR_EXEC_STAGE_READ_INTERPRETER_META] = {.name = "read_interpreter_meta"},
+    [LPR_EXEC_STAGE_LOAD_INTERPRETER] = {.name = "load_interpreter"},
+    [LPR_EXEC_STAGE_COMMIT_FILE_MAPS] = {.name = "commit_file_maps"},
+    [LPR_EXEC_STAGE_LOAD_PLAN] = {.name = "load_plan"},
+    [LPR_EXEC_STAGE_START_PLAN] = {.name = "start_plan"},
+    [LPR_EXEC_STAGE_START_STACK_VMO] = {.name = "start_stack_vmo"},
+    [LPR_EXEC_STAGE_START_STACK_MMAP] = {.name = "start_stack_mmap"},
+    [LPR_EXEC_STAGE_START_STACK_MAP_CHILD] = {.name = "start_stack_map_child"},
+    [LPR_EXEC_STAGE_START_STACK_BUILD] = {.name = "start_stack_build"},
+    [LPR_EXEC_STAGE_START_STACK_UNMAP] = {.name = "start_stack_unmap"},
+    [LPR_EXEC_STAGE_START_THREAD_CREATE] = {.name = "start_thread_create"},
+    [LPR_EXEC_STAGE_START_THREAD_START] = {.name = "start_thread_start"},
+    [LPR_EXEC_STAGE_TOTAL_BEFORE_REPLY] = {.name = "total_before_reply"},
 #if defined(FILED_EXEC_STAGE_REPORT) && FILED_EXEC_STAGE_REPORT
-    [LPR_EXEC_STAGE_PATCH_TEXT] = { .name = "patch_text" },
-    [LPR_EXEC_STAGE_COPY_ZERO] = { .name = "copy_zero" },
+    [LPR_EXEC_STAGE_PATCH_TEXT] = {.name = "patch_text"},
+    [LPR_EXEC_STAGE_COPY_ZERO] = {.name = "copy_zero"},
 #endif
 };
 static lpr_exec_one_metric_t lpr_exec_one_metrics[LPR_EXEC_ONE_METRIC_SLOTS];
@@ -147,7 +159,7 @@ uint64_t lpr_exec_now_cycles(void)
 {
     uint32_t lo = 0;
     uint32_t hi = 0;
-    __asm__ __volatile__("lfence; rdtsc" : "=a"(lo), "=d"(hi) :: "memory");
+    __asm__ __volatile__("lfence; rdtsc" : "=a"(lo), "=d"(hi)::"memory");
     return ((uint64_t)hi << 32) | (uint64_t)lo;
 }
 
@@ -158,8 +170,7 @@ static int lpr_exec_stage_metric_index(const char *label)
     }
     for (int i = 0; i < LPR_EXEC_STAGE_MAX; ++i) {
         if (lpr_exec_stage_metrics[i].name != NULL &&
-            strcmp(lpr_exec_stage_metrics[i].name, label) == 0)
-        {
+            strcmp(lpr_exec_stage_metrics[i].name, label) == 0) {
             return i;
         }
     }
@@ -201,12 +212,11 @@ void lpr_exec_metric_cycles(const char *label, uint64_t start_cycles, uint64_t e
     }
 }
 
-static uint64_t lpr_exec_metric_span(
-    const char *label,
-    uint64_t start_ns,
-    uint64_t end_ns,
-    uint64_t start_cycles,
-    uint64_t end_cycles)
+static uint64_t lpr_exec_metric_span(const char *label,
+                                     uint64_t start_ns,
+                                     uint64_t end_ns,
+                                     uint64_t start_cycles,
+                                     uint64_t end_cycles)
 {
     lpr_exec_metric(label, start_ns, end_ns);
     lpr_exec_metric_cycles(label, start_cycles, end_cycles);
@@ -216,71 +226,76 @@ static uint64_t lpr_exec_metric_span(
     return end_cycles - start_cycles;
 }
 
-#define LPR_EXEC_STAGE_BEGIN(ns_var, cycles_var) \
-    do { \
-        (ns_var) = lpr_exec_now_ns(); \
-        (cycles_var) = lpr_exec_now_cycles(); \
+#define LPR_EXEC_STAGE_BEGIN(ns_var, cycles_var)                                                   \
+    do {                                                                                           \
+        (ns_var) = lpr_exec_now_ns();                                                              \
+        (cycles_var) = lpr_exec_now_cycles();                                                      \
     } while (0)
 
-#define LPR_EXEC_STAGE_RECORD(label, ns_var, cycles_var) \
-    do { \
-        const uint64_t lpr_exec_stage_end_ns__ = lpr_exec_now_ns(); \
-        const uint64_t lpr_exec_stage_end_cycles__ = lpr_exec_now_cycles(); \
-        (void)lpr_exec_metric_span((label), (ns_var), lpr_exec_stage_end_ns__, (cycles_var), lpr_exec_stage_end_cycles__); \
+#define LPR_EXEC_STAGE_RECORD(label, ns_var, cycles_var)                                           \
+    do {                                                                                           \
+        const uint64_t lpr_exec_stage_end_ns__ = lpr_exec_now_ns();                                \
+        const uint64_t lpr_exec_stage_end_cycles__ = lpr_exec_now_cycles();                        \
+        (void)lpr_exec_metric_span((label),                                                        \
+                                   (ns_var),                                                       \
+                                   lpr_exec_stage_end_ns__,                                        \
+                                   (cycles_var),                                                   \
+                                   lpr_exec_stage_end_cycles__);                                   \
     } while (0)
 
-#define LPR_EXEC_STAGE_RECORD_TO(label, ns_var, cycles_var, out_cycles) \
-    do { \
-        const uint64_t lpr_exec_stage_end_ns__ = lpr_exec_now_ns(); \
-        const uint64_t lpr_exec_stage_end_cycles__ = lpr_exec_now_cycles(); \
-        (out_cycles) = lpr_exec_metric_span((label), (ns_var), lpr_exec_stage_end_ns__, (cycles_var), lpr_exec_stage_end_cycles__); \
+#define LPR_EXEC_STAGE_RECORD_TO(label, ns_var, cycles_var, out_cycles)                            \
+    do {                                                                                           \
+        const uint64_t lpr_exec_stage_end_ns__ = lpr_exec_now_ns();                                \
+        const uint64_t lpr_exec_stage_end_cycles__ = lpr_exec_now_cycles();                        \
+        (out_cycles) = lpr_exec_metric_span((label),                                               \
+                                            (ns_var),                                              \
+                                            lpr_exec_stage_end_ns__,                               \
+                                            (cycles_var),                                          \
+                                            lpr_exec_stage_end_cycles__);                          \
     } while (0)
 
 void filed_exec_linux_lpr_dump_metrics(void)
 {
-    const uint64_t one_count = lpr_exec_one_metric_count < LPR_EXEC_ONE_METRIC_SLOTS ?
-        lpr_exec_one_metric_count :
-        LPR_EXEC_ONE_METRIC_SLOTS;
-    const uint64_t one_start = lpr_exec_one_metric_count > LPR_EXEC_ONE_METRIC_SLOTS ?
-        lpr_exec_one_metric_count - LPR_EXEC_ONE_METRIC_SLOTS :
-        0;
+    const uint64_t one_count = lpr_exec_one_metric_count < LPR_EXEC_ONE_METRIC_SLOTS
+                                   ? lpr_exec_one_metric_count
+                                   : LPR_EXEC_ONE_METRIC_SLOTS;
+    const uint64_t one_start = lpr_exec_one_metric_count > LPR_EXEC_ONE_METRIC_SLOTS
+                                   ? lpr_exec_one_metric_count - LPR_EXEC_ONE_METRIC_SLOTS
+                                   : 0;
     for (uint64_t i = 0; i < one_count; ++i) {
         const uint64_t logical = one_start + i;
         const lpr_exec_one_metric_t *metric =
             &lpr_exec_one_metrics[logical % LPR_EXEC_ONE_METRIC_SLOTS];
-        pacha_trace6(
-            PACHA_TRACE_COMPONENT_FILED,
-            PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
-            PACHA_TRACE_CLASS_METRIC,
-            logical,
-            pacha_trace_name_id(metric->path),
-            metric->total_before_reply_cycles,
-            metric->prepare_inherit_cycles,
-            metric->init_main_file_cycles,
-            metric->read_main_meta_cycles);
-        pacha_trace3(
-            PACHA_TRACE_COMPONENT_FILED,
-            PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
-            PACHA_TRACE_CLASS_METRIC,
-            logical,
-            metric->load_plan_cycles,
-            metric->start_plan_cycles);
+        pacha_trace6(PACHA_TRACE_COMPONENT_FILED,
+                     PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
+                     PACHA_TRACE_CLASS_METRIC,
+                     logical,
+                     pacha_trace_name_id(metric->path),
+                     metric->total_before_reply_cycles,
+                     metric->prepare_inherit_cycles,
+                     metric->init_main_file_cycles,
+                     metric->read_main_meta_cycles);
+        pacha_trace3(PACHA_TRACE_COMPONENT_FILED,
+                     PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
+                     PACHA_TRACE_CLASS_METRIC,
+                     logical,
+                     metric->load_plan_cycles,
+                     metric->start_plan_cycles);
     }
     for (int i = 0; i < LPR_EXEC_STAGE_MAX; ++i) {
         const lpr_exec_stage_metric_t *metric = &lpr_exec_stage_metrics[i];
         if (metric->count == 0 || metric->name == NULL) {
             continue;
         }
-        pacha_trace6(
-            PACHA_TRACE_COMPONENT_FILED,
-            PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
-            PACHA_TRACE_CLASS_METRIC,
-            pacha_trace_name_id(metric->name),
-            metric->count,
-            metric->total_ns / metric->count,
-            metric->max_ns,
-            metric->count == 0 ? 0 : metric->total_cycles / metric->count,
-            metric->max_cycles);
+        pacha_trace6(PACHA_TRACE_COMPONENT_FILED,
+                     PACHA_TRACE_EVENT_FILED_EXEC_METRIC,
+                     PACHA_TRACE_CLASS_METRIC,
+                     pacha_trace_name_id(metric->name),
+                     metric->count,
+                     metric->total_ns / metric->count,
+                     metric->max_ns,
+                     metric->count == 0 ? 0 : metric->total_cycles / metric->count,
+                     metric->max_cycles);
     }
     lpr_exec_map_dump_metrics();
 }
@@ -288,19 +303,31 @@ void filed_exec_linux_lpr_dump_metrics(void)
 #if defined(FILED_EXEC_STAGE_REPORT) && FILED_EXEC_STAGE_REPORT
 int filed_exec_stage_report_store(filed_runtime_t *, const uint8_t *, size_t);
 static uint64_t exec_open_cycles;
-void filed_exec_linux_lpr_profile_open(uint64_t cycles) { exec_open_cycles = cycles; }
+
+void filed_exec_linux_lpr_profile_open(uint64_t cycles)
+{
+    exec_open_cycles = cycles;
+}
+
 static void lpr_exec_export_profile(filed_runtime_t *runtime,
-    const filed_exec_path_t *request, const uint64_t before[LPR_EXEC_STAGE_MAX])
+                                    const filed_exec_path_t *request,
+                                    const uint64_t before[LPR_EXEC_STAGE_MAX])
 {
     int enabled = 0;
     for (uint64_t i = 0; i < request->envc; ++i) {
         const char *value = filed_exec_string(request, request->envp[i]);
-        if (value && !strcmp(value, "PACHA_FILED_EXEC_PROFILE=1")) enabled = 1;
+        if (value && !strcmp(value, "PACHA_FILED_EXEC_PROFILE=1"))
+            enabled = 1;
     }
-    if (!enabled) return;
+    if (!enabled)
+        return;
+
     /* Only the serialized exec owner uses this diagnostic ring. It contains
      * numeric stage deltas, no argv/env or borrowed file/VMO references. */
-    static struct { uint64_t sequence, tsc, path, open_cycles, cycles[LPR_EXEC_STAGE_MAX]; } rows[8];
+    static struct {
+        uint64_t sequence, tsc, path, open_cycles, cycles[LPR_EXEC_STAGE_MAX];
+    } rows[8];
+
     static uint64_t count;
     static char text[32768];
     uint64_t logical = count++;
@@ -314,17 +341,25 @@ static void lpr_exec_export_profile(filed_runtime_t *runtime,
     size_t used = 0;
     for (uint64_t n = count > 8 ? count - 8 : 0; n < count; ++n) {
         unsigned k = n % 8;
-        int bytes = snprintf(text + used, sizeof(text) - used,
-            "EXEC seq=%llu tsc=%llu path_id=%llu open_permissions=%llu\n",
-            (unsigned long long)rows[k].sequence, (unsigned long long)rows[k].tsc,
-            (unsigned long long)rows[k].path, (unsigned long long)rows[k].open_cycles);
-        if (bytes < 0 || (size_t)bytes >= sizeof(text) - used) return;
+        int bytes = snprintf(text + used,
+                             sizeof(text) - used,
+                             "EXEC seq=%llu tsc=%llu path_id=%llu open_permissions=%llu\n",
+                             (unsigned long long)rows[k].sequence,
+                             (unsigned long long)rows[k].tsc,
+                             (unsigned long long)rows[k].path,
+                             (unsigned long long)rows[k].open_cycles);
+        if (bytes < 0 || (size_t)bytes >= sizeof(text) - used)
+            return;
         used += bytes;
         for (unsigned i = 0; i < LPR_EXEC_STAGE_MAX; ++i) {
-            bytes = snprintf(text + used, sizeof(text) - used, "STAGE %llu %s %llu\n",
-                (unsigned long long)n, lpr_exec_stage_metrics[i].name,
-                (unsigned long long)rows[k].cycles[i]);
-            if (bytes < 0 || (size_t)bytes >= sizeof(text) - used) return;
+            bytes = snprintf(text + used,
+                             sizeof(text) - used,
+                             "STAGE %llu %s %llu\n",
+                             (unsigned long long)n,
+                             lpr_exec_stage_metrics[i].name,
+                             (unsigned long long)rows[k].cycles[i]);
+            if (bytes < 0 || (size_t)bytes >= sizeof(text) - used)
+                return;
             used += bytes;
         }
     }
@@ -335,14 +370,13 @@ static void lpr_exec_export_profile(filed_runtime_t *runtime,
 }
 #endif
 
-static void lpr_exec_record_one_metric(
-    const filed_exec_path_t *request,
-    uint64_t total_before_reply_cycles,
-    uint64_t prepare_inherit_cycles,
-    uint64_t init_main_file_cycles,
-    uint64_t read_main_meta_cycles,
-    uint64_t load_plan_cycles,
-    uint64_t start_plan_cycles)
+static void lpr_exec_record_one_metric(const filed_exec_path_t *request,
+                                       uint64_t total_before_reply_cycles,
+                                       uint64_t prepare_inherit_cycles,
+                                       uint64_t init_main_file_cycles,
+                                       uint64_t read_main_meta_cycles,
+                                       uint64_t load_plan_cycles,
+                                       uint64_t start_plan_cycles)
 {
     lpr_exec_one_metric_t *metric =
         &lpr_exec_one_metrics[lpr_exec_one_metric_count % LPR_EXEC_ONE_METRIC_SLOTS];
@@ -359,13 +393,13 @@ static void lpr_exec_record_one_metric(
     lpr_exec_one_metric_count++;
 }
 
-static int load_plan(
-    filed_runtime_t *runtime,
-    const filed_exec_path_t *request,
-    const lpr_exec_file_t *main_file,
-    const lpr_exec_meta_t *main_meta,
-    const struct pacha_process_fd_grant *grants, uint64_t grant_count,
-    lpr_exec_plan_t *plan)
+static int load_plan(filed_runtime_t *runtime,
+                     const filed_exec_path_t *request,
+                     const lpr_exec_file_t *main_file,
+                     const lpr_exec_meta_t *main_meta,
+                     const struct pacha_process_fd_grant *grants,
+                     uint64_t grant_count,
+                     lpr_exec_plan_t *plan)
 {
     lpr_exec_image_t owned_image = {0};
     const lpr_exec_image_t *lpr_image = &owned_image;
@@ -391,7 +425,8 @@ static int load_plan(
     uint64_t stage_start = 0;
     uint64_t stage_start_cycles = 0;
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-    int status = lpr_exec_meta_get_interp_path(runtime, main_file, main_meta, interp_path, sizeof(interp_path));
+    int status = lpr_exec_meta_get_interp_path(
+        runtime, main_file, main_meta, interp_path, sizeof(interp_path));
     LPR_EXEC_STAGE_RECORD("get_interp", stage_start, stage_start_cycles);
     if (status != 0) {
         goto cleanup;
@@ -404,8 +439,10 @@ static int load_plan(
     }
     LPR_EXEC_STAGE_RECORD("get_lpr_runtime", stage_start, stage_start_cycles);
     if (status != 0) {
-        fprintf(stderr, "[filed] linux-lpr: runtime unusable path=%s status=%d\n",
-            choice.path[0] ? choice.path : "(none)", status);
+        fprintf(stderr,
+                "[filed] linux-lpr: runtime unusable path=%s status=%d\n",
+                choice.path[0] ? choice.path : "(none)",
+                status);
         goto cleanup;
     }
 
@@ -415,27 +452,39 @@ static int load_plan(
         status = lpr_exec_read_interpreter(runtime, path, &owned_file, &owned_meta);
         LPR_EXEC_STAGE_RECORD("open_interpreter", stage_start, stage_start_cycles);
         if (status) {
-            fprintf(stderr, "[filed] linux-lpr: interpreter missing path=%s load_path=%s status=%d\n",
-                interp_path, path, status);
+            fprintf(stderr,
+                    "[filed] linux-lpr: interpreter missing path=%s load_path=%s status=%d\n",
+                    interp_path,
+                    path,
+                    status);
             goto cleanup;
         }
     }
 
     status = lpr_exec_validate_elf(lpr_image);
-    if (status) goto cleanup;
+    if (status)
+        goto cleanup;
     const unsigned char *lpr_header = lpr_image->bytes;
     const lpr_exec_layout_image_t lpr_layout = {
-        .phdrs = lpr_header + lpr_exec_rd64(lpr_header + 32), .size = lpr_image->size,
-        .type = lpr_exec_rd16(lpr_header + 16), .phent = lpr_exec_rd16(lpr_header + 54),
+        .phdrs = lpr_header + lpr_exec_rd64(lpr_header + 32),
+        .size = lpr_image->size,
+        .type = lpr_exec_rd16(lpr_header + 16),
+        .phent = lpr_exec_rd16(lpr_header + 54),
         .phnum = lpr_exec_rd16(lpr_header + 56),
     };
     const lpr_exec_layout_image_t main_layout = {
-        .phdrs = main_meta->phdrs, .size = main_file->size,
-        .type = main_meta->type, .phent = main_meta->phent, .phnum = main_meta->phnum,
+        .phdrs = main_meta->phdrs,
+        .size = main_file->size,
+        .type = main_meta->type,
+        .phent = main_meta->phent,
+        .phnum = main_meta->phnum,
     };
     const lpr_exec_layout_image_t interp_layout = {
-        .phdrs = interp_meta->phdrs, .size = interp_file->size,
-        .type = interp_meta->type, .phent = interp_meta->phent, .phnum = interp_meta->phnum,
+        .phdrs = interp_meta->phdrs,
+        .size = interp_file->size,
+        .type = interp_meta->type,
+        .phent = interp_meta->phent,
+        .phnum = interp_meta->phnum,
     };
     uint64_t stack_entropy;
     if (pacha_getrandom(&stack_entropy, sizeof(stack_entropy), 0) != sizeof(stack_entropy)) {
@@ -443,8 +492,12 @@ static int load_plan(
         goto cleanup;
     }
     lpr_exec_layout_t layout;
-    status = lpr_exec_choose_layout(&main_layout, interp_path[0] ? &interp_layout : NULL,
-        &lpr_layout, choice.gated, stack_entropy, &layout);
+    status = lpr_exec_choose_layout(&main_layout,
+                                    interp_path[0] ? &interp_layout : NULL,
+                                    &lpr_layout,
+                                    choice.gated,
+                                    stack_entropy,
+                                    &layout);
     if (status) {
         fprintf(stderr, "[filed] linux-lpr: load plan stage=place_images status=%d\n", status);
         goto cleanup;
@@ -452,31 +505,24 @@ static int load_plan(
     plan->stack_base = layout.stack_base;
 
     const uint64_t process_rights =
-        PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_TRANSFER |
-        PACHA_FD_RIGHT_CLOSE |
-        PACHA_FD_RIGHT_WAIT |
-        PACHA_FD_RIGHT_POLL |
-        PACHA_FD_RIGHT_KILL |
-        PACHA_FD_RIGHT_SPAWN |
-        PACHA_FD_RIGHT_MAP_INTO |
-        PACHA_FD_RIGHT_SET_CONTEXT;
+        PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_CLOSE |
+        PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_KILL | PACHA_FD_RIGHT_SPAWN |
+        PACHA_FD_RIGHT_MAP_INTO | PACHA_FD_RIGHT_SET_CONTEXT;
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
     /* Without PKE the kernel refuses a gated create: an isolated variant
      * never silently degrades into an unisolated process. */
-    const pacha_fd_t process_fd = pacha_process_create(process_rights, 0, grants,
-        grant_count, choice.gated ? &choice.gate : NULL);
+    const pacha_fd_t process_fd = pacha_process_create(
+        process_rights, 0, grants, grant_count, choice.gated ? &choice.gate : NULL);
     LPR_EXEC_STAGE_RECORD("process_create", stage_start, stage_start_cycles);
     if (process_fd < 16) {
-        fprintf(stderr,
-            "[filed] linux-lpr: load plan stage=process_create result=%ld\n",
-            process_fd);
+        fprintf(
+            stderr, "[filed] linux-lpr: load plan stage=process_create result=%ld\n", process_fd);
         status = -12;
         goto cleanup;
     }
     plan->process_fd = process_fd;
-    plan->pkru_gate_word = choice.gated ?
-        (uint64_t)choice.gate.mask | ((uint64_t)choice.gate.value << 32) : 0;
+    plan->pkru_gate_word =
+        choice.gated ? (uint64_t)choice.gate.mask | ((uint64_t)choice.gate.value << 32) : 0;
     /* The gate admits SYSCALL only with the key fully open; the guest runs
      * with both of its bits (AD, WD) set, i.e. PKRU == mask. */
     plan->initial_pkru = choice.gated ? choice.gate.mask : 0;
@@ -491,19 +537,29 @@ static int load_plan(
         {main_file, main_meta, layout.main_bias, &main_loaded, "load_main"},
         {interp_file, interp_meta, layout.interp_bias, &interp_loaded, "load_interpreter"},
     };
+
     const size_t image_count = interp_path[0] ? 2 : 1;
     /* Stage and map fixed images first. No guest code runs until the
      * remainder of the established layout has been installed. */
     for (unsigned pass = 0; pass < 2; ++pass) {
         for (size_t i = 0; i < image_count; ++i) {
-            if ((images[i].meta->type == LPR_EXEC_ELF_TYPE_DYN) != (pass != 0)) continue;
+            if ((images[i].meta->type == LPR_EXEC_ELF_TYPE_DYN) != (pass != 0))
+                continue;
             LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
-            status = lpr_exec_prepare_file_into_map_batch(runtime, images[i].file,
-                images[i].meta, images[i].bias, 1, choice.gated, &file_map_batch, images[i].loaded);
+            status = lpr_exec_prepare_file_into_map_batch(runtime,
+                                                          images[i].file,
+                                                          images[i].meta,
+                                                          images[i].bias,
+                                                          1,
+                                                          choice.gated,
+                                                          &file_map_batch,
+                                                          images[i].loaded);
             LPR_EXEC_STAGE_RECORD(images[i].stage, stage_start, stage_start_cycles);
             if (status) {
-                fprintf(stderr, "[filed] linux-lpr: load plan stage=%s status=%d\n",
-                    images[i].stage, status);
+                fprintf(stderr,
+                        "[filed] linux-lpr: load plan stage=%s status=%d\n",
+                        images[i].stage,
+                        status);
                 goto cleanup;
             }
         }
@@ -511,7 +567,8 @@ static int load_plan(
         status = lpr_exec_pending_map_batch_commit(process_fd, &file_map_batch);
         LPR_EXEC_STAGE_RECORD("commit_file_maps", stage_start, stage_start_cycles);
         if (status) {
-            fprintf(stderr, "[filed] linux-lpr: load plan stage=commit_file_maps status=%d\n", status);
+            fprintf(
+                stderr, "[filed] linux-lpr: load plan stage=commit_file_maps status=%d\n", status);
             goto cleanup;
         }
     }
@@ -528,12 +585,17 @@ static int load_plan(
     }
 #if FILED_LPR_TRACE_BASES
     fprintf(stderr,
-        "[filed] linux-lpr bases runtime_base=0x%llx runtime_entry=0x%llx main_base=0x%llx main_entry=0x%llx\n",
-        (unsigned long long)lpr_loaded.base, (unsigned long long)lpr_loaded.entry,
-        (unsigned long long)main_loaded.base, (unsigned long long)main_loaded.entry);
+            "[filed] linux-lpr bases runtime_base=0x%llx runtime_entry=0x%llx main_base=0x%llx "
+            "main_entry=0x%llx\n",
+            (unsigned long long)lpr_loaded.base,
+            (unsigned long long)lpr_loaded.entry,
+            (unsigned long long)main_loaded.base,
+            (unsigned long long)main_loaded.entry);
     if (image_count == 2) {
-        fprintf(stderr, "[filed] linux-lpr interp_base=0x%llx interp_entry=0x%llx\n",
-            (unsigned long long)interp_loaded.base, (unsigned long long)interp_loaded.entry);
+        fprintf(stderr,
+                "[filed] linux-lpr interp_base=0x%llx interp_entry=0x%llx\n",
+                (unsigned long long)interp_loaded.base,
+                (unsigned long long)interp_loaded.entry);
     }
 #endif
     plan->main_entry = main_loaded.entry;
@@ -546,7 +608,8 @@ static int load_plan(
     status = 0;
 cleanup:
     lpr_exec_pending_map_batch_discard(&file_map_batch);
-    if (status) lpr_exec_discard_process_fd(plan->process_fd);
+    if (status)
+        lpr_exec_discard_process_fd(plan->process_fd);
     free(owned_image.bytes);
     lpr_exec_free_meta(&owned_meta);
     lpr_exec_close_file(runtime, &owned_file);
@@ -560,20 +623,18 @@ typedef struct lpr_exec_script_file_context {
     int owns_file;
 } lpr_exec_script_file_context_t;
 
-static int lpr_exec_read_script_prefix(
-    filed_runtime_t *runtime,
-    const lpr_exec_file_t *file,
-    unsigned char *out_prefix,
-    size_t prefix_capacity,
-    size_t *out_prefix_length)
+static int lpr_exec_read_script_prefix(filed_runtime_t *runtime,
+                                       const lpr_exec_file_t *file,
+                                       unsigned char *out_prefix,
+                                       size_t prefix_capacity,
+                                       size_t *out_prefix_length)
 {
     if (runtime == NULL || file == NULL || out_prefix == NULL ||
-        prefix_capacity < LPR_EXEC_SCRIPT_PREFIX_BYTES || out_prefix_length == NULL)
-    {
+        prefix_capacity < LPR_EXEC_SCRIPT_PREFIX_BYTES || out_prefix_length == NULL) {
         return -22;
     }
-    const uint64_t length = file->size < LPR_EXEC_SCRIPT_PREFIX_BYTES ?
-        file->size : LPR_EXEC_SCRIPT_PREFIX_BYTES;
+    const uint64_t length =
+        file->size < LPR_EXEC_SCRIPT_PREFIX_BYTES ? file->size : LPR_EXEC_SCRIPT_PREFIX_BYTES;
     memset(out_prefix, 0, prefix_capacity);
     *out_prefix_length = (size_t)length;
     if (length == 0) {
@@ -582,12 +643,11 @@ static int lpr_exec_read_script_prefix(
     return lpr_exec_read_file_range(runtime, file, 0, out_prefix, length);
 }
 
-static int lpr_exec_open_script_prefix(
-    void *context_raw,
-    const char *path,
-    unsigned char *out_prefix,
-    size_t prefix_capacity,
-    size_t *out_prefix_length)
+static int lpr_exec_open_script_prefix(void *context_raw,
+                                       const char *path,
+                                       unsigned char *out_prefix,
+                                       size_t prefix_capacity,
+                                       size_t *out_prefix_length)
 {
     lpr_exec_script_file_context_t *context = context_raw;
     if (context == NULL || context->runtime == NULL || context->file == NULL) {
@@ -595,20 +655,12 @@ static int lpr_exec_open_script_prefix(
     }
     lpr_exec_file_t next_file;
     memset(&next_file, 0, sizeof(next_file));
-    int status = lpr_exec_open_file_at(
-        context->runtime,
-        context->dir_handle,
-        path,
-        &next_file);
+    int status = lpr_exec_open_file_at(context->runtime, context->dir_handle, path, &next_file);
     if (status != 0) {
         return status;
     }
     status = lpr_exec_read_script_prefix(
-        context->runtime,
-        &next_file,
-        out_prefix,
-        prefix_capacity,
-        out_prefix_length);
+        context->runtime, &next_file, out_prefix, prefix_capacity, out_prefix_length);
     if (status != 0) {
         lpr_exec_close_file(context->runtime, &next_file);
         return status;
@@ -621,17 +673,16 @@ static int lpr_exec_open_script_prefix(
     return 0;
 }
 
-static int filed_exec_linux_lpr_handle_mode(
-    struct filed_runtime *runtime,
-    filed_handle_id_t handle_id,
-    const filed_exec_path_t *request,
-    const pacha_fd_t *inherit_fds,
-    uint64_t inherit_fd_count,
-    pacha_fd_t bootstrap_fd,
-    int start_thread,
-    pacha_fd_t *out_process_fd,
-    pacha_fd_t *out_thread_fd,
-    uint64_t *out_pkru_gate_word)
+static int filed_exec_linux_lpr_handle_mode(struct filed_runtime *runtime,
+                                            filed_handle_id_t handle_id,
+                                            const filed_exec_path_t *request,
+                                            const pacha_fd_t *inherit_fds,
+                                            uint64_t inherit_fd_count,
+                                            pacha_fd_t bootstrap_fd,
+                                            int start_thread,
+                                            pacha_fd_t *out_process_fd,
+                                            pacha_fd_t *out_thread_fd,
+                                            uint64_t *out_pkru_gate_word)
 {
     lpr_exec_file_t file;
     lpr_exec_meta_t meta;
@@ -654,8 +705,10 @@ static int filed_exec_linux_lpr_handle_mode(
         gui_stage_before[i] = lpr_exec_stage_metrics[i].total_cycles;
 #endif
 
-    if (out_process_fd != NULL) *out_process_fd = -1;
-    if (out_thread_fd != NULL) *out_thread_fd = -1;
+    if (out_process_fd != NULL)
+        *out_process_fd = -1;
+    if (out_thread_fd != NULL)
+        *out_thread_fd = -1;
     if (runtime == NULL || request == NULL || out_process_fd == NULL || out_thread_fd == NULL) {
         return -22;
     }
@@ -684,15 +737,18 @@ static int filed_exec_linux_lpr_handle_mode(
     uint64_t load_plan_cycles = 0;
     uint64_t start_plan_cycles = 0;
     uint64_t total_before_reply_cycles = 0;
-    int status = filed_exec_build_grants(runtime, request, inherit_fds, inherit_fd_count, bootstrap_fd, prepared, &prepared_count);
-    LPR_EXEC_STAGE_RECORD_TO("prepare_inherit_fds", stage_start, stage_start_cycles, prepare_inherit_cycles);
+    int status = filed_exec_build_grants(
+        runtime, request, inherit_fds, inherit_fd_count, bootstrap_fd, prepared, &prepared_count);
+    LPR_EXEC_STAGE_RECORD_TO(
+        "prepare_inherit_fds", stage_start, stage_start_cycles, prepare_inherit_cycles);
     if (status != 0) {
         filed_exec_payload_destroy(&resolved_request);
         return status;
     }
     LPR_EXEC_STAGE_BEGIN(stage_start, stage_start_cycles);
     status = lpr_exec_init_file_from_handle(runtime, handle_id, &file);
-    LPR_EXEC_STAGE_RECORD_TO("init_main_file", stage_start, stage_start_cycles, init_main_file_cycles);
+    LPR_EXEC_STAGE_RECORD_TO(
+        "init_main_file", stage_start, stage_start_cycles, init_main_file_cycles);
     if (status != 0) {
         fprintf(stderr, "[filed] linux-lpr: init main file failed status=%d\n", status);
         filed_exec_payload_destroy(&resolved_request);
@@ -703,32 +759,29 @@ static int filed_exec_linux_lpr_handle_mode(
     script_context.dir_handle = request->dir_handle;
     script_context.file = &file;
     status = lpr_exec_read_script_prefix(
-        runtime,
-        &file,
-        script_prefix,
-        sizeof(script_prefix),
-        &script_prefix_length);
+        runtime, &file, script_prefix, sizeof(script_prefix), &script_prefix_length);
     if (status == 0) {
-        status = lpr_exec_resolve_script_chain(
-            &resolved_request,
-            script_prefix,
-            script_prefix_length,
-            lpr_exec_open_script_prefix,
-            &script_context,
-            executable_path,
-            sizeof(executable_path));
+        status = lpr_exec_resolve_script_chain(&resolved_request,
+                                               script_prefix,
+                                               script_prefix_length,
+                                               lpr_exec_open_script_prefix,
+                                               &script_context,
+                                               executable_path,
+                                               sizeof(executable_path));
     }
     if (status == 0) {
         status = lpr_exec_read_meta(runtime, &file, &meta);
     }
-    LPR_EXEC_STAGE_RECORD_TO("read_main_meta", stage_start, stage_start_cycles, read_main_meta_cycles);
+    LPR_EXEC_STAGE_RECORD_TO(
+        "read_main_meta", stage_start, stage_start_cycles, read_main_meta_cycles);
     if (status != 0) {
         fprintf(stderr,
-            "[filed] linux-lpr: read main meta failed status=%d size=%llu backend=0x%llx generation=%llu\n",
-            status,
-            (unsigned long long)file.size,
-            (unsigned long long)file.handle_id,
-            (unsigned long long)0);
+                "[filed] linux-lpr: read main meta failed status=%d size=%llu backend=0x%llx "
+                "generation=%llu\n",
+                status,
+                (unsigned long long)file.size,
+                (unsigned long long)file.handle_id,
+                (unsigned long long)0);
         if (script_context.owns_file) {
             lpr_exec_close_file(runtime, &file);
         }
@@ -744,11 +797,12 @@ static int filed_exec_linux_lpr_handle_mode(
     }
     if (status != 0) {
         fprintf(stderr,
-            "[filed] linux-lpr: load plan failed status=%d size=%llu backend=0x%llx generation=%llu\n",
-            status,
-            (unsigned long long)file.size,
-            (unsigned long long)file.handle_id,
-            (unsigned long long)0);
+                "[filed] linux-lpr: load plan failed status=%d size=%llu backend=0x%llx "
+                "generation=%llu\n",
+                status,
+                (unsigned long long)file.size,
+                (unsigned long long)file.handle_id,
+                (unsigned long long)0);
         filed_exec_payload_destroy(&resolved_request);
         return status;
     }
@@ -766,21 +820,20 @@ static int filed_exec_linux_lpr_handle_mode(
     }
     *out_process_fd = plan.process_fd;
     *out_thread_fd = plan.thread_fd;
-    if (out_pkru_gate_word != NULL) *out_pkru_gate_word = plan.pkru_gate_word;
-    total_before_reply_cycles = lpr_exec_metric_span(
-        "total_before_reply",
-        total_start,
-        lpr_exec_now_ns(),
-        total_start_cycles,
-        lpr_exec_now_cycles());
-    lpr_exec_record_one_metric(
-        request,
-        total_before_reply_cycles,
-        prepare_inherit_cycles,
-        init_main_file_cycles,
-        read_main_meta_cycles,
-        load_plan_cycles,
-        start_plan_cycles);
+    if (out_pkru_gate_word != NULL)
+        *out_pkru_gate_word = plan.pkru_gate_word;
+    total_before_reply_cycles = lpr_exec_metric_span("total_before_reply",
+                                                     total_start,
+                                                     lpr_exec_now_ns(),
+                                                     total_start_cycles,
+                                                     lpr_exec_now_cycles());
+    lpr_exec_record_one_metric(request,
+                               total_before_reply_cycles,
+                               prepare_inherit_cycles,
+                               init_main_file_cycles,
+                               read_main_meta_cycles,
+                               load_plan_cycles,
+                               start_plan_cycles);
 #if defined(FILED_GUI_PROFILE) && FILED_GUI_PROFILE
     /* Existing stage timers, restricted to these executables. Parent stages
      * contain their children and must not be summed with them by the reader. */
@@ -790,8 +843,11 @@ static int filed_exec_linux_lpr_handle_mode(
         for (unsigned i = 0; i < LPR_EXEC_STAGE_MAX; ++i) {
             const uint64_t span = lpr_exec_stage_metrics[i].total_cycles - gui_stage_before[i];
             if (span != 0)
-                fprintf(stderr, "[gui-exec-cycles] %s %s %llu\n", gui_base,
-                    lpr_exec_stage_metrics[i].name, (unsigned long long)span);
+                fprintf(stderr,
+                        "[gui-exec-cycles] %s %s %llu\n",
+                        gui_base,
+                        lpr_exec_stage_metrics[i].name,
+                        (unsigned long long)span);
         }
     }
 #endif
@@ -802,36 +858,33 @@ static int filed_exec_linux_lpr_handle_mode(
     return 0;
 }
 
-int filed_exec_linux_lpr_handle(
-    struct filed_runtime *runtime,
-    filed_handle_id_t handle_id,
-    const filed_exec_path_t *request,
-    const pacha_fd_t *inherit_fds,
-    uint64_t inherit_fd_count,
-    pacha_fd_t bootstrap_fd,
-    pacha_fd_t *out_process_fd,
-    pacha_fd_t *out_thread_fd)
+int filed_exec_linux_lpr_handle(struct filed_runtime *runtime,
+                                filed_handle_id_t handle_id,
+                                const filed_exec_path_t *request,
+                                const pacha_fd_t *inherit_fds,
+                                uint64_t inherit_fd_count,
+                                pacha_fd_t bootstrap_fd,
+                                pacha_fd_t *out_process_fd,
+                                pacha_fd_t *out_thread_fd)
 {
-    return filed_exec_linux_lpr_handle_mode(
-        runtime,
-        handle_id,
-        request,
-        inherit_fds,
-        inherit_fd_count,
-        bootstrap_fd,
-        (request->flags & FILED_EXEC_DEFER_START) == 0,
-        out_process_fd,
-        out_thread_fd,
-        NULL);
+    return filed_exec_linux_lpr_handle_mode(runtime,
+                                            handle_id,
+                                            request,
+                                            inherit_fds,
+                                            inherit_fd_count,
+                                            bootstrap_fd,
+                                            (request->flags & FILED_EXEC_DEFER_START) == 0,
+                                            out_process_fd,
+                                            out_thread_fd,
+                                            NULL);
 }
 
-int filed_exec_linux_lpr_prepare_self(
-    struct filed_runtime *runtime,
-    filed_handle_id_t handle_id,
-    const filed_exec_path_t *request,
-    pacha_fd_t *out_process_fd,
-    pacha_fd_t *out_thread_fd,
-    uint64_t *out_pkru_gate_word)
+int filed_exec_linux_lpr_prepare_self(struct filed_runtime *runtime,
+                                      filed_handle_id_t handle_id,
+                                      const filed_exec_path_t *request,
+                                      pacha_fd_t *out_process_fd,
+                                      pacha_fd_t *out_thread_fd,
+                                      uint64_t *out_pkru_gate_word)
 {
     if (request == NULL || out_pkru_gate_word == NULL) {
         return -22;
@@ -842,15 +895,14 @@ int filed_exec_linux_lpr_prepare_self(
      * Filed's temporary transfer descriptor. */
     filed_exec_path_t prepared_request = *request;
     prepared_request.flags &= ~(uint64_t)FILED_EXEC_BOOTSTRAP_FD;
-    return filed_exec_linux_lpr_handle_mode(
-        runtime,
-        handle_id,
-        &prepared_request,
-        NULL,
-        0,
-        -1,
-        0,
-        out_process_fd,
-        out_thread_fd,
-        out_pkru_gate_word);
+    return filed_exec_linux_lpr_handle_mode(runtime,
+                                            handle_id,
+                                            &prepared_request,
+                                            NULL,
+                                            0,
+                                            -1,
+                                            0,
+                                            out_process_fd,
+                                            out_thread_fd,
+                                            out_pkru_gate_word);
 }

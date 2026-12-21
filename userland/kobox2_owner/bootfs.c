@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "bootfs.h"
 
-#include <pacha/ipc.h>
+#include "../../abi/include/pacha/invoke.h"
+#include "../../musl/pachaos/include/pachaos/start.h"
 #include <errno.h>
 #include <string.h>
 
@@ -83,15 +84,46 @@ int ph_bootfs_view(struct ph_bootfs *archive, const void *bytes, size_t size)
     return 0;
 }
 
-int ph_bootfs_open(struct ph_bootfs *archive, pacha_fd_t fd, uint64_t size)
+static const unsigned char *map_archive(int fd, size_t size)
 {
-    if (!archive || fd < 16 || size < 104 || size > SIZE_MAX - 4095)
-        return -EINVAL;
+    struct pacha_mapping map = {
+        .address = 0x60000000, .bytes = size, .source = fd, .placement = PACHA_HINT,
+        .protection = PACHA_VM_READ, .ceiling = PACHA_VM_READ,
+    };
+    struct pacha_list list = {(uintptr_t)&map, 1};
+    uint64_t address;
+    int rc = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, PACHA_LIBC_SELF,
+                          &list, sizeof list, &address, sizeof address);
+    return rc ? NULL : (const void *)address;
+}
+
+static int unmap_archive(const void *image, size_t size)
+{
+    struct pacha_range range = {(uintptr_t)image, size};
+    return pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, PACHA_LIBC_SELF,
+                        &range, sizeof range, NULL, 0) ? -EIO : 0;
+}
+
+int ph_bootfs_open(struct ph_bootfs *archive, int fd, uint64_t size)
+{
+    if (!archive || fd < 0) return -EINVAL;
+    if (!size) {
+        /* 初期FDにはファイル長を付けない。ヘッダーを読むための窓を閉じてから、
+         * カーネルの範囲検査を通った全体の写像だけをパーサに渡す。 */
+        const unsigned char *header = map_archive(fd, 4096);
+        if (!header) return -EIO;
+        size = rd64(header + 8);
+        if (unmap_archive(header, 4096)) return -EIO;
+    }
+    if (size < 104 || size > SIZE_MAX - 4095) return -EINVAL;
     size_t mapped = ((size_t)size + 4095) & ~(size_t)4095;
-    void *image = pacha_mmap(fd, mapped, PACHA_PROT_READ, PACHA_MMAP_SHARED, 0);
+    const unsigned char *image = map_archive(fd, mapped);
     if (!image) return -EIO;
-    int error = ph_bootfs_view(archive, image, (size_t)size);
-    if (error) { (void)pacha_munmap(image, mapped); return error; }
+    int error = ph_bootfs_view(archive, image, size);
+    if (error) {
+        int cleanup = unmap_archive(image, mapped);
+        return cleanup ? cleanup : error;
+    }
     archive->mapped_size = mapped;
     return 0;
 }
@@ -142,7 +174,7 @@ int ph_bootfs_close(struct ph_bootfs *archive)
 {
     if (!archive) return -EINVAL;
     int error = archive->mapped_size ?
-        pacha_munmap((void *)archive->image, archive->mapped_size) : 0;
+        unmap_archive(archive->image, archive->mapped_size) : 0;
     if (!error) memset(archive, 0, sizeof(*archive));
     return error;
 }

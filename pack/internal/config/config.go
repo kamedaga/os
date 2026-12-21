@@ -419,6 +419,15 @@ func pathsOverlap(left string, right string) bool {
 	return pathWithin(left, right) || pathWithin(right, left)
 }
 
+func (w *Workspace) BootApp() (App, bool) {
+	for _, app := range w.Apps() {
+		if app.Role == "boot" && !w.Skipped(app) {
+			return app, true
+		}
+	}
+	return App{}, false
+}
+
 func (w *Workspace) Apps() []App {
 	apps := make([]App, 0, len(w.AppsMap))
 	for _, app := range w.AppsMap {

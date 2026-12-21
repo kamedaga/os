@@ -2,67 +2,48 @@
 #ifndef PACHA_KOBOX_IPC_H
 #define PACHA_KOBOX_IPC_H
 
-#include <pacha/abi.h>
-#include <pacha/ipc.h>
+#include <stddef.h>
+#include "../../abi/include/pacha/rights.h"
+#include "../../abi/include/pacha/ipc.h"
 
 #define PH_IPC_NO_FD UINT64_MAX
-#define PH_IPC_CHANNEL_RIGHTS (PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_SEND | \
-    PACHA_FD_RIGHT_RECV | PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL)
+#define PH_IPC_CHANNEL_RIGHTS (PACHA_R_INSPECT | PACHA_R_SEND | PACHA_R_RECV | PACHA_R_WAIT)
 
-/* Native bootstrap/capability exchange, not the GPU command wire format.
- * operation/correlation/value are interpreted by the service above this port.
- * Native FD numbers occur only in ancillary data, never in shared GPU memory.
- * A packet owns its received FDs. To take one, replace its fd with NO_FD.
- * Outgoing FDs remain caller-owned except for successful MOVE entries. */
+struct ph_ipc_fd {
+    uint64_t fd, rights;
+};
+
+/* 送信時は借用、受信時は所有。取り出したFDの欄にはPH_IPC_NO_FDを置く。
+ * 端点は単一の所有者が扱い、破棄後も古い世代を再利用しない。 */
 struct ph_ipc_packet {
     uint64_t operation, generation, correlation, value;
     size_t fd_count;
-    struct pacha_ipc_fd fds[PACHA_IPC_MAX_TRANSFER_FDS];
+    struct ph_ipc_fd fds[PACHA_IPC_FDS];
 };
 
 struct ph_ipc {
     uint64_t generation;
-    pacha_fd_t fd;
-    unsigned int admitted;
-    /* Rejected received capabilities whose close has not succeeded yet. */
+    int32_t fd;
+    unsigned int admitted, owned;
+    int32_t rejected_reply;
     struct ph_ipc_packet rejected;
 };
 
-/* Notify-only doorbell view. Its owner pins the endpoint through every
- * notifier's return; revoke/close must wait for those references. A doorbell
- * is the kernel's per-side channel latch, not a packet: the capability proves
- * the peer and the shared ring carries the work, so there is nothing to send
- * or validate, and independent notifiers need no shared syscall buffer. */
-struct ph_ipc_notice {
-    pacha_fd_t fd;
-};
-/* Latch the peer side. -EPIPE means the peer is gone. */
-int ph_ipc_notify(const struct ph_ipc_notice *notice);
-/* Consume this side's latch without blocking: 0 consumed, -EAGAIN not set. */
-int ph_ipc_notify_consume(pacha_fd_t fd);
-
-/* Single owner, no concurrent calls, closes, packet mutation or unmapping of
- * syscall buffers. Zero-initialize the endpoint. Successful init takes the FD;
- * failed init leaves it with the caller. No hidden allocation/thread/TLS use.
- * After destroy, generation remains a watermark: reuse needs a greater value
- * and a fresh channel. The controller must never recycle generation numbers
- * or old channel objects, even when native FD numbers are recycled. */
-int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation);
-int ph_ipc_send(struct ph_ipc *ipc, struct ph_ipc_packet *packet);
-/* out must have fd_count == 0; failures leave it untouched. Native receive
- * errors do not confer FD ownership, including partial copyout failures. */
-int ph_ipc_receive(struct ph_ipc *ipc, uint64_t generation, struct ph_ipc_packet *out);
-/* Same validation/ownership as receive. Zero polls; UINT64_MAX waits forever.
- * Finite ticks use the native wait clock. -EAGAIN may be an interrupted wait,
- * so callers enforce their absolute deadline across retries. */
-int ph_ipc_receive_wait(struct ph_ipc *ipc, uint64_t generation,
-    struct ph_ipc_packet *out, uint64_t timeout_ticks);
-int ph_ipc_revoke(struct ph_ipc *ipc, uint64_t generation);
-/* Destroy also retries rejected-FD cleanup. Errors retain remaining ownership.
- * Successful destroy is idempotent for its generation, including after FD reuse. */
-int ph_ipc_destroy(struct ph_ipc *ipc, uint64_t generation);
-/* Only use for FDs owned by this packet, not borrowed outgoing SHARE entries.
- * Closes every owned entry, preserves failed ones, never retries a closed FD. */
-int ph_ipc_packet_release(struct ph_ipc_packet *packet);
+struct ph_ipc_notice { int32_t fd; };
+int ph_reserve_fds(size_t count);
+int ph_ipc_wait(const int *fds, size_t count, unsigned writable, unsigned readable, uint64_t deadline);
+int ph_ipc_words(int fd, const uint64_t request[4], uint64_t reply[4], uint64_t deadline);
+int ph_ipc_now(uint64_t *ns);
+int ph_ipc_notify(const struct ph_ipc_notice *);
+int ph_ipc_notify_consume(int fd);
+int ph_ipc_pair(int pair[2]);
+int ph_ipc_init(struct ph_ipc *, int fd, uint64_t generation);
+int ph_ipc_send(struct ph_ipc *, const struct ph_ipc_packet *);
+int ph_ipc_receive(struct ph_ipc *, uint64_t generation, struct ph_ipc_packet *);
+/* 期限は単調時計の絶対ns。0は即時、UINT64_MAXは無期限。 */
+int ph_ipc_receive_wait(struct ph_ipc *, uint64_t generation, struct ph_ipc_packet *, uint64_t deadline);
+int ph_ipc_revoke(struct ph_ipc *, uint64_t generation);
+int ph_ipc_destroy(struct ph_ipc *, uint64_t generation);
+int ph_ipc_packet_release(struct ph_ipc_packet *);
 
 #endif

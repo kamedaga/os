@@ -5,6 +5,7 @@
 
 struct io_port {
     struct object object;
+    struct watch_list watches;
     struct io_stream *stream;
 };
 struct timer_setting {

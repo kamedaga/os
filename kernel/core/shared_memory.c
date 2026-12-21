@@ -147,8 +147,14 @@ static void remove_records(struct shared_memory *m, uint64_t start, uint64_t end
         *p = r->next;
         if (r->origin) {
             /* 貸出中の元記録は固定済み。参照を外す前に利用を再開できる状態へ戻す。 */
-            struct memory_record *source = memory_find(r->origin, r->origin_offset);
-            source->lent = false;
+            if (r->destination) {
+                struct memory_record **alias = &r->page->shares;
+                while (*alias != r)
+                    alias = &(*alias)->next_share;
+                *alias = r->next_share;
+            } else {
+                memory_find(r->origin, r->origin_offset)->lent = false;
+            }
             memory_put(r->origin);
         }
         page_drop(m->pool->ram, r->page);
@@ -183,13 +189,16 @@ static int change(struct shared_memory *m, uint64_t start, uint64_t end, enum al
     for (struct memory_record *r = *position(m, page_base(start)); r && r->offset < end; r = r->next) {
         if (page_pinned(r->page) || r->writeback || r->lent)
             return BUSY;
+        /* 共有先の縮小で元ページの末尾まで消してはならない。 */
+        if (r->page->shares && (!r->destination || r->offset < start))
+            return BUSY;
         if (op == DISCARD && r->dirty && pager_for(m, r->offset))
             return BUSY;
     }
     int error = vm_aliases(m, start, end, op);
     if (error)
         return error;
-    pager_cancel_range(m, page_base(start), end);
+    pager_cancel_range(m, page_base(start), end, op == DISCARD);
     remove_records(m, rounded_size(start), end);
     return OK;
 }

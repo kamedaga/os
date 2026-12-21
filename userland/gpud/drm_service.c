@@ -716,7 +716,7 @@ static int adopt_mapping(struct gpud_drm_service *service,
     uint64_t handle, uint64_t correlation,
     const struct gpud_drm_translation *translation) {
     struct gpud_drm_mapping *slot = empty_mapping(service);
-    struct pacha_ipc_fd received = {0};
+    struct ph_ipc_fd received = {0};
     if (!slot)
         return -ENOSPC;
     if (!translation->mapping_id || !translation->mapping_exchange ||
@@ -729,8 +729,7 @@ static int adopt_mapping(struct gpud_drm_service *service,
     const uint64_t rights = mapping_root_rights(translation->mapping_rights);
     struct pacha_fd_info info = {0};
     int valid = received.fd >= 16 && received.fd < PACHA_THREAD_SELF_FD &&
-        received.rights == rights && received.flags == PACHA_FD_FLAG_CLOEXEC &&
-        !received.transfer_flags &&
+        received.rights == rights &&
         !pacha_fd_get_info((pacha_fd_t)received.fd, &info) &&
         info.kind == PACHA_FD_KIND_VMO && info.size == translation->mapping_length &&
         info.rights == rights && info.flags == PACHA_FD_FLAG_CLOEXEC;
@@ -1399,7 +1398,7 @@ static int execute_prime_command(struct gpud_drm_service *service,
 static int adopt_prime(struct gpud_drm_service *service, uint64_t token, uint32_t cpu_rights,
     struct gpud_drm_reply_transfer *transfer, uint64_t *result) {
     struct gpud_drm_prime *slot = empty_prime(service);
-    struct pacha_ipc_fd received = {0};
+    struct ph_ipc_fd received = {0};
     if (!slot)
         return -ENOSPC;
     if (!token || find_prime(service, token) || find_mapping(service, token))
@@ -1420,7 +1419,6 @@ static int adopt_prime(struct gpud_drm_service *service, uint64_t token, uint32_
     struct pacha_fd_info info = {0};
     const int valid = received.fd >= 16 && received.fd < PACHA_THREAD_SELF_FD &&
         received.rights == root_rights &&
-        received.flags == PACHA_FD_FLAG_CLOEXEC && !received.transfer_flags &&
         !pacha_fd_get_info((pacha_fd_t)received.fd, &info) &&
         info.kind == PACHA_FD_KIND_VMO && info.size && !(info.size & 4095u) &&
         info.rights == root_rights && info.flags == PACHA_FD_FLAG_CLOEXEC;

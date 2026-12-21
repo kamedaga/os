@@ -13,7 +13,7 @@ bash tests/run-kobox2-owner-bootfs-unit.sh "$out/owner" > "$out/owner.log" 2>&1
 # These readers dereference the native bootstrap's fixed VA. ASan's own
 # mappings can occupy that address; the shared owner parser above is sanitized.
 cc -std=c11 -Wall -Wextra -Werror -g \
-    tests/bootfs_readers_extent_unit.c userland/seed0boot/src/bootfs_reader.c \
+    tests/bootfs_readers_extent_unit.c userland/archive/bootfs/bootfs_reader.c \
     -o "$out/seed-reader"
 "$out/seed-reader" > "$out/seed-reader.log" 2>&1
 cc -std=c11 -Wall -Wextra -Werror -g -DTEST_BOOTFS_ADAPTER \

@@ -25,8 +25,8 @@ struct ph_cpu {
     /* Timer programming and expiry publication use a separate lock.
      * Lock order is timer_lock -> owner_lock, never the reverse. */
     atomic_uint timer_lock;
-    pacha_fd_t timer_fd;
-    pacha_fd_t stop_fd;
+    atomic_uint timer_sequence;
+    bool timer_stopped;
     uint64_t deadline_ns;
     struct ph_task *timer_task;
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
@@ -279,7 +279,7 @@ static int cpu_notify(uint32_t index, enum kobox_linux_task_notification kind) {
      * thread cannot exit between lookup and delivery. The domain retains the
      * actual event count. */
     if (thread != NULL && !cpu->owner_waiting) {
-        PH_OK(pacha_syscall2(PACHA_THREAD_SYSCALL_SIGNAL, thread->fd, PH_NOTIFICATION_SIGNAL));
+        PH_OK(ph_notify_thread(thread->fd, PH_NOTIFICATION_SIGNAL));
     }
     ph_unlock(&cpu->owner_lock);
     PH_OK(ph_notifications_restore(previous_mask));
@@ -375,12 +375,6 @@ static int cpu_stop(uint32_t index) {
 
 static int clockevent_arm(uint32_t index, uint64_t deadline_ns) {
     uint64_t previous_mask;
-    uint64_t timer_spec[4] = {
-        0, 0, /* One-shot: interval seconds/nanoseconds. */
-        deadline_ns / NANOSECONDS_PER_SECOND,
-        deadline_ns % NANOSECONDS_PER_SECOND,
-    };
-
     PH_CHECK(index < PH_CPU_COUNT);
     struct ph_cpu *cpu = &cpus[index];
 
@@ -388,8 +382,8 @@ static int clockevent_arm(uint32_t index, uint64_t deadline_ns) {
     ph_lock(&cpu->timer_lock);
     cpu->deadline_ns = deadline_ns;
     uint64_t tail_begin = ph_tail_begin();
-    PH_OK(pacha_syscall4(PACHA_FD_SYSCALL_TIMERFD_SETTIME, cpu->timer_fd,
-        PACHA_TIMERFD_ABSTIME, (uintptr_t)timer_spec, 0));
+    atomic_fetch_add_explicit(&cpu->timer_sequence, 1, memory_order_release);
+    ph_wake(&cpu->timer_sequence);
     ph_tail_end(4, index, tail_begin);
     ph_unlock(&cpu->timer_lock);
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
@@ -403,68 +397,48 @@ static int clockevent_cancel(uint32_t index) {
     return clockevent_arm(index, 0);
 }
 
-static void publish_expired_clockevent(uint32_t index) {
-    struct ph_cpu *cpu = &cpus[index];
-    uint64_t now;
-
-    ph_lock(&cpu->timer_lock);
-    PH_OK(monotonic(&now));
-
-    /* A cancel/rearm may win after WAIT_MANY. Only the current deadline can
-     * publish an interrupt; the core also rejects stale clockevent delivery. */
-    if (cpu->deadline_ns != 0 && now >= cpu->deadline_ns) {
-        uint64_t expirations;
-        long bytes = pacha_syscall3(PACHA_FD_SYSCALL_READ, cpu->timer_fd,
-            (uintptr_t)&expirations, sizeof(expirations));
-
-        PH_CHECK(bytes == sizeof(expirations));
-        cpu->deadline_ns = 0;
-#if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
-        atomic_fetch_add_explicit(&cpu->diagnostic_timer_expiries, 1, memory_order_relaxed);
-#endif
-        PH_OK(cpu_notify(index, KOBOX_LINUX_TASK_CLOCKEVENT));
-    }
-    ph_unlock(&cpu->timer_lock);
-}
-
 static void *timer_entry(void *opaque) {
     uint32_t index = (uint32_t)(uintptr_t)opaque;
     struct ph_cpu *cpu = &cpus[index];
-    struct ph_wait_retained wait_set = {0};
 
     for (;;) {
-        struct pacha_pollfd fds[2] = {
-            {.fd = cpu->timer_fd, .events = PACHA_FD_EVENT_READABLE},
-            {.fd = cpu->stop_fd, .events = PACHA_FD_EVENT_READABLE},
-        };
-        long ready_count = ph_wait_many_retained(&wait_set,
-            fds, 2, PACHA_FD_WAIT_FOREVER);
-
-        PH_CHECK(ready_count > 0 && ready_count <= 2);
-        PH_CHECK(fds[0].revents != 0 || fds[1].revents != 0);
-        PH_CHECK((fds[0].revents & ~PACHA_FD_EVENT_READABLE) == 0);
-        PH_CHECK((fds[1].revents & ~PACHA_FD_EVENT_READABLE) == 0);
-        if (fds[1].revents != 0) {
+        ph_lock(&cpu->timer_lock);
+        if (cpu->timer_stopped) {
+            ph_unlock(&cpu->timer_lock);
             return NULL;
         }
-        publish_expired_clockevent(index);
+        uint64_t deadline = cpu->deadline_ns;
+        uint64_t now = 0;
+        if (deadline) PH_OK(monotonic(&now));
+        if (deadline && now >= deadline) {
+            /* 再設定や取消より前に満了が確定したときだけ通知する。
+             * 通知先の取得順はtimer_lock、owner_lockの順に統一する。 */
+            cpu->deadline_ns = 0;
+#if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
+            atomic_fetch_add_explicit(&cpu->diagnostic_timer_expiries, 1, memory_order_relaxed);
+#endif
+            PH_OK(cpu_notify(index, KOBOX_LINUX_TASK_CLOCKEVENT));
+            ph_unlock(&cpu->timer_lock);
+            continue;
+        }
+        /* 解錠から待機までに期限が変われば、世代の不一致で待機せずに戻る。 */
+        unsigned sequence = atomic_load_explicit(&cpu->timer_sequence, memory_order_relaxed);
+        ph_unlock(&cpu->timer_lock);
+        PH_OK(ph_wait_until(&cpu->timer_sequence, sequence, deadline ? deadline : UINT64_MAX));
     }
 }
 
 static int clockevent_stop(uint32_t index) {
     uint64_t previous_mask;
-    uint64_t stop_event = 1;
-
     PH_CHECK(index < PH_CPU_COUNT);
     PH_OK(ph_notifications_save(&previous_mask));
     struct ph_cpu *cpu = &cpus[index];
-
-    long bytes = pacha_syscall3(PACHA_FD_SYSCALL_WRITE, cpu->stop_fd,
-        (uintptr_t)&stop_event, sizeof(stop_event));
-    PH_CHECK(bytes == sizeof(stop_event));
+    ph_lock(&cpu->timer_lock);
+    cpu->timer_stopped = true;
+    atomic_fetch_add_explicit(&cpu->timer_sequence, 1, memory_order_release);
+    ph_unlock(&cpu->timer_lock);
+    ph_wake(&cpu->timer_sequence);
     PH_OK(ph_thread_join(cpu->timer_task));
-    PH_OK(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, cpu->timer_fd));
-    PH_OK(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, cpu->stop_fd));
     PH_OK(ph_notifications_restore(previous_mask));
     return 0;
 }
@@ -472,7 +446,8 @@ static int clockevent_stop(uint32_t index) {
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
 static int diagnostic_write(const char *record, size_t length) {
     PH_CHECK(length && length <= PH_SCHED_LOG_BYTES);
-    return (int)pacha_syscall2(1, (uintptr_t)record, length);
+    ph_console_write(record, length);
+    return 0;
 }
 
 static void diagnostic_snapshot(unsigned index, uint64_t now) {
@@ -554,23 +529,13 @@ static void diagnostic_snapshot(unsigned index, uint64_t now) {
 
 static void *diagnostic_watchdog(void *unused) {
     (void)unused;
-    const uint64_t rights = PACHA_FD_RIGHT_READ | PACHA_FD_RIGHT_WRITE |
-        PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_CLOSE;
-    long timer = pacha_syscall6(PACHA_FD_SYSCALL_TIMERFD_CREATE,
-        PACHA_TIMERFD_CLOCK_MONOTONIC, 0, 0, 0, rights, 0);
-    PH_CHECK(timer >= 16);
-    uint64_t spec[4] = {2, 0, 2, 0};
-    PH_OK(pacha_syscall4(PACHA_FD_SYSCALL_TIMERFD_SETTIME,
-        timer, 0, (uintptr_t)spec, 0));
+    atomic_uint idle = 0;
     static const char enabled[] = "[PH_SCHED] diagnostic watchdog enabled (native domain only)\n";
     PH_OK(diagnostic_write(enabled, sizeof(enabled) - 1));
     for (;;) {
-        struct pacha_pollfd event = {.fd = (pacha_fd_t)timer, .events = PACHA_FD_EVENT_READABLE};
-        PH_CHECK(ph_wait_readable(&event, 1) == 1);
-        uint64_t expirations, now;
-        PH_CHECK(pacha_syscall3(PACHA_FD_SYSCALL_READ, timer,
-            (uintptr_t)&expirations, sizeof(expirations)) == sizeof(expirations));
+        uint64_t now;
+        PH_OK(monotonic(&now));
+        PH_OK(ph_wait_until(&idle, 0, now + 2 * NANOSECONDS_PER_SECOND));
         PH_OK(monotonic(&now));
         PH_CHECK(ph_current_cpu() < 0);
         for (unsigned i = 0; i < PH_CPU_COUNT; ++i) diagnostic_snapshot(i, now);
@@ -579,10 +544,6 @@ static void *diagnostic_watchdog(void *unused) {
 #endif
 
 void ph_machine_init(struct ph_image *image) {
-    const uint64_t rights = PACHA_FD_RIGHT_READ | PACHA_FD_RIGHT_WRITE |
-        PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_CLOSE;
-
     linux_notification_dispatch = image->core.dispatch;
     clock_page_map();
     for (unsigned i = 0; i < PH_CPU_COUNT; ++i) {
@@ -597,10 +558,9 @@ void ph_machine_init(struct ph_image *image) {
         atomic_init(&cpu->diagnostic_callbacks, 0);
         atomic_init(&cpu->diagnostic_callback_returns, 0);
 #endif
-        cpu->timer_fd = (pacha_fd_t)pacha_syscall6(PACHA_FD_SYSCALL_TIMERFD_CREATE,
-            PACHA_TIMERFD_CLOCK_MONOTONIC, 0, 0, 0, rights, 0);
-        cpu->stop_fd = (pacha_fd_t)pacha_syscall3(PACHA_FD_SYSCALL_EVENTFD_CREATE, 0, rights, 0);
-        PH_CHECK(cpu->timer_fd >= 16 && cpu->stop_fd >= 16);
+        atomic_init(&cpu->timer_sequence, 0);
+        cpu->timer_stopped = false;
+        cpu->deadline_ns = 0;
         cpu->timer_task = ph_thread_create(timer_entry, (void *)(uintptr_t)i);
     }
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC

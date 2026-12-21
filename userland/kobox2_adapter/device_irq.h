@@ -2,18 +2,17 @@
 #ifndef PACHA_KOBOX_DEVICE_IRQ_H
 #define PACHA_KOBOX_DEVICE_IRQ_H
 
-#include <pacha/abi.h>
 #include "device_irq_queue.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 
-/* Current native per-device lease limit; hardware may support fewer entries. */
-#define PH_IRQ_ROUTES 16u
+/* 装置ごとに1本の割込みを委譲し、配送先CPUはLinuxが決める。 */
+#define PH_IRQ_ROUTES 1u
 
 struct ph_task;
 
 struct ph_irq_config {
-    pacha_fd_t device_fd;
+    int32_t device_fd;
     uint64_t native_device;
     uint64_t generation;
     uint32_t cpu_count;
@@ -21,25 +20,20 @@ struct ph_irq_config {
     uint64_t *cookie_sequence;
 };
 
-struct ph_irq_native_route {
-    pacha_fd_t fd;
-    unsigned int retired;
-    bool level;
-    uint64_t count;
-};
-
 struct ph_irq {
     struct kobox_linux_irq_host host;
     struct ph_irq_config config;
     struct ph_irq_queue queue;
     struct ph_irq_slot slots[PH_IRQ_ROUTES];
-    struct ph_irq_native_route native[PH_IRQ_ROUTES];
+    int32_t route_fd;
+    unsigned mode;
+    bool routed;
+    uint64_t held;
     atomic_uint lock;
     struct ph_task *collector;
-    pacha_fd_t control_fd;
+    int32_t control_fd;
     unsigned int admitted;
     unsigned int stopping;
-    uint64_t wait_epoch;
     uint64_t received_events;
     uint64_t dispatched_events;
     uint64_t acknowledged_events;

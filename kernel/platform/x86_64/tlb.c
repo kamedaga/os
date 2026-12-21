@@ -104,7 +104,8 @@ int drain_call(struct sys_context *c, const struct pacha_regs *r)
     bool alias = (group == PACHA_SYS_MEMORY &&
                   (op == PACHA_MEMORY_RESIZE || op == PACHA_MEMORY_DISCARD)) ||
                  (group == PACHA_SYS_PAGER &&
-                  (op == PACHA_PAGER_SUPPLY || op == PACHA_PAGER_WRITEBACK_BEGIN));
+                  (op == PACHA_PAGER_SUPPLY || op == PACHA_PAGER_WRITEBACK_BEGIN ||
+                   op == PACHA_PAGER_DETACH));
     bool mapping = group == PACHA_SYS_MEMORY && op >= PACHA_MEMORY_MAP &&
                    op <= PACHA_MEMORY_ADVISE && op != PACHA_MEMORY_QUERY;
     if (!mapping && !alias) {

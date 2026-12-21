@@ -23,7 +23,10 @@ static int wait_reply(struct ph_ipc *ipc, pacha_fd_t process_fd,
         struct ph_ipc_packet reply = {0};
         /* A bounded native receive waits on the reply directly. The process
          * FD is checked after timeout in case other owners keep IPC alive. */
-        int result = ph_ipc_receive_wait(ipc, ipc->generation, &reply, 100);
+        uint64_t now;
+        int result = ph_ipc_now(&now);
+        if (result) return result;
+        result = ph_ipc_receive_wait(ipc, ipc->generation, &reply, now + 100000000);
         if (result == -EAGAIN) {
             struct pacha_pollfd process = {.fd = process_fd,
                 .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
@@ -61,10 +64,9 @@ static int issue(struct ph_block_client *client, struct ph_ipc *ipc,
         .value = attach_fd >= 16 ? PH_BLOCK_SHARED_BYTES : 0};
     if (attach_fd >= 16) {
         packet.fd_count = 1;
-        packet.fds[0] = (struct pacha_ipc_fd){.fd = (uint64_t)attach_fd,
+        packet.fds[0] = (struct ph_ipc_fd){.fd = (uint64_t)attach_fd,
             .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE |
-                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE,
-            .flags = PACHA_FD_FLAG_CLOEXEC};
+                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE};
     }
     int result = ph_ipc_send(ipc, &packet);
     if (result) return result;

@@ -2,6 +2,7 @@
 #define PACHA_ABI_SYSCALL_H
 #include "factory.h"
 #include "fd.h"
+#include "job.h"
 #include "task.h"
 #include "ipc.h"
 #include "vm.h"

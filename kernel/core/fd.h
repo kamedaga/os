@@ -45,6 +45,17 @@ struct capability {
     uint64_t rights;
 };
 
+struct fd_table;
+struct watch_list {
+    struct watch *first;
+    /* 読みと書きは別の端点が保護する。前回の選択位置と成立状態も分離する。 */
+    struct watch *selected[2];
+    bool level[2];
+};
+void watch_exit(struct watch_list *);
+void watch_invalidate(struct fd_table *, uint32_t);
+void subscription_handle(struct object *, bool);
+
 struct fd_entry {
     struct capability cap;
     uint64_t generation;
@@ -56,6 +67,7 @@ struct fd_table {
     struct object *self; /* 表の破棄まで所属Taskから借りる。 */
     uint32_t self_count;
     struct subscription *subscriptions;
+    uint32_t watch_count;
     struct fd_entry *slots;
     uint32_t count;
     struct charge storage;

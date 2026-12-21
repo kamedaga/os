@@ -11,7 +11,6 @@ enum {
     LPR_EXEC_LINUX_AUXV_WORDS = 32u,
 };
 
-
 static int push_u64(unsigned char *stack, uint64_t *sp, uint64_t value)
 {
     if (stack == NULL || sp == NULL || *sp < 8) {
@@ -23,11 +22,7 @@ static int push_u64(unsigned char *stack, uint64_t *sp, uint64_t value)
 }
 
 static int copy_stack_string(
-    unsigned char *stack,
-    uint64_t *sp,
-    uint64_t stack_base,
-    const char *string,
-    uint64_t *out_va)
+    unsigned char *stack, uint64_t *sp, uint64_t stack_base, const char *string, uint64_t *out_va)
 {
     if (stack == NULL || sp == NULL || string == NULL || out_va == NULL) {
         return -22;
@@ -61,7 +56,12 @@ static const char *request_arg(const filed_exec_path_t *request, uint64_t index)
     return request->path;
 }
 
-static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path_t *request, pacha_fd_t bootstrap_fd, int start_thread, uint64_t *argv_va, uint64_t *envp_va)
+static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan,
+                                    const filed_exec_path_t *request,
+                                    pacha_fd_t bootstrap_fd,
+                                    int start_thread,
+                                    uint64_t *argv_va,
+                                    uint64_t *envp_va)
 {
     if (plan == NULL || request == NULL || plan->process_fd < 16 || !plan->stack_base) {
         return -22;
@@ -71,28 +71,28 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     uint64_t initial_bytes = 4096u + strlen(request->path) + 1u;
     for (uint64_t i = 0; i < request_argc(request); ++i) {
         const char *arg = request_arg(request, i);
-        if (arg == NULL) return -22;
+        if (arg == NULL)
+            return -22;
         initial_bytes += strlen(arg) + 1u;
     }
     for (uint64_t i = 0; i < request->envc; ++i) {
         const char *env = filed_exec_string(request, request->envp[i]);
-        if (env == NULL) return -22;
+        if (env == NULL)
+            return -22;
         initial_bytes += strlen(env) + 1u;
     }
     initial_bytes = (initial_bytes + 4095u) & ~4095ull;
     if (initial_bytes < LPR_EXEC_LINUX_STACK_INITIAL_MIN)
         initial_bytes = LPR_EXEC_LINUX_STACK_INITIAL_MIN;
-    if (initial_bytes >= LPR_EXEC_LINUX_STACK_SIZE) return -7;
-    const uint64_t stack_rights =
-        PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_TRANSFER |
-        PACHA_FD_RIGHT_CLOSE |
-        PACHA_FD_RIGHT_MAP_READ |
-        PACHA_FD_RIGHT_MAP_WRITE;
+    if (initial_bytes >= LPR_EXEC_LINUX_STACK_SIZE)
+        return -7;
+    const uint64_t stack_rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_TRANSFER |
+                                  PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_MAP_READ |
+                                  PACHA_FD_RIGHT_MAP_WRITE;
     uint64_t stage_start = lpr_exec_now_ns();
     uint64_t stage_start_cycles = lpr_exec_now_cycles();
-    const pacha_fd_t stack_fd = pacha_vmo_create(LPR_EXEC_LINUX_STACK_SIZE, stack_rights,
-        PACHA_VMO_CREATE_ZERO_ON_DEMAND);
+    const pacha_fd_t stack_fd =
+        pacha_vmo_create(LPR_EXEC_LINUX_STACK_SIZE, stack_rights, PACHA_VMO_CREATE_ZERO_ON_DEMAND);
     lpr_exec_metric("start_stack_vmo", stage_start, lpr_exec_now_ns());
     lpr_exec_metric_cycles("start_stack_vmo", stage_start_cycles, lpr_exec_now_cycles());
     if (stack_fd < 16) {
@@ -100,12 +100,11 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     }
     stage_start = lpr_exec_now_ns();
     stage_start_cycles = lpr_exec_now_cycles();
-    unsigned char *stack = pacha_mmap(
-        stack_fd,
-        initial_bytes,
-        PACHA_PROT_READ | PACHA_PROT_WRITE,
-        PACHA_MMAP_SHARED,
-        LPR_EXEC_LINUX_STACK_SIZE - initial_bytes);
+    unsigned char *stack = pacha_mmap(stack_fd,
+                                      initial_bytes,
+                                      PACHA_PROT_READ | PACHA_PROT_WRITE,
+                                      PACHA_MMAP_SHARED,
+                                      LPR_EXEC_LINUX_STACK_SIZE - initial_bytes);
     lpr_exec_metric("start_stack_mmap", stage_start, lpr_exec_now_ns());
     lpr_exec_metric_cycles("start_stack_mmap", stage_start_cycles, lpr_exec_now_cycles());
     if (stack == NULL) {
@@ -143,12 +142,11 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     stage_start = lpr_exec_now_ns();
     stage_start_cycles = lpr_exec_now_cycles();
     for (uint64_t i = request->envc; i > 0; --i) {
-        const int status = copy_stack_string(
-            stack,
-            &sp,
-            stack_base,
-            filed_exec_string(request, request->envp[i - 1u]),
-            &envp_va[i - 1u]);
+        const int status = copy_stack_string(stack,
+                                             &sp,
+                                             stack_base,
+                                             filed_exec_string(request, request->envp[i - 1u]),
+                                             &envp_va[i - 1u]);
         if (status != 0) {
             (void)pacha_munmap(stack, initial_bytes);
             (void)pacha_fd_close(stack_fd);
@@ -156,7 +154,8 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
         }
     }
     for (uint64_t i = argc; i > 0; --i) {
-        const int status = copy_stack_string(stack, &sp, stack_base, request_arg(request, i - 1u), &argv_va[i - 1u]);
+        const int status = copy_stack_string(
+            stack, &sp, stack_base, request_arg(request, i - 1u), &argv_va[i - 1u]);
         if (status != 0) {
             (void)pacha_munmap(stack, initial_bytes);
             (void)pacha_fd_close(stack_fd);
@@ -164,12 +163,7 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
         }
     }
     {
-        const int status = copy_stack_string(
-            stack,
-            &sp,
-            stack_base,
-            request->path,
-            &execfn_va);
+        const int status = copy_stack_string(stack, &sp, stack_base, request->path, &execfn_va);
         if (status != 0) {
             (void)pacha_munmap(stack, initial_bytes);
             (void)pacha_fd_close(stack_fd);
@@ -180,66 +174,44 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     sp -= LPR_IMAGE_INITIAL_RANDOM_BYTES;
     const uint64_t random_va = stack_base + sp;
     if (pacha_getrandom(stack + sp, LPR_IMAGE_INITIAL_RANDOM_BYTES, 0) !=
-        (int)LPR_IMAGE_INITIAL_RANDOM_BYTES)
-    {
+        (int)LPR_IMAGE_INITIAL_RANDOM_BYTES) {
         (void)pacha_munmap(stack, initial_bytes);
         (void)pacha_fd_close(stack_fd);
         return -5;
     }
     sp &= ~(LPR_IMAGE_INITIAL_STACK_ALIGNMENT - 1u);
 
-    const int has_bootstrap =
-        (request->flags & FILED_EXEC_BOOTSTRAP_FD) != 0 && bootstrap_fd >= 16;
+    const int has_bootstrap = (request->flags & FILED_EXEC_BOOTSTRAP_FD) != 0 && bootstrap_fd >= 16;
     const uint64_t stack_table_words =
-        LPR_EXEC_LINUX_AUXV_WORDS +
-        (has_bootstrap ? 2u : 0u) +
-        1u + envc +
-        1u + argc +
-        1u;
-    if (((sp - stack_table_words * sizeof(uint64_t)) &
-            (LPR_IMAGE_INITIAL_STACK_ALIGNMENT - 1u)) != 0 &&
-        push_u64(stack, &sp, 0) != 0)
-    {
+        LPR_EXEC_LINUX_AUXV_WORDS + (has_bootstrap ? 2u : 0u) + 1u + envc + 1u + argc + 1u;
+    if (((sp - stack_table_words * sizeof(uint64_t)) & (LPR_IMAGE_INITIAL_STACK_ALIGNMENT - 1u)) !=
+            0 &&
+        push_u64(stack, &sp, 0) != 0) {
         (void)pacha_munmap(stack, initial_bytes);
         (void)pacha_fd_close(stack_fd);
         return -12;
     }
-    if (push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_NULL) != 0 ||
-        (has_bootstrap &&
-            (push_u64(stack, &sp, LPR_BOOTSTRAP_FD) != 0 ||
-             push_u64(stack, &sp, LPR_IMAGE_AT_BOOTSTRAP_FD) != 0)) ||
-        push_u64(stack, &sp, execfn_va) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_EXECFN) != 0 ||
-        push_u64(stack, &sp, random_va) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_RANDOM) != 0 ||
+    if (push_u64(stack, &sp, 0) != 0 || push_u64(stack, &sp, LPR_IMAGE_AT_NULL) != 0 ||
+        (has_bootstrap && (push_u64(stack, &sp, LPR_BOOTSTRAP_FD) != 0 ||
+                           push_u64(stack, &sp, LPR_IMAGE_AT_BOOTSTRAP_FD) != 0)) ||
+        push_u64(stack, &sp, execfn_va) != 0 || push_u64(stack, &sp, LPR_IMAGE_AT_EXECFN) != 0 ||
+        push_u64(stack, &sp, random_va) != 0 || push_u64(stack, &sp, LPR_IMAGE_AT_RANDOM) != 0 ||
         push_u64(stack, &sp, plan->main_entry) != 0 ||
         push_u64(stack, &sp, LPR_IMAGE_AT_ENTRY) != 0 ||
         push_u64(stack, &sp, plan->interpreter_base) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_BASE) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_SECURE) != 0 ||
-        push_u64(stack, &sp, 100) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_CLKTCK) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_HWCAP) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_EGID) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_GID) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_EUID) != 0 ||
-        push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_BASE) != 0 || push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_SECURE) != 0 || push_u64(stack, &sp, 100) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_CLKTCK) != 0 || push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_HWCAP) != 0 || push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_EGID) != 0 || push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_GID) != 0 || push_u64(stack, &sp, 0) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_EUID) != 0 || push_u64(stack, &sp, 0) != 0 ||
         push_u64(stack, &sp, LPR_IMAGE_AT_UID) != 0 ||
         push_u64(stack, &sp, LPR_IMAGE_PAGE_SIZE) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_PAGESZ) != 0 ||
-        push_u64(stack, &sp, plan->phnum) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_PHNUM) != 0 ||
-        push_u64(stack, &sp, plan->phent) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_PHENT) != 0 ||
-        push_u64(stack, &sp, plan->phdr_va) != 0 ||
-        push_u64(stack, &sp, LPR_IMAGE_AT_PHDR) != 0)
-    {
+        push_u64(stack, &sp, LPR_IMAGE_AT_PAGESZ) != 0 || push_u64(stack, &sp, plan->phnum) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_PHNUM) != 0 || push_u64(stack, &sp, plan->phent) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_PHENT) != 0 || push_u64(stack, &sp, plan->phdr_va) != 0 ||
+        push_u64(stack, &sp, LPR_IMAGE_AT_PHDR) != 0) {
         (void)pacha_munmap(stack, initial_bytes);
         (void)pacha_fd_close(stack_fd);
         return -12;
@@ -283,23 +255,18 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
     lpr_exec_metric("start_stack_unmap", stage_start, lpr_exec_now_ns());
     lpr_exec_metric_cycles("start_stack_unmap", stage_start_cycles, lpr_exec_now_cycles());
 
-    const uint64_t thread_rights =
-        PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_TRANSFER |
-        PACHA_FD_RIGHT_CLOSE |
-        PACHA_FD_RIGHT_WAIT |
-        PACHA_FD_RIGHT_KILL |
-        PACHA_FD_RIGHT_START |
-        PACHA_FD_RIGHT_SET_CONTEXT;
+    const uint64_t thread_rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_TRANSFER |
+                                   PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_WAIT |
+                                   PACHA_FD_RIGHT_KILL | PACHA_FD_RIGHT_START |
+                                   PACHA_FD_RIGHT_SET_CONTEXT;
     stage_start = lpr_exec_now_ns();
     stage_start_cycles = lpr_exec_now_cycles();
-    const pacha_fd_t thread_fd = pacha_thread_create(
-        plan->process_fd,
-        plan->runtime_entry,
-        stack_base + sp,
-        LPR_IMAGE_INITIAL_THREAD_ARG0,
-        LPR_IMAGE_INITIAL_THREAD_ARG1,
-        thread_rights);
+    const pacha_fd_t thread_fd = pacha_thread_create(plan->process_fd,
+                                                     plan->runtime_entry,
+                                                     stack_base + sp,
+                                                     LPR_IMAGE_INITIAL_THREAD_ARG0,
+                                                     LPR_IMAGE_INITIAL_THREAD_ARG1,
+                                                     thread_rights);
     lpr_exec_metric("start_thread_create", stage_start, lpr_exec_now_ns());
     lpr_exec_metric_cycles("start_thread_create", stage_start_cycles, lpr_exec_now_cycles());
     if (thread_fd < 16) {
@@ -338,26 +305,28 @@ static int lpr_exec_start_plan_impl(lpr_exec_plan_t *plan, const filed_exec_path
 void lpr_exec_discard_process_fd(pacha_fd_t process_fd)
 {
     if (process_fd >= 16) {
-        (void)pacha_syscall2(
-            PACHA_PROCESS_SYSCALL_KILL,
-            (uint64_t)(uint32_t)process_fd,
-            1);
+        (void)pacha_syscall2(PACHA_PROCESS_SYSCALL_KILL, (uint64_t)(uint32_t)process_fd, 1);
         (void)pacha_fd_close(process_fd);
     }
 }
 
 int lpr_exec_start_plan(lpr_exec_plan_t *plan,
-    const filed_exec_path_t *request, pacha_fd_t bootstrap_fd, int start_thread)
+                        const filed_exec_path_t *request,
+                        pacha_fd_t bootstrap_fd,
+                        int start_thread)
 {
     if (!request || request->argc > SIZE_MAX / sizeof(uint64_t) - 1 ||
-        request->envc > SIZE_MAX / sizeof(uint64_t)) return -7;
+        request->envc > SIZE_MAX / sizeof(uint64_t))
+        return -7;
     size_t argc = request->argc ? (size_t)request->argc : 1;
     size_t envc = (size_t)request->envc;
-    if (argc > SIZE_MAX / sizeof(uint64_t) - envc) return -7;
+    if (argc > SIZE_MAX / sizeof(uint64_t) - envc)
+        return -7;
     uint64_t *vectors = calloc(argc + envc, sizeof(*vectors));
-    if (!vectors) return -12;
-    int status = lpr_exec_start_plan_impl(plan,request,bootstrap_fd,start_thread,
-                                vectors,vectors+argc);
+    if (!vectors)
+        return -12;
+    int status = lpr_exec_start_plan_impl(
+        plan, request, bootstrap_fd, start_thread, vectors, vectors + argc);
     free(vectors);
     return status;
 }

@@ -54,7 +54,7 @@ int pager_attach(struct pager *p, const struct capability *cap, uint64_t offset,
     if (!link && (offset >= m->size || bytes > rounded_size(m->size) - offset))
         return INVALID;
     for (struct memory_record *r = m->records; r; r = r->next)
-        if (r->lent)
+        if (r->lent || r->page->shares)
             return BUSY;
     if (!link)
         for (struct memory_record *r = m->records; r; r = r->next)
@@ -274,7 +274,7 @@ int pager_supply(struct pager *p, uint64_t id, struct frame *page)
     return OK;
 }
 
-int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, uint64_t offset)
+int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, uint64_t offset, bool share)
 {
     if (!cap->object || cap->object->type != OBJ_MEMORY)
         return BAD_FD;
@@ -293,11 +293,13 @@ int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, 
     struct memory_record *r = memory_find(src, offset);
     if (!r)
         return FAULT;
-    /* 供給の循環を避けるため、貸出元は専用の匿名メモリに限る。
-     * 元側の書込みからDirty追跡を迂回できないよう、古い別名を先に撤去する。 */
-    if (src->links || r->lent || r->origin || page_pinned(r->page))
+    /* 端数のある共有先では元ページの末尾を消すことも公開することもできない。 */
+    if (share && dst->size - request->offset < PAGE_SIZE)
+        return INVALID;
+    if (src->links || r->lent || r->origin || (!share && r->page->shares) || page_pinned(r->page))
         return BUSY;
-    int error = vm_aliases(src, offset, offset + PAGE_SIZE, DISCARD);
+    /* 共有開始後の最初の書込みを必ず捕捉する。貸出時は読取りも止める。 */
+    int error = vm_aliases(src, offset, offset + PAGE_SIZE, share ? WRITEBACK : DISCARD);
     if (error)
         return error;
     error = object_get(&src->object);
@@ -315,7 +317,13 @@ int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, 
         memory_put(src);
         return error;
     }
-    r->lent = true;
+    if (share) {
+        record->destination = dst;
+        record->next_share = r->page->shares;
+        r->page->shares = record;
+    } else {
+        r->lent = true;
+    }
     record->origin = src;
     record->origin_offset = offset;
     uint64_t valid = dst->size - request->offset;
@@ -327,7 +335,25 @@ int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, 
     return OK;
 }
 
-void pager_cancel_range(struct shared_memory *m, uint64_t start, uint64_t end)
+int pager_release(struct pager *p, const struct capability *cap)
+{
+    if (!cap || cap->object->type != OBJ_MEMORY)
+        return BAD_FD;
+    if ((cap->rights & (R_PAGER | R_RESIZE)) != (R_PAGER | R_RESIZE))
+        return DENIED;
+    struct shared_memory *m = (struct shared_memory *)cap->object;
+    struct pager_link *l = m->links;
+    if (!l || l->port != p || l->start || l->end < m->size || l->next_memory)
+        return INVALID;
+    /* 編集排他内で検査する。呼出元FDと接続の2参照以外は、転送途中や
+     * fork中も含めて使用中。既に長さ0なら全写像が失効している。 */
+    if (m->size && __atomic_load_n(&m->object.refs, __ATOMIC_ACQUIRE) != 2)
+        return BUSY;
+    int error = memory_resize(m, 0);
+    return error ? error : pager_detach(p, m, 0);
+}
+
+void pager_cancel_range(struct shared_memory *m, uint64_t start, uint64_t end, bool retry)
 {
     for (struct pager_link *l = m->links; l; l = l->next_memory) {
         if (!l->port)
@@ -335,7 +361,8 @@ void pager_cancel_range(struct shared_memory *m, uint64_t start, uint64_t end)
         for (uint32_t i = 0; i < l->port->capacity; ++i) {
             struct pager_request *r = &l->port->requests[i];
             if (r->link == l && start <= r->offset && r->offset < end)
-                complete(r, CANCELLED);
+                /* discard後も有効な番地では新しい要求を作らせる。 */
+                complete(r, retry ? OK : CANCELLED);
         }
     }
 }
@@ -345,7 +372,7 @@ int pager_detach(struct pager *p, struct shared_memory *m, uint64_t offset)
     struct pager_link *l = pager_for(m, offset);
     if (!l || l->port != p || l->start != offset)
         return INVALID;
-    pager_cancel_range(m, l->start, l->end);
+    pager_cancel_range(m, l->start, l->end, false);
     for (struct memory_record *r = m->records; r; r = r->next) {
         if (l->start <= r->offset && r->offset < l->end && r->writeback) {
             r->writeback = 0;

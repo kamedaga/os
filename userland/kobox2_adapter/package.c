@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "package.h"
-#include <pacha/syscall.h>
+#include "../../abi/include/pacha/invoke.h"
+#include "../../musl/pachaos/include/pachaos/start.h"
 #include <errno.h>
 #include <string.h>
 
@@ -9,7 +10,9 @@ _Static_assert(PH_BOOTSTRAP_MAX_ARTIFACTS == KOBOX_BOOT_PACKAGE_MAX_ARTIFACTS,
     "native bootstrap and package artifact bounds");
 
 static void unmap_or_fail(struct ph_package *package, void *address, size_t size) {
-    long result = pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP, (uintptr_t)address, size);
+    struct pacha_range range = {(uintptr_t)address, size};
+    long result = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, PACHA_LIBC_SELF,
+                               &range, sizeof range, NULL, 0);
     if (result) {
         package->fatal_cleanup(package->fatal_context, result);
         __builtin_trap(); /* A returning fatal hook violates the ownership contract. */
@@ -31,18 +34,17 @@ static enum kobox_package_result open_snapshot(void *context, const void *input,
     struct pacha_fd_info info = {0};
     struct ph_package_snapshot *snapshot = NULL;
 
-    if (!item || item->capability.fd < 16 || item->capability.fd >= PACHA_THREAD_SELF_FD)
+    if (!item || item->capability.fd > INT32_MAX)
         return KOBOX_PACKAGE_INVALID;
     if (!item->size || item->size > maximum || item->size > SIZE_MAX - PH_PACKAGE_PAGE + 1)
         return KOBOX_PACKAGE_TOO_LARGE;
     const size_t size = (size_t)item->size;
     const size_t mapping_size = (size + PH_PACKAGE_PAGE - 1) & ~(PH_PACKAGE_PAGE - 1);
-    package->native_error = pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO,
-        item->capability.fd, (uintptr_t)&info);
+    package->native_error = pacha_invoke(PACHA_SYS_FD, PACHA_FD_INSPECT,
+        item->capability.fd, NULL, 0, &info, sizeof info);
     if (package->native_error) return KOBOX_PACKAGE_IO;
-    if (info.kind != PACHA_FD_KIND_VMO || info.rights != PH_BOOTSTRAP_BLOB_RIGHTS)
+    if (info.type != PACHA_MEMORY || info.rights != PH_BOOTSTRAP_BLOB_RIGHTS)
         return KOBOX_PACKAGE_INVALID;
-    if (info.size < size) return KOBOX_PACKAGE_TOO_LARGE;
     for (size_t i = 0; i < 2 + PH_BOOTSTRAP_MAX_ARTIFACTS; ++i) {
         if (!package->snapshots[i].address) {
             snapshot = &package->snapshots[i];
@@ -51,26 +53,27 @@ static enum kobox_package_result open_snapshot(void *context, const void *input,
     }
     if (!snapshot) return KOBOX_PACKAGE_NO_MEMORY;
 
-    long source_address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP,
-        item->capability.fd, 0, mapping_size, PACHA_PROT_READ, PACHA_MMAP_SHARED, 0);
-    if (source_address < (long)PH_PACKAGE_PAGE) {
-        package->native_error = source_address;
-        return KOBOX_PACKAGE_IO;
-    }
-    void *source = (void *)(uintptr_t)source_address;
-    long private_address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, 0, 0, mapping_size,
-        PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS, 0);
-    if (private_address < (long)PH_PACKAGE_PAGE) {
-        package->native_error = private_address;
-        unmap_or_fail(package, source, mapping_size);
-        return KOBOX_PACKAGE_IO;
-    }
-    snapshot->address = (void *)(uintptr_t)private_address;
+    /* 検証中に送信元が内容を変更できる。検証とロードは同じ私有コピーから行う。
+     * 2領域を一括で確保し、後半の確保失敗時にも読取り窓を残さない。 */
+    const unsigned rw = PACHA_VM_READ | PACHA_VM_WRITE;
+    struct pacha_mapping regions[] = {
+        {.address = UINT64_C(0x100000000), .bytes = mapping_size, .source = item->capability.fd,
+         .placement = PACHA_HINT, .protection = PACHA_VM_READ, .ceiling = PACHA_VM_READ},
+        {.address = UINT64_C(0x100000000), .bytes = mapping_size, .source = PACHA_NO_FD,
+         .placement = PACHA_HINT, .private_copy = 1, .protection = rw, .ceiling = rw},
+    };
+    struct pacha_list list = {(uintptr_t)regions, 2};
+    uint64_t mapped[2];
+    package->native_error = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, PACHA_LIBC_SELF,
+                                         &list, sizeof list, mapped, sizeof mapped);
+    if (package->native_error) return KOBOX_PACKAGE_IO;
+    snapshot->address = (void *)mapped[1];
     snapshot->mapping_size = mapping_size;
-    memcpy(snapshot->address, source, size);
-    unmap_or_fail(package, source, mapping_size);
-    package->native_error = pacha_syscall3(PACHA_VM_SYSCALL_MPROTECT,
-        (uintptr_t)snapshot->address, mapping_size, PACHA_PROT_READ);
+    memcpy(snapshot->address, (const void *)mapped[0], size);
+    unmap_or_fail(package, (void *)mapped[0], mapping_size);
+    struct pacha_protect protect = {{mapped[1], mapping_size}, PACHA_VM_READ, 0};
+    package->native_error = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_PROTECT, PACHA_LIBC_SELF,
+                                         &protect, sizeof protect, NULL, 0);
     if (package->native_error) {
         unmap_or_fail(package, snapshot->address, mapping_size);
         *snapshot = (struct ph_package_snapshot){0};
@@ -85,7 +88,7 @@ static int package_error(enum kobox_package_result result, long native_error) {
     case KOBOX_PACKAGE_OK: return 0;
     case KOBOX_PACKAGE_INVALID: return -EINVAL;
     case KOBOX_PACKAGE_NO_MEMORY: return -ENOMEM;
-    case KOBOX_PACKAGE_IO: return native_error == PACHA_SYSCALL_ERR_ALLOC ? -ENOMEM : -EIO;
+    case KOBOX_PACKAGE_IO: return native_error == PACHA_NO_MEMORY ? -ENOMEM : -EIO;
     case KOBOX_PACKAGE_IMMUTABILITY: return -EPERM;
     case KOBOX_PACKAGE_TOO_LARGE: return -EFBIG;
     case KOBOX_PACKAGE_MALFORMED: return -EBADMSG;

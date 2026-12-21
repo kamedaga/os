@@ -30,26 +30,30 @@ static bool dma_permitted(uint64_t rights, uint64_t direction)
            (!(direction & PACHA_FROM_DEVICE) || (rights & R_WRITE));
 }
 
-static int acquire_sources(struct sys_context *c, struct device *d, uint64_t *alignment)
+static int acquire_sources(struct sys_context *c, struct device *d, uint64_t *alignment,
+                           struct pacha_dma_source *sources)
 {
     struct pacha_dma a = c->in.dma;
     if (!a.sources.count || a.direction < PACHA_TO_DEVICE || a.direction > PACHA_BIDIRECTIONAL)
         return INVALID;
-    int error = sys_list(c, a.sources, c->sources, sizeof c->sources[0]);
+    int error = sys_list(c, a.sources, sources, sizeof sources[0]);
     if (error)
         return error;
     struct dma_mapping *map = &d->mapping;
     map->direction = (enum pacha_direction)a.direction;
     for (unsigned i = 0; i < a.sources.count; ++i) {
-        const struct capability *cap = sys_cap(c, c->sources[i]);
+        const struct pacha_dma_source *source = &sources[i];
+        const struct capability *cap = sys_cap(c, source->fd);
         if (!cap || cap->object->type != OBJ_MEMORY)
             return BAD_FD;
         if (!dma_permitted(cap->rights, a.direction))
             return DENIED;
         struct shared_memory *m = (struct shared_memory *)cap->object;
-        if (m->pool != c->runtime->vm || !m->size || m->size % PAGE_SIZE)
+        uint64_t bytes = (uint64_t)source->pages * PAGE_SIZE;
+        if (m->pool != c->runtime->vm || source->offset % PAGE_SIZE ||
+            !dma_fits(source->offset, bytes, m->size))
             return INVALID;
-        if (!dma_fits(d->range.bytes, m->size, DMA_BATCH_BYTES))
+        if (!dma_fits(d->range.bytes, bytes, DMA_BATCH_BYTES))
             return LIMIT;
         if (m->dma_alignment) {
             if (d->range.bytes % m->dma_alignment)
@@ -62,7 +66,7 @@ static int acquire_sources(struct sys_context *c, struct device *d, uint64_t *al
         if (error)
             return error;
         map->memory[map->sources++] = m;
-        d->range.bytes += m->size;
+        d->range.bytes += bytes;
     }
     return OK;
 }
@@ -82,7 +86,7 @@ static void release_sources(struct device *d)
         sys_put(d->runtime, &map->memory[--map->sources]->object);
 }
 
-static int pin_sources(struct device *d)
+static int pin_sources(struct device *d, const struct pacha_dma_source *sources)
 {
     struct dma_mapping *map = &d->mapping;
     bool write = map->direction & PACHA_FROM_DEVICE;
@@ -94,12 +98,13 @@ static int pin_sources(struct device *d)
     map->pins = pins;
     for (unsigned i = 0; i < map->sources; ++i) {
         struct shared_memory *m = map->memory[i];
-        struct memory_record *r = m->records;
-        for (uint64_t off = 0; off < m->size; off += PAGE_SIZE, r = r->next) {
+        uint64_t off = sources[i].offset;
+        struct memory_record *r = memory_find(m, off);
+        for (uint32_t j = 0; j < sources[i].pages; ++j, off += PAGE_SIZE, r = r->next) {
             /* pagerへの要求やページ生成はCPU側に任せる。穴のある列を詰めて公開しない。 */
             if (!r || r->offset != off)
                 return AGAIN;
-            if (r->lent || (write && r->writeback))
+            if (r->lent || r->page->shares || (write && r->writeback))
                 return BUSY;
             error = page_pin_dma(r->page, write, &map->pins[map->count]);
             if (error)
@@ -109,17 +114,24 @@ static int pin_sources(struct device *d)
     }
     /* 以後は失敗しない。書込み可能な期間はwritebackを禁止し、解除後も変更を残す。 */
     if (write)
-        for (unsigned i = 0; i < map->sources; ++i)
-            for (struct memory_record *r = map->memory[i]->records; r; r = r->next)
+        for (unsigned i = 0; i < map->sources; ++i) {
+            struct memory_record *r = memory_find(map->memory[i], sources[i].offset);
+            for (uint32_t j = 0; j < sources[i].pages; ++j, r = r->next)
                 r->dirty = true;
+        }
     return OK;
 }
 
-static int insert_mapping(struct device *d, uint64_t alignment)
+static int insert_mapping(struct sys_context *c, struct device *d, uint64_t alignment,
+                          const struct pacha_dma_source *sources)
 {
     struct dma_domain *domain = &d->slot->pool->domain;
     struct device **link = &domain->maps;
-    uint64_t base = DMA_BASE;
+    uint64_t fixed = c->in.dma.iova;
+    uint64_t base = fixed ? fixed : DMA_BASE;
+    if (base < DMA_BASE || base % alignment ||
+        (fixed && !dma_fits(base, d->range.bytes, DMA_BASE + domain->limit)))
+        return INVALID;
     /* 未完了の撤去も列に残す。装置が旧変換を使える間は同じIOVAを割り当てない。 */
     for (;;) {
         uint64_t end = *link ? (*link)->range.address : DMA_BASE + domain->limit;
@@ -127,11 +139,15 @@ static int insert_mapping(struct device *d, uint64_t alignment)
             break;
         if (!*link)
             return NO_MEMORY;
-        base = (*link)->range.address + (*link)->range.bytes;
-        base = (base + alignment - 1) & ~(alignment - 1);
+        uint64_t after = (*link)->range.address + (*link)->range.bytes;
+        /* 指定済みのIOVAは装置の記述子に載る。別の空き領域には移せない。 */
+        if (fixed && after > fixed)
+            return BUSY;
+        if (!fixed)
+            base = (after + alignment - 1) & ~(alignment - 1);
         link = &(*link)->mapping.next;
     }
-    int error = pin_sources(d);
+    int error = pin_sources(d, sources);
     if (error)
         return error;
     d->range.address = base;
@@ -160,12 +176,14 @@ int dma_attach(struct sys_context *c, struct device *d)
         s->pool = d;
         return OK;
     }
-    if (s->pool->domain.state != DMA_OFF)
+    struct dma_domain *domain = &s->pool->domain;
+    if ((domain->state != DMA_OFF && domain->state != DMA_ON) || domain->update_id)
         return BUSY;
     uint64_t alignment = PAGE_SIZE;
-    int error = acquire_sources(c, d, &alignment);
+    struct pacha_dma_source sources[PACHA_BATCH];
+    int error = acquire_sources(c, d, &alignment, sources);
     if (!error)
-        error = insert_mapping(d, alignment);
+        error = insert_mapping(c, d, alignment, sources);
     if (error)
         release_sources(d);
     return error;
@@ -225,6 +243,45 @@ static int switch_domain(struct device_slot *s, bool enable)
     return s->dma->master(s, enable);
 }
 
+/* 稼働中は他のIOVAへのDMAが進んでいる。追加はenableで一括公開し、
+ * 撤去は当該範囲の無効化と排出を確認するまでpinとIOVAを保持する。 */
+static int update_live(struct device_slot *s, struct device *remove)
+{
+    struct dma_domain *d = &s->pool->domain;
+    if (d->update_id && d->removing != remove)
+        return BUSY;
+    if (!d->update_id) {
+        if (!remove) {
+            struct device *m = d->maps;
+            while (m && m->mapping.published)
+                m = m->mapping.next;
+            if (!m)
+                return OK;
+        }
+        /* 後続の強制停止には更新より新しい番号が必要。 */
+        int error = dma_reserve(&s->pool->runtime->devices->operation, d);
+        if (error)
+            return error;
+        d->update_id = d->start_id;
+        d->removing = remove;
+    }
+    uint64_t done = 0;
+    int error = s->dma->switch_table(s, d, d->update_id, &done);
+    if (error && error != AGAIN) {
+        d->state = DMA_HELD;
+        request_retry(s);
+        return error;
+    }
+    if (error || !dma_confirmed(d->update_id, done))
+        return AGAIN;
+    if (!remove)
+        for (struct device *m = d->maps; m; m = m->mapping.next)
+            m->mapping.published = true;
+    d->update_id = 0;
+    d->removing = NULL;
+    return OK;
+}
+
 static int stop_domain(struct device_slot *s)
 {
     if (!s->pool || s->pool->domain.state == DMA_OFF)
@@ -237,6 +294,8 @@ static int stop_domain(struct device_slot *s)
     int error = switch_domain(s, false);
     if (!error) {
         d->state = DMA_OFF;
+        d->update_id = 0;
+        d->removing = NULL;
         /* 停止待ちの間に最後のFDが閉じた写像を、次の開始まで残さない。 */
         rt->collect = true;
         return OK;
@@ -263,7 +322,7 @@ int dma_enable(struct device_slot *s, bool enable)
         return INVALID;
     struct dma_domain *d = &s->pool->domain;
     if (d->state == DMA_ON)
-        return OK;
+        return update_live(s, NULL);
     if (d->state == DMA_STOPPING)
         return BUSY;
     if (d->state == DMA_OFF) {
@@ -275,6 +334,8 @@ int dma_enable(struct device_slot *s, bool enable)
     int error = switch_domain(s, true);
     if (!error) {
         d->state = DMA_ON;
+        for (struct device *m = d->maps; m; m = m->mapping.next)
+            m->mapping.published = true;
     } else if (error != AGAIN) {
         /* 開始の続行は呼出元に限る。失敗したらカーネルが遮断を引き継ぐ。 */
         d->state = DMA_HELD;
@@ -290,7 +351,15 @@ int dma_detach(struct device *d, bool last)
     /* 生存リストの走査中に失敗した停止を再発行し続けない。次の確認はdma_serviceが行う。 */
     if (last && (domain->state == DMA_STOPPING || domain->state == DMA_HELD))
         return BUSY;
-    int error = stop_domain(s);
+    int error;
+    if (domain->state == DMA_ON && d->kind == DEVICE_MAP && !last) {
+        if (domain->update_id && domain->removing != d)
+            return BUSY;
+        error = d->mapping.published ? update_live(s, d) : OK;
+    } else {
+        /* 最後の参照が消えた場合は再試行する所有者がいないため遮断を引き継ぐ。 */
+        error = stop_domain(s);
+    }
     if (error)
         return error;
     if (d->kind == DEVICE_POOL) {

@@ -66,8 +66,7 @@ static int make_blob(const void *bytes, size_t size, struct ph_bootstrap_item *i
         return error;
     }
     *item = (struct ph_bootstrap_item){.size = size,
-        .capability = {.fd = (uint64_t)fd, .rights = PH_BOOTSTRAP_BLOB_RIGHTS,
-            .flags = PACHA_FD_FLAG_CLOEXEC}};
+        .capability = {.fd = (uint64_t)fd, .rights = PH_BOOTSTRAP_BLOB_RIGHTS}};
     return 0;
 }
 
@@ -267,11 +266,10 @@ int usbd_package_bind(struct usbd_package *package, uint64_t generation) {
         return error;
     package->items[package->artifact_count + 2] = (struct ph_bootstrap_item){
         .capability = {.fd = (uint64_t)package->device_fd,
-            .rights = package_native_rights(package), .flags = PACHA_FD_FLAG_CLOEXEC}};
+            .rights = package_native_rights(package)}};
     if (package->i2c_fd)
         package->items[package->artifact_count + 3] = (struct ph_bootstrap_item){
-            .capability = {.fd = (uint64_t)package->i2c_fd, .rights = PH_DEVICE_FUNCTION_RIGHTS,
-                .flags = PACHA_FD_FLAG_CLOEXEC}};
+            .capability = {.fd = (uint64_t)package->i2c_fd, .rights = PH_DEVICE_FUNCTION_RIGHTS}};
     return 0;
 }
 

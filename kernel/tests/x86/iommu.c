@@ -45,9 +45,9 @@ uint32_t config_read(struct pci_function *p, unsigned at, unsigned width)
 
 static bool ready(const struct iommu *unit) { return unit && running; }
 
-static void publish(struct pci_function *p, uint64_t address, uint32_t value)
+static void publish(struct pci_function *p, uint64_t address, uint32_t value, bool live)
 {
-    assert(p->blocked && !pending);
+    assert(p->blocked != live && !pending);
     assert(!*(uint32_t *)(p->iommu->direct + p->iommu->completion));
     token = value;
     root = address;
@@ -94,6 +94,25 @@ static void check_pages(const struct dma_ops *ops)
     word = token;
     assert(change(0, &domain, 1) == OK);
     assert(ops->master(&functions[0].slot, true) == OK && functions[0].dma_on);
+    /* 既存の境界を跨ぐ写像は追加・撤去の途中も維持する。 */
+    d.mapping.published = true;
+    struct device extra = {
+        .range = {DMA_BASE, PAGE_SIZE},
+        .mapping = {.count = 1, .pins = pins, .direction = PACHA_FROM_DEVICE},
+    };
+    d.mapping.next = &extra;
+    domain.state = DMA_ON;
+    for (unsigned i = 0; i < 2; ++i) {
+        domain.removing = i ? &extra : NULL;
+        assert(change(0, &domain, 10 + i) == AGAIN);
+        assert(functions[0].dma_on && !functions[0].blocked);
+        assert(tables[2][0] == (i ? 0 : (flags | ram.physical)));
+        assert(tables[2][511] == (flags | ram.physical));
+        assert(tables[3][0] == (flags | (ram.physical + 2 * PAGE_SIZE)));
+        head = tail;
+        word = token;
+        assert(change(0, &domain, 10 + i) == OK);
+    }
     assert(change(0, NULL, 2) == AGAIN && !root && functions[0].blocked);
     /* 別装置が先に完了を観測しても、元の装置に対応する番号だけを残す。 */
     head = tail;

@@ -11,6 +11,7 @@ uint64_t fd_allowed(uint16_t type)
     const uint64_t common = R_DUP | R_TRANSFER | R_FLAGS | R_INSPECT | R_WAIT;
     switch (type) {
     case OBJ_FACTORY: return common | R_USE | R_DELEGATE | R_REVOKE;
+    case OBJ_JOB:     return common | R_USE | R_DELEGATE | R_CONTROL;
     case OBJ_TASK:    return common | R_CONTROL | R_SPAWN | R_MAP | R_EXEC | R_SIGNAL;
     case OBJ_THREAD:  return common | R_CONTROL | R_CONTEXT | R_SCHEDULE | R_START | R_SIGNAL;
     case OBJ_MEMORY:  return common | R_READ | R_WRITE | R_MAP_EXEC | R_PAGER | R_SHARE | R_RESIZE | R_DISCARD | R_DMA;
@@ -20,7 +21,7 @@ uint64_t fd_allowed(uint16_t type)
     case OBJ_PIPE_WRITE: return common | R_WRITE;
     case OBJ_EVENT: return common | R_READ | R_WRITE;
     case OBJ_TIMER: return common | R_READ | R_CONFIG;
-    case OBJ_SUBSCRIPTION: return R_WAIT | R_CANCEL | R_INSPECT | R_FLAGS | R_DUP;
+    case OBJ_SUBSCRIPTION: return R_CONTROL | R_WAIT | R_CANCEL | R_INSPECT | R_FLAGS | R_DUP;
     case OBJ_DEVICE: return common | R_CONFIG | R_CLAIM | R_DMA | R_MAP | R_IRQ | R_READ | R_WRITE;
     case OBJ_LOG: return common | R_READ | R_WRITE;
     case OBJ_POWER: return common | R_CONTROL;
@@ -43,7 +44,7 @@ int cap_create(struct object *o, uint64_t rights, struct capability *out)
     int error = object_get(o);
     if (error)
         return error;
-    if (rights & (R_USE | R_DELEGATE))
+    if (o->type == OBJ_FACTORY && (rights & (R_USE | R_DELEGATE)))
         error = factory_use((struct factory *)o);
     if (rights & R_START)
         error = thread_add_start((struct thread *)o);
@@ -54,6 +55,8 @@ int cap_create(struct object *o, uint64_t rights, struct capability *out)
     /* 各ハンドルには取得済みの参照があるため、ハンドル数が先にあふれることはない。 */
     if (o->type == OBJ_TASK)
         ++((struct task *)o)->handles;
+    if (o->type == OBJ_SUBSCRIPTION)
+        subscription_handle(o, true);
     *out = (struct capability){ o, rights };
     return OK;
 }
@@ -71,7 +74,9 @@ struct object *cap_drop(struct capability *cap)
         object_put(o);
         return NULL;
     }
-    if (cap->rights & (R_USE | R_DELEGATE))
+    if (o->type == OBJ_SUBSCRIPTION)
+        subscription_handle(o, false);
+    if (o->type == OBJ_FACTORY && (cap->rights & (R_USE | R_DELEGATE)))
         factory_unuse((struct factory *)o);
     if (cap->rights & R_START)
         thread_drop_start((struct thread *)o);
@@ -119,7 +124,7 @@ int fd_grow(struct fd_table *t, struct factory *owner, struct fd_entry *slots,
 
 int fd_destroy(struct fd_table *t, struct factory **last)
 {
-    if (t->subscriptions)
+    if (t->subscriptions || t->watch_count)
         return BUSY;
     for (uint32_t i = 0; i < t->count; ++i)
         if (t->slots[i].cap.object || t->slots[i].flags == RESERVED)
@@ -155,6 +160,8 @@ int fd_find(const struct fd_table *t, uint32_t minimum, uint32_t *number)
 static void invalidate(struct fd_table *t, uint32_t n)
 {
     /* 世代更新と取消を表の同じ排他区間で行い、古い通知が途中で完了権を取るのを防ぐ。 */
+    if (t->watch_count)
+        watch_invalidate(t, n);
     for (struct subscription *s = t->subscriptions; s; s = s->next) {
         if (!s->waiter)
             continue;

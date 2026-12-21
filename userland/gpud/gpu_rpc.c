@@ -32,15 +32,6 @@ static int rpc_failed(struct gpud_gpu_rpc *rpc, int error, unsigned int line) {
 }
 #define RPC_FAIL(rpc, error) rpc_failed((rpc), (error), __LINE__)
 
-static int now_ms(uint64_t *now) {
-    uint64_t time[2];
-    long result = pacha_syscall2(PACHA_RUNTIME_SYSCALL_CLOCK_GETTIME, 1, (uintptr_t)time);
-    if (result)
-        return result == PACHA_SYSCALL_ERR_NOT_READY ? -EAGAIN : -EIO;
-    *now = time[0] * 1000 + time[1] / 1000000;
-    return 0;
-}
-
 static int is_event_notification(
     const struct gpud_gpu_rpc *rpc, const struct ph_ipc_packet *packet) {
     return packet->operation == PH_GPU_QUEUE_NOTIFY &&
@@ -51,13 +42,13 @@ static int is_event_notification(
 
 static int receive_until(struct gpud_gpu_rpc *rpc, uint64_t deadline) {
     uint64_t now;
-    int error = now_ms(&now);
+    int error = ph_ipc_now(&now);
     if (error)
         return error;
     if (now >= deadline)
         return -ETIMEDOUT;
     return ph_ipc_receive_wait(rpc->ipc, rpc->ipc->generation,
-        &rpc->incoming, deadline - now);
+        &rpc->incoming, deadline);
 }
 
 static int wait_wake(struct gpud_gpu_rpc *rpc, uint64_t notification, uint64_t deadline) {
@@ -174,7 +165,7 @@ int gpud_gpu_rpc_next_event(struct gpud_gpu_rpc *rpc,
 }
 
 static int take_attachment(struct gpud_gpu_rpc *rpc, uint32_t operation,
-    uint64_t correlation, uint64_t exchange_id, struct pacha_ipc_fd *fd) {
+    uint64_t correlation, uint64_t exchange_id, struct ph_ipc_fd *fd) {
     if (!rpc || !fd || !correlation || !exchange_id)
         return -EINVAL;
     struct ph_ipc_packet *packet = &rpc->attachment;
@@ -192,13 +183,13 @@ static int take_attachment(struct gpud_gpu_rpc *rpc, uint32_t operation,
 }
 
 int gpud_gpu_rpc_take_mapping(struct gpud_gpu_rpc *rpc,
-    uint64_t correlation, uint64_t exchange_id, struct pacha_ipc_fd *fd) {
+    uint64_t correlation, uint64_t exchange_id, struct ph_ipc_fd *fd) {
     return take_attachment(rpc, PH_GPU_MAPPING_ATTACHMENT,
         correlation, exchange_id, fd);
 }
 
 int gpud_gpu_rpc_take_dma_buf(struct gpud_gpu_rpc *rpc,
-    uint64_t correlation, uint64_t exchange_id, struct pacha_ipc_fd *fd) {
+    uint64_t correlation, uint64_t exchange_id, struct ph_ipc_fd *fd) {
     return take_attachment(rpc, PH_GPU_DMA_BUF_ATTACHMENT,
         correlation, exchange_id, fd);
 }
@@ -221,10 +212,10 @@ static int scalar_request(struct gpud_gpu_rpc *rpc, uint64_t operation,
     if (error)
         goto failed;
     uint64_t deadline;
-    error = now_ms(&deadline);
+    error = ph_ipc_now(&deadline);
     if (error)
         goto failed;
-    deadline += 5000;
+    deadline += UINT64_C(5000000000);
     for (;;) {
         error = receive_until(rpc, deadline);
         if (!error) {
@@ -298,12 +289,12 @@ int gpud_gpu_rpc_call(struct gpud_gpu_rpc *rpc, unsigned int queue,
         return -EMSGSIZE;
     const uint64_t profile_start = rpc_stamp();
     uint64_t deadline;
-    int error = now_ms(&deadline);
+    int error = ph_ipc_now(&deadline);
     if (error)
         return error;
     /* GET_CAPS may wait up to 5*HZ in virtio-gpu. Execution must leave room
      * for the Linux completion and the adapter's private-buffer copy-out. */
-    deadline += control ? 5000 : 15000;
+    deadline += control ? UINT64_C(5000000000) : UINT64_C(15000000000);
     uint64_t generation = rpc->ipc->generation;
     kb2_vq_t *lane = &rpc->channel->lanes[queue];
     if (request != rpc->mapping + request_offset)

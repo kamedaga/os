@@ -9,7 +9,7 @@ mkdir -p "$log_dir" .artifacts/tmp
 
 # --console-shell syncs the entire ext4 image on entry AND exit.  Select
 # the profile once for both boots; no host sync may intervene before fsck.
-profile=.artifacts/seed0root_boot_profile.txt
+profile=.artifacts/boot_profile.txt
 profile_backup=$(mktemp .artifacts/tmp/apk-shell-profile.XXXXXX)
 if [[ -f $profile ]]; then
   cp "$profile" "$profile_backup"
@@ -22,7 +22,7 @@ restore_profile() {
   [[ -z $recovery_image ]] || rm -f "$recovery_image"
   # Restore host artifacts only.  Preserve the tested disk (also on failure);
   # the next explicit rootfs sync restores its normal boot profile.
-  .artifacts/bin/pacgo build userland seed0root_boot_profile --no-rootfs || status=1
+  .artifacts/bin/pacgo build userland boot_profile --no-rootfs || status=1
   exit "$status"
 }
 trap restore_profile EXIT
@@ -34,7 +34,7 @@ if [[ ${SKIP_SYNC:-0} != 1 ]]; then
   .artifacts/bin/pacgo sync bootfs --force
 else
   # As with --console-shell, even SKIP_SYNC must activate the shell profile.
-  .artifacts/bin/pacgo build userland seed0root_boot_profile
+  .artifacts/bin/pacgo build userland boot_profile
 fi
 
 .artifacts/bin/pacgo qemu-test \

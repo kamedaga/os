@@ -5,7 +5,7 @@
 #include "gpud_gpu_query_unit.c"
 #undef main
 #undef ph_ipc_send
-int ph_ipc_send(struct ph_ipc *,struct ph_ipc_packet *);
+int ph_ipc_send(struct ph_ipc *,const struct ph_ipc_packet *);
 #include "../userland/gpud/gpu_rpc.c"
 static struct ph_lifecycle_service rpc_service;
 static unsigned corrupt_reply;
@@ -27,13 +27,14 @@ static void event_backend_ready(struct ph_ipc *ipc) {
  assert(q->event_active);
  event_backend_step(ipc);
 }
-int ph_ipc_send(struct ph_ipc *ipc,struct ph_ipc_packet *packet) {
+int ph_ipc_send(struct ph_ipc *ipc,const struct ph_ipc_packet *packet) {
  if(!event_mode)return fixture_ipc_send(ipc,packet);
  assert(packet->operation==PH_GPU_QUEUE_NOTIFY && packet->generation==9);
  if(!(packet->value&1)) {
   assert(wake_write<64);wake_fifo[wake_write++]=*packet;
  } else if(packet->value==1) {
-  int result=rpc_service.prepare(rpc_service.context,packet);
+  struct ph_ipc_packet message = *packet;
+  int result=rpc_service.prepare(rpc_service.context,&message);
   if(result==0) {
    assert(immediate_reposts);--immediate_reposts;
    event_backend_step(ipc);
@@ -70,6 +71,7 @@ int ph_ipc_packet_release(struct ph_ipc_packet *packet) {
 int ph_ipc_receive(struct ph_ipc *ipc,uint64_t gen,struct ph_ipc_packet *packet) {
  assert(ipc->generation==gen);if(event_mode)return event_receive(ipc,packet);return -EAGAIN;
 }
+int ph_ipc_now(uint64_t *ns) { *ns = 1000000000; return 0; }
 int ph_ipc_receive_wait(struct ph_ipc *ipc,uint64_t gen,struct ph_ipc_packet *packet,uint64_t timeout) {
  if(event_mode) {assert(ipc->generation==gen && timeout);return event_receive(ipc,packet);}
  assert(ipc->generation==gen && timeout && sent.operation==PH_GPU_QUEUE_NOTIFY && sent.value==3);
@@ -120,7 +122,7 @@ static void rpc_roundtrip(unsigned corruption) {
  assert(!ph_gpu_queue_init_profile(&queue,&sessions,7,27,KB2_GPU_PROFILE_I915,
   &kb2_vq_x86_64_atomics,&rpc_service));
  struct ph_ipc_packet bind={.operation=PH_GPU_QUEUE_BIND,.generation=9,.value=27,.fd_count=1,
-  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS,.flags=PACHA_FD_FLAG_CLOEXEC}}};
+  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS}}};
  assert(rpc_service.prepare(rpc_service.context,&bind)==PH_LIFECYCLE_SERVICE_IDLE);
  struct gpud_gpu_rpc rpc={.ipc=&ipc,.channel=&frontend,.mapping=queue_vmo};
  corrupt_reply=corruption;cpu_sync_error=0;
@@ -161,7 +163,7 @@ static void sync_file_rpc_roundtrip(unsigned op,unsigned corruption) {
  assert(!ph_gpu_queue_init_profile(&queue,&sessions,7,27,KB2_GPU_PROFILE_I915,
   &kb2_vq_x86_64_atomics,&rpc_service));
  struct ph_ipc_packet bind={.operation=PH_GPU_QUEUE_BIND,.generation=9,.value=27,.fd_count=1,
-  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS,.flags=PACHA_FD_FLAG_CLOEXEC}}};
+  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS}}};
  assert(rpc_service.prepare(rpc_service.context,&bind)==PH_LIFECYCLE_SERVICE_IDLE);
  struct gpud_gpu_rpc rpc={.ipc=&ipc,.channel=&frontend,.mapping=queue_vmo};
  corrupt_reply=corruption;sync_file_status=0;
@@ -232,7 +234,7 @@ static void event_rpc_ordering(unsigned order) {
  assert(!ph_gpu_sessions_init(&sessions,9,2));
  assert(!ph_gpu_queue_init_profile(&queue,&sessions,7,27,KB2_GPU_PROFILE_I915,&kb2_vq_x86_64_atomics,&rpc_service));
  struct ph_ipc_packet bind={.operation=PH_GPU_QUEUE_BIND,.generation=9,.value=27,.fd_count=1,
-  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS,.flags=PACHA_FD_FLAG_CLOEXEC}}};
+  .fds={{.fd=16,.rights=PH_GPU_QUERY_RIGHTS}}};
  assert(rpc_service.prepare(rpc_service.context,&bind)==PH_LIFECYCLE_SERVICE_IDLE);
  assert(!ph_gpu_session_open_begin(&sessions,9,7,KB2_GPU_NODE_PRIMARY,&event_session));
  assert(!ph_gpu_session_open_finish(&sessions,9,7,event_session,1,KB2_GPU_STATUS_OK));
@@ -314,7 +316,7 @@ static void wait_wake_notification_matrix(void) {
   wake_read=wake_write=0;command_pending=(struct ph_ipc_packet){0};event_mode=1;
   wake_fifo[wake_write++]=(struct ph_ipc_packet){.operation=PH_GPU_QUEUE_NOTIFY,.generation=9,.value=id};
   if(id==2)wake_fifo[wake_write++]=(struct ph_ipc_packet){.operation=PH_GPU_QUEUE_NOTIFY,.generation=9,.value=8};
-  int result=wait_wake(&rpc,8,2000);
+  int result=wait_wake(&rpc,8,UINT64_C(2000000000));
   if(id==2 || id==8)assert(!result && !rpc.error);
   else assert(result==-EPROTO && rpc.error==-EPROTO && rpc.failure_line);
   assert(rpc.event_notification==(id==2));

@@ -52,7 +52,9 @@ cp -Rs "$upstream/arch/generic/bits/." "$sysroot/usr/include/bits/"
 cp -Rs --remove-destination "$upstream/arch/pachaos/bits/." "$sysroot/usr/include/bits/"
 cp --remove-destination "$obj_dir/include/bits/alltypes.h" "$sysroot/usr/include/bits/alltypes.h"
 cp --remove-destination "$obj_dir/include/bits/syscall.h" "$sysroot/usr/include/bits/syscall.h"
-ln -s "$repo_root/musl/pachaos/include/pachaos/abi.h" "$sysroot/usr/include/pachaos/abi.h"
+cp -Rs "$repo_root/abi/include/pacha" "$sysroot/usr/include/"
+ln -s "$repo_root/musl/pachaos/include/pachaos/start.h" "$sysroot/usr/include/pachaos/start.h"
+ln -s "$repo_root/musl/pachaos/include/pachaos/files.h" "$sysroot/usr/include/pachaos/files.h"
 
 common_cflags=(
   -target "$target"
@@ -68,10 +70,6 @@ common_cflags=(
   -D__pachaos__
   -D_XOPEN_SOURCE=700
   -I "$repo_root/musl/pachaos/syscall"
-  -I "$repo_root/userland/filed/include"
-  -I "$repo_root/userland/libipc/include"
-  -I "$repo_root/kobox2/protocol/include"
-  -I "$repo_root/kobox2/protocol/generated/include"
   -I "$upstream/arch/pachaos"
   -I "$upstream/arch/generic"
   -I "$obj_dir/src/internal"
@@ -106,6 +104,7 @@ libc_sources=(
   "$upstream/src/unistd/read.c"
   "$upstream/src/unistd/write.c"
   "$upstream/src/unistd/close.c"
+  "$upstream/src/unistd/dup.c"
   "$upstream/src/unistd/access.c"
   "$upstream/src/unistd/getcwd.c"
   "$upstream/src/unistd/readlink.c"
@@ -136,6 +135,7 @@ libc_sources=(
   "$upstream/src/mman/madvise.c"
   "$upstream/src/mman/mremap.c"
   "$upstream/src/misc/syscall.c"
+  "$upstream/src/misc/getauxval.c"
   "$upstream/src/malloc/lite_malloc.c"
   "$upstream/src/malloc/mallocng/malloc.c"
   "$upstream/src/malloc/mallocng/free.c"
@@ -350,10 +350,7 @@ libc_sources=(
   "$upstream/src/temp/mkstemp.c"
   "$upstream/src/setjmp/x86_64/setjmp.s"
   "$upstream/src/setjmp/x86_64/longjmp.s"
-  "$repo_root/musl/pachaos/syscall/native.c"
-  "$repo_root/kobox2/protocol/src/filesystem.c"
-  "$repo_root/userland/filed/src/exec_payload.c"
-  "$repo_root/musl/pachaos/syscall/thread_area.c"
+  "$repo_root/musl/pachaos/syscall/core.c"
 )
 
 object_path_for() {

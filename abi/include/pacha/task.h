@@ -11,7 +11,12 @@ struct pacha_reason { int32_t reason; uint32_t reserved; };
 struct pacha_task_info { uint32_t state; int32_t result; uint64_t user_ns, kernel_ns; };
 struct pacha_ids { uint64_t task, thread; };
 struct pacha_initial_fd { int32_t source; uint32_t dest; uint64_t rights; };
-struct pacha_new_task { struct pacha_create create; struct pacha_list initial; };
+struct pacha_new_task {
+    struct pacha_create create;
+    int32_t job; /* −1 は呼出元の所属を継承する。 */
+    uint32_t reserved;
+    struct pacha_list initial;
+};
 struct pacha_context {
     uint64_t rip, rsp, rflags, fs, gs, rax, rbx, rcx, rdx, rdi, rsi, rbp;
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;

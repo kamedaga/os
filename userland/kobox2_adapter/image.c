@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "host.h"
+#include "image_native.h"
+#include "runtime_native.h"
+#include <errno.h>
 #include "arena_prefault.h"
 #include "memory/resident_policy.h"
 #include "boot.h"
@@ -28,13 +31,7 @@ static bool contains_range(size_t total, size_t offset, size_t length) {
 }
 
 static struct ph_window reserve_window_mapping(void *requested, size_t size) {
-    uint64_t flags = PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS | PACHA_MMAP_NORESERVE;
-
-    if (requested) {
-        flags |= PACHA_MMAP_FIXED_NOREPLACE;
-    }
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, 0, (uintptr_t)requested,
-        size, 0, flags, 0);
+    long address = ph_window_reserve((uintptr_t)requested, size);
     if (address < (long)PH_PAGE_SIZE ||
         (requested != NULL && (uintptr_t)address != (uintptr_t)requested)) {
         ph_number("reserve requested", (uintptr_t)requested);
@@ -98,9 +95,7 @@ static int memory_map(void *opaque, size_t offset, void *backing,
     PH_OK(ph_notifications_save(&previous_mask));
     ph_lock(&window->lock);
     uintptr_t requested = (uintptr_t)window->base + offset;
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, image->ram_fd, requested,
-        size, protection, PACHA_MMAP_SHARED | PACHA_MMAP_FIXED, backing_offset);
-
+    long address = ph_map_ram(image->ram_fd, requested, backing_offset, size, protection);
     if ((uintptr_t)address != requested) {
         ph_boot_log_map_failure((uintptr_t)window->base, offset,
             backing_offset, size, protection, (uintptr_t)address);
@@ -126,7 +121,7 @@ static int memory_map_pages(void *opaque, size_t offset, void *backing,
     uint64_t previous_mask;
     size_t size;
 
-    if (!window || !image || image->ram_fd < 16 || !page_indices ||
+    if (!window || !image || image->ram_fd < 0 || !page_indices ||
         !mapped_out || !page_count ||
         page_count > KOBOX_LINUX_MEMORY_SCATTER_PAGES ||
         page_count > SIZE_MAX / PH_PAGE_SIZE ||
@@ -144,30 +139,11 @@ static int memory_map_pages(void *opaque, size_t offset, void *backing,
     PH_OK(ph_notifications_save(&previous_mask));
     ph_lock(&window->lock);
     uintptr_t requested = (uintptr_t)window->base + offset;
-    uint64_t rights = PACHA_FD_RIGHT_CLOSE;
-    if (protection & KOBOX_IMAGE_READ) rights |= PACHA_FD_RIGHT_MAP_READ;
-    if (protection & KOBOX_IMAGE_WRITE) rights |= PACHA_FD_RIGHT_MAP_WRITE;
-    long view_fd = pacha_syscall5(PACHA_FD_SYSCALL_VMO_CREATE_PAGE_VIEW,
-        image->ram_fd, (uintptr_t)page_indices, page_count, rights,
-        PACHA_FD_FLAG_CLOEXEC);
-    if (view_fd < 16 || view_fd >= PACHA_THREAD_SELF_FD) {
+    int error = ph_map_pages(image->ram_fd, requested, page_indices, page_count, protection);
+    if (error) {
         ph_boot_log_scatter_failure((uintptr_t)window->base, offset,
-            page_indices[0], page_count, protection, 1, (uintptr_t)view_fd);
-        ph_fail(__FILE__, __LINE__, view_fd);
-    }
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, view_fd, requested,
-        size, protection, PACHA_MMAP_SHARED | PACHA_MMAP_FIXED, 0);
-    if ((uintptr_t)address != requested) {
-        (void)pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, view_fd);
-        ph_boot_log_scatter_failure((uintptr_t)window->base, offset,
-            page_indices[0], page_count, protection, 2, (uintptr_t)address);
-        ph_fail(__FILE__, __LINE__, address);
-    }
-    long closed = pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, view_fd);
-    if (closed != 0) {
-        ph_boot_log_scatter_failure((uintptr_t)window->base, offset,
-            page_indices[0], page_count, protection, 3, (uintptr_t)closed);
-        ph_fail(__FILE__, __LINE__, closed);
+            page_indices[0], page_count, protection, 2, error);
+        ph_fail(__FILE__, __LINE__, error);
     }
     record_mapping(window, offset, size, protection);
     ph_unlock(&window->lock);
@@ -188,10 +164,7 @@ static int memory_reset(void *opaque, size_t offset, size_t size) {
     PH_OK(ph_notifications_save(&previous_mask));
     ph_lock(&window->lock);
     uintptr_t requested = (uintptr_t)window->base + offset;
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, 0, requested, size, 0,
-        PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS | PACHA_MMAP_FIXED |
-            PACHA_MMAP_NORESERVE, 0);
-
+    long address = ph_window_reset(requested, size);
     if ((uintptr_t)address != requested) {
         ph_fail(__FILE__, __LINE__, address);
     }
@@ -226,8 +199,7 @@ static int memory_protect(void *opaque, size_t offset, size_t size, unsigned pro
         if ((window->pages[first_page] & PH_PROTECTION_MASK) != protection) {
             size_t region_offset = first_page * PH_PAGE_SIZE;
             size_t region_size = (next_boundary - first_page) * PH_PAGE_SIZE;
-            long result = pacha_syscall3(PACHA_VM_SYSCALL_MPROTECT,
-                (uintptr_t)window->base + region_offset, region_size, protection);
+            long result = ph_set_access((uintptr_t)window->base + region_offset, region_size, protection);
 
             if (result != 0) {
                 ph_number("protect base", (uintptr_t)window->base);
@@ -247,7 +219,7 @@ static int memory_protect(void *opaque, size_t offset, size_t size, unsigned pro
 
 static int memory_set_cache(void *backing, size_t offset, size_t size, unsigned int cache) {
     struct ph_image *image = backing;
-    if (image == NULL || image->ram_fd < 16 || size == 0 ||
+    if (image == NULL || image->ram_fd < 0 || size == 0 ||
         (offset | size) % PH_PAGE_SIZE != 0 || !contains_range(image->ram_size, offset, size) ||
         cache > KOBOX_LINUX_MEMORY_CACHE_WC || !image->ram_cache_modes) return 1;
     size_t page = offset / PH_PAGE_SIZE;
@@ -266,8 +238,13 @@ static int memory_set_cache(void *backing, size_t offset, size_t size, unsigned 
         if (bytes >= 128 * 1024)
             ph_boot_log_gpu_cache_transition(0, first * PH_PAGE_SIZE,
                 bytes, cache, 0);
-        const long result = pacha_syscall4(PACHA_FD_SYSCALL_VMO_CACHE_POLICY,
-            image->ram_fd, first * PH_PAGE_SIZE, bytes, cache);
+#if PH_SANDBOX_PCI_GPU
+        extern long ph_gpu_cache_policy(int, size_t, size_t, unsigned);
+        const long result = ph_gpu_cache_policy(image->ram_fd, first * PH_PAGE_SIZE, bytes, cache);
+#else
+        /* 通常RAMはWB専用。異なる属性の別名を作ったことにしてはならない。 */
+        const long result = -EOPNOTSUPP;
+#endif
         if (bytes >= 128 * 1024 || result != 0)
             ph_boot_log_gpu_cache_transition(1, first * PH_PAGE_SIZE,
                 bytes, cache, result);
@@ -318,18 +295,16 @@ static int memory_populate(void *backing, uint64_t first, uint64_t count) {
     struct ph_image *image = backing;
     if (!image || !count || first >= image->ram_size / PH_PAGE_SIZE ||
         count > image->ram_size / PH_PAGE_SIZE - first) return PACHA_ERR_INVALID;
-    long status = pacha_syscall3(PACHA_VM_SYSCALL_MADVISE,
-        (uintptr_t)image->direct + first * PH_PAGE_SIZE,
-        count * PH_PAGE_SIZE, PACHA_VM_MADV_POPULATE_WRITE);
-    /* Raw native status is positive; the hosted contract uses negative errors. */
-    return status > 0 ? -(int)status : (int)status;
+    /* 後ろから触れると、疎な共有メモリのレコード挿入で同じ範囲を繰り返し走査しない。 */
+    const volatile unsigned char *direct = image->direct;
+    while (count) (void)direct[(first + --count) * PH_PAGE_SIZE];
+    return 0;
 }
 static int memory_discard(void *backing,
     const struct kobox_linux_memory_range *ranges, size_t count) {
     struct ph_image *image = backing;
-    struct pacha_vmo_discard_range native[32];
     uint64_t total = 0, end = 0;
-    if (!image || image->ram_fd < 16 || !ranges || !count || count > 32)
+    if (!image || image->ram_fd < 0 || !ranges || !count || count > 32)
         return PACHA_ERR_INVALID;
     for (size_t i = 0; i < count; ++i) {
         uint64_t first = ranges[i].first_page, pages = ranges[i].page_count;
@@ -337,12 +312,15 @@ static int memory_discard(void *backing,
         if (!pages || first >= arena_pages || pages > arena_pages - first ||
             first < end || pages > 1024 - total)
             return PACHA_ERR_INVALID;
-        native[i] = (struct pacha_vmo_discard_range){first, pages};
         total += pages;
         end = first + pages;
     }
-    int status = pacha_vmo_discard(image->ram_fd, native, count);
-    return status > 0 ? -status : status;
+    for (size_t i = 0; i < count; ++i) {
+        int error = ph_drop_ram(image->ram_fd, ranges[i].first_page * PH_PAGE_SIZE,
+                                ranges[i].page_count * PH_PAGE_SIZE);
+        if (error) return error;
+    }
+    return 0;
 }
 #endif
 
@@ -421,7 +399,7 @@ static KOBOX_GPR_LEAF struct kobox_runtime_thread_state *thread_state(void *opaq
  * its FP-preserving host call when the thread takes a different logical CPU. */
 static void set_percpu_base(void *opaque, unsigned long base) {
     (void)opaque;
-    PH_OK(pacha_syscall1(PACHA_THREAD_SYSCALL_SET_GS_BASE, base));
+    PH_OK(ph_set_tls((uintptr_t)ph_current_task(), base));
 }
 
 void *ph_image_lookup(void *opaque, const char *name) {
@@ -435,15 +413,8 @@ void *ph_image_lookup(void *opaque, const char *name) {
 }
 
 static void allocate_image_memory(struct ph_image *image) {
-    const uint64_t rights = PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE |
-        PACHA_FD_RIGHT_MAP_EXEC | PACHA_FD_RIGHT_READ | PACHA_FD_RIGHT_WRITE |
-        PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_DUP | PACHA_FD_RIGHT_TRANSFER |
-        PACHA_FD_RIGHT_REVOKE | PACHA_FD_RIGHT_SHARE | PACHA_FD_RIGHT_INSPECT |
-        PACHA_FD_RIGHT_CACHE_POLICY;
-
-    image->ram_fd = (pacha_fd_t)pacha_syscall3(PACHA_FD_SYSCALL_VMO_CREATE, image->ram_size, rights,
-        PH_ARENA_LAZY ? PACHA_VMO_CREATE_ZERO_ON_DEMAND : 0);
-    PH_CHECK(image->ram_fd >= 16);
+    image->ram_fd = ph_ram_create(image->ram_size);
+    PH_CHECK(image->ram_fd >= 0);
     image->ram_cache_modes = ph_alloc(image->ram_size / PH_PAGE_SIZE);
     PH_CHECK(image->ram_cache_modes != NULL);
     memset(image->ram_cache_modes, KOBOX_LINUX_MEMORY_CACHE_WB,

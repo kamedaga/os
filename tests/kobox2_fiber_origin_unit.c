@@ -33,7 +33,7 @@ _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result) {
     fprintf(stderr, "%s:%u result=%llu\n", file, line, (unsigned long long)result);
     abort();
 }
-void ph_exception(struct pacha_native_fault_frame *frame) { (void)frame; abort(); }
+void ph_exception(struct pacha_signal_frame *frame) { (void)frame; abort(); }
 void ph_dispatch_notifications(void) { abort(); }
 void *ph_alloc(size_t size) {
     void *memory = aligned_alloc(PH_PAGE_SIZE, (size + PH_PAGE_SIZE - 1) & ~(PH_PAGE_SIZE - 1));
@@ -64,64 +64,45 @@ static void *native_main(void *opaque) {
     return NULL;
 }
 
-long pacha_syscall1(uint64_t nr, uint64_t a) {
-    if (nr == PACHA_THREAD_SYSCALL_START) {
-        struct native_thread *self = native(a);
-        assert(!self->started);
-        self->started = true;
-        assert(!pthread_create(&self->thread, NULL, native_main, self));
-        return 0;
-    }
-    assert(nr == PACHA_FD_SYSCALL_CLOSE);
+int ph_new_thread(uintptr_t entry, uintptr_t stack, uintptr_t fs) {
+    assert(created < THREADS);
+    struct native_thread *self = &natives[created];
+    self->entry = entry;
+    self->stack = stack;
+    self->task = (struct ph_task *)fs;
+    return 16 + created++;
+}
+
+int ph_start_thread(int fd) {
+    struct native_thread *self = native(fd);
+    assert(!self->started && self->task->fd == fd);
+    self->started = true;
+    return pthread_create(&self->thread, NULL, native_main, self);
+}
+
+int ph_join_thread(int fd) {
+    return pthread_join(native(fd)->thread, NULL);
+}
+
+_Noreturn void ph_exit_thread(void) {
+    /* join側がスタックを回収するまで、終了側はpthreadの元のスタックに戻る。 */
+    for (unsigned i = 0; i < created; ++i)
+        if (natives[i].task == tls_task)
+            longjmp(natives[i].exit, 1);
+    abort();
+}
+
+int ph_guard_page(void *base) { assert(base); return 0; }
+
+int ph_install_handler(ph_handler handler, uintptr_t stack) {
+    assert(handler && stack);
     return 0;
 }
-long pacha_syscall2(uint64_t nr, uint64_t a, uint64_t b) {
-    if (nr == PACHA_THREAD_SYSCALL_WAIT) {
-        uint64_t *status = (uint64_t *)(uintptr_t)b;
-        (void)a;
-        status[0] = 2;
-        status[1] = 0;
-        return 0;
-    }
-    assert(nr == PACHA_PROCESS_SYSCALL_SIGNAL_CTL && a == PACHA_PROCESS_SIGNAL_CTL_SET_MASK);
-    return 0;
+_Noreturn void ph_return_signal(struct pacha_signal_frame *frame) { (void)frame; abort(); }
+_Noreturn void ph_redirect_signal(struct pacha_signal_frame *frame, uint64_t mask) {
+    (void)frame; (void)mask; abort();
 }
-long pacha_syscall3(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (nr == PACHA_THREAD_SYSCALL_EXIT) {
-        /* Leave the fiber stack for the pthread's own, as a native exit
-         * leaves the stack untouched for the joiner. */
-        for (unsigned i = 0; i < created; ++i)
-            if (natives[i].task == tls_task)
-                longjmp(natives[i].exit, 1);
-        abort();
-    }
-    assert(nr == PACHA_VM_SYSCALL_MPROTECT && a && b == PH_PAGE_SIZE && !c);
-    return 0;
-}
-long pacha_syscall4(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    if (nr == PACHA_FD_SYSCALL_WAIT_MANY) {
-        struct pacha_pollfd *fds = (struct pacha_pollfd *)(uintptr_t)a;
-        assert(b == 1 && c == PACHA_FD_WAIT_FOREVER && !d);
-        assert(!pthread_join(native(fds[0].fd)->thread, NULL));
-        fds[0].revents = PACHA_FD_EVENT_READABLE;
-        return 1;
-    }
-    assert(nr == PACHA_PROCESS_SYSCALL_SIGNAL_CTL);
-    return 0;
-}
-long pacha_syscall6(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d,
-    uint64_t e, uint64_t f) {
-    if (nr == PACHA_THREAD_SYSCALL_CREATE) {
-        assert(a == PACHA_PROCESS_SELF_FD && !d && f && created < THREADS);
-        struct native_thread *self = &natives[created];
-        self->entry = b;
-        self->stack = c;
-        self->task = (struct ph_task *)(uintptr_t)e;
-        return 16 + created++;
-    }
-    assert(nr == PACHA_PROCESS_SYSCALL_SIGNAL_CTL);
-    return 0;
-}
+_Noreturn void ph_exit(int code) { (void)code; abort(); }
 
 /* port.c's task_bootstrap after an abort: it returns at once. */
 static void *aborted_entry(void *argument) {

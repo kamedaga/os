@@ -68,6 +68,8 @@ fn descriptors(index: usize) void {
     if (index == 0) for (&idt, 0..) |*gate, vector| {
         const addr = @intFromPtr(&trap_stubs) + vector * 16;
         gate.* = .{
+            // INT3はRing 3のデバッガも使う。DPL 0では#BPの代わりに#GPが発生する。
+            .attributes = if (vector == 3) 0xee else 0x8e,
             .low = @truncate(addr),
             .middle = @truncate(addr >> 16),
             .high = @truncate(addr >> 32),

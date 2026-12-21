@@ -8,7 +8,7 @@ void observe(struct execution *state)
 {
     struct sys_context *c = &state->call;
     if (!state->fault_access && c->regs.rax != PACHA_SYS_PAGER &&
-        (c->regs.rax != PACHA_SYS_WAIT || c->regs.rdi == PACHA_WAIT_SLEEP))
+        (c->regs.rax != PACHA_SYS_WAIT || c->regs.rdi != PACHA_WAIT_ONCE))
         return;
     if (c->thread->wait.state != ARMED)
         return;

@@ -58,6 +58,8 @@ struct memory_record {
     bool dirty, lent;
     struct shared_memory *origin;
     uint64_t origin_offset;
+    struct shared_memory *destination;
+    struct memory_record *next_share;
 };
 
 struct pager_link {
@@ -110,7 +112,7 @@ int memory_fault(struct shared_memory *, uint64_t offset, struct memory_record *
 void memory_put(struct shared_memory *);
 struct pager_link *pager_for(struct shared_memory *, uint64_t offset);
 int pager_request_page(struct pager_link *, uint64_t offset, uint64_t *id);
-void pager_cancel_range(struct shared_memory *, uint64_t start, uint64_t end);
+void pager_cancel_range(struct shared_memory *, uint64_t start, uint64_t end, bool retry);
 
 /* 共有元の更新は、別名の書込禁止または撤去を全空間で完了してから確定する。 */
 enum alias_op { TRUNCATE, DISCARD, WRITEBACK };

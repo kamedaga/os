@@ -3,7 +3,7 @@
  * The doorbell oracle is NOT a Linux hardirq handler or a logical CPU owner. */
 #include "../userland/kobox2_adapter/host.h"
 #include "../userland/kobox2_adapter/device_irq.h"
-#include "../userland/seed0boot/src/bootstrap_abi.h"
+#include "../userland/archive/bootfs/bootstrap_abi.h"
 #include <errno.h>
 #define NATIVE_DEVICE_EXTERNAL_RUNTIME
 #define main native_device_contract_main
@@ -21,7 +21,7 @@ void ph_dispatch_notifications(void) {
     ph_fail(__FILE__, __LINE__, 0); /* The oracle never sends native signals. */
 }
 
-void ph_exception(struct pacha_native_fault_frame *frame) {
+void ph_exception(struct pacha_signal_frame *frame) {
     ph_fail(__FILE__, __LINE__, frame->address);
 }
 

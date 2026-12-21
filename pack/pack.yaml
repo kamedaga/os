@@ -105,7 +105,6 @@ skip:
     - "pipe_tools"
     - "rootfs_vfs"
     - "rtc_status"
-    - "seed0_next"
     - "seed2_boot"
     - "seed2_root"
     - "tcp_http_get"
@@ -974,37 +973,27 @@ recipes:
     inputs: ["userland/inputd/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/oz/config"]
     discover: [{kind: ninja, dir: ".artifacts/cmake/inputd"}]
     outputs: [".artifacts/cmake/inputd/inputd.elf"]
-  cmake_app_storage_boot:
-    run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/storage_boot/CMakeLists.txt", ".artifacts/cmake/storage_boot", "storage_boot"]
-    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname"]
-    needs: ["native_syscall_numbers", "musl_libc"]
-    inputs: ["userland/storage_boot/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
-    discover: [{kind: ninja, dir: ".artifacts/cmake/storage_boot"}]
-    outputs: [".artifacts/cmake/storage_boot/storage_boot.elf"]
-  cmake_app_seed0boot:
-    run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/seed0boot/CMakeLists.txt", ".artifacts/cmake/seed0boot", "seed0boot"]
-    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname"]
-    needs: ["native_syscall_numbers", "musl_libc"]
-    inputs: ["userland/seed0boot/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
-    discover: [{kind: ninja, dir: ".artifacts/cmake/seed0boot"}]
-    outputs: [".artifacts/cmake/seed0boot/seed0boot.elf"]
-  seed0_next:
-    run: ["bash", "tools/build_seed0_next.sh"]
-    tools: ["bash"]
-    inputs: ["musl/pachaos/syscall", "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src", "userland/filed/src/exec_payload.c", "userland/filed/include/filed/exec.h", "userland/filed/include/filed/payload.h"]
-    outputs: [".artifacts/cmake/seed0_next/seed0_next.elf"]
-  cmake_app_seed0root:
-    run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/seed0root/CMakeLists.txt", ".artifacts/cmake/seed0root", "seed0root"]
-    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname"]
-    needs: ["native_syscall_numbers", "musl_libc", "live_console_assets"]
-    inputs: ["userland/seed0root/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
-    discover: [{kind: ninja, dir: ".artifacts/cmake/seed0root"}]
-    outputs: [".artifacts/cmake/seed0root/seed0root.elf"]
+  filed:
+    run: ["python3", "-B", "userland/storage_boot/build_storage.py", "--filed", ".artifacts/cmake/filed/filed.elf"]
+    tools: ["python3", "bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib"]
+    inputs: ["userland/filed/include", "userland/filed/src", "userland/storage_boot", "userland/root", "userland/sessiond/include/boot.h", "userland/kobox2_adapter", "userland/kobox2_owner", "userland/storage/include", "kobox2/protocol", "kobox2/linux-sandbox/kobox/boot/pci_metadata.h", "userland/bootstrap", "userland/native", "userland/libpacha/native", "userland/libcapsule/native", "userland/libipc/native", "abi/include", "musl/pachaos", "musl/upstream"]
+    outputs: [".artifacts/cmake/filed/filed.elf"]
+  native_root:
+    needs: ["filed"]
+    run: ["python3", "-B", "userland/root/build.py", "--profile", "userland/root/profiles/storage.toml", ".artifacts/native-root.elf"]
+    tools: ["python3", "bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib"]
+    inputs: ["userland/root", "userland/sessiond/include/boot.h", "userland/filed/include", "userland/filed/src", "userland/kobox2_adapter/device_authority.h", "userland/logd/native", "userland/bootstrap", "userland/native", "userland/libpacha/native", "userland/libcapsule/native", "userland/libipc/native", "abi/include", "musl/pachaos", "musl/upstream"]
+    outputs: [".artifacts/native-root.elf"]
+  native_storage_boot:
+    run: ["python3", "-B", "userland/storage_boot/build_storage.py", ".artifacts/native-storage-boot.elf"]
+    tools: ["python3", "bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib"]
+    inputs: ["userland/storage_boot", "userland/root", "userland/sessiond/include/boot.h", "userland/kobox2_adapter", "userland/kobox2_owner", "userland/storage/include", "kobox2/protocol", "kobox2/linux-sandbox/kobox/boot/pci_metadata.h", "userland/bootstrap", "userland/native", "userland/libpacha/native", "userland/libcapsule/native", "userland/libipc/native", "abi/include", "musl/pachaos", "musl/upstream"]
+    outputs: [".artifacts/native-storage-boot.elf"]
   create_empty_artifact:
-    run: ["bash", "pack/scripts/create_empty_artifact.sh", ".artifacts/seed0root_boot_profile.txt"]
+    run: ["bash", "pack/scripts/create_empty_artifact.sh", ".artifacts/boot_profile.txt"]
     tools: ["bash"]
     inputs: ["pack/scripts/create_empty_artifact.sh"]
-    outputs: [".artifacts/seed0root_boot_profile.txt"]
+    outputs: [".artifacts/boot_profile.txt"]
   zydis_source:
     run: ["bash", "pack/scripts/download_zydis.sh", "--refresh"]
     tools: ["bash", "git", "flock", "cat", "dirname", "mkdir", "mv", "rm"]
@@ -1015,18 +1004,10 @@ recipes:
     tools: ["bash", "git", "flock", "sha256sum", "perl", "gzip", "xxd", "curl", "dpkg-deb", "cp", "dirname", "mkdir", "mv", "rm"]
     inputs: ["pack/scripts/prepare_live_console_assets.sh"]
     outputs: [".artifacts/third_party/libvterm-0.3.3/build"]
-  filed:
-    run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/filed/CMakeLists.txt", ".artifacts/cmake/filed", "filed"]
-    tools: ["bash", "clang", "cmake", "ninja", "ld.lld", "ar", "ranlib", "dirname", "python3", "cat", "mkdir", "rm", "sed", "sha256sum", "xargs", "nm", "rg"]
-    needs: ["native_syscall_numbers", "musl_libc", "zydis_source"]
-    inputs: ["userland/filed/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
-    discover: [{kind: ninja, dir: ".artifacts/cmake/filed"}]
-    outputs: [".artifacts/cmake/filed/filed.elf"]
   cmake_app_lpr_supervisor:
     run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/lpr_supervisor", ".artifacts/cmake/lpr_supervisor", "lpr_supervisor"]
-    tools: ["bash", "clang", "cmake", "ninja", "python3", "ar", "ranlib"]
-    needs: ["native_syscall_numbers", "kobox2_protocol_check", "build_runtime"]
-    inputs: ["userland/lpr_supervisor/CMakeLists.txt", "userland/lpr_supervisor/include", "userland/lpr_supervisor/src", "userland/libaccount", "userland/unixd/include", "userland/unixd/src/client.c", "userland/unixd/src/client_wire.c", "userland/libipc/include", "userland/libipc/src", "userland/libpacha/include", "userland/libpacha/src", "musl/pachaos/include", "musl/pachaos/syscall", "kobox2/protocol/arch", "kobox2/protocol/generated", "kobox2/protocol/include", "kobox2/protocol/src", "userland/filed/src/exec_payload.c", "userland/cmake", "musl/pachaos/build", "musl/pachaos/cli", "userland/filed/include", "pack/scripts/build_cmake_app.sh", "userland/lpr_supervisor", "pack/scripts/lib/jobs.sh"]
+    tools: ["bash", "clang", "cmake", "ninja", "python3", "ld.lld", "ar", "ranlib"]
+    inputs: ["userland/lpr_supervisor", "userland/root/build.py", "userland/root/compile.py", "userland/bootstrap", "userland/native", "userland/libpacha/native", "userland/libcapsule/native", "userland/libipc/native", "abi/include", "musl/pachaos", "musl/upstream", "userland/cmake", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh"]
     discover: [{kind: ninja, dir: ".artifacts/cmake/lpr_supervisor"}]
     outputs: [".artifacts/cmake/lpr_supervisor/lpr_supervisor.elf"]
   wsl_net_bench:
@@ -2605,29 +2586,19 @@ apps:
     file: {recipe: cmake_app_inputd, path: ".artifacts/cmake/inputd/inputd.elf"}
     out: "INPUTD.ELF"
     rootfs: "/srv/inputd.elf"
+  native_root:
+    role: "service"
+    file: {recipe: native_root, path: ".artifacts/native-root.elf"}
+    out: "ROOT.ELF"
+    rootfs: "/sbin/root.elf"
   storage_boot:
     role: "service"
-    file: {recipe: cmake_app_storage_boot, path: ".artifacts/cmake/storage_boot/storage_boot.elf"}
+    file: {recipe: native_storage_boot, path: ".artifacts/native-storage-boot.elf"}
     out: "STRGBOOT.ELF"
     bootfs: "/srv/storage_boot.elf"
     rootfs: "/srv/storage_boot.elf"
-  seed0boot:
-    role: "boot"
-    file: {recipe: cmake_app_seed0boot, path: ".artifacts/cmake/seed0boot/seed0boot.elf"}
-    out: "SEED0BT.ELF"
-  seed0_next:
-    role: "service"
-    file: {recipe: seed0_next, path: ".artifacts/cmake/seed0_next/seed0_next.elf"}
-    out: "SEED0NX.ELF"
-    rootfs: "/srv/seed0_next.elf"
-  seed0root:
-    role: "service"
-    file: {recipe: cmake_app_seed0root, path: ".artifacts/cmake/seed0root/seed0root.elf"}
-    out: "SEED0RT.ELF"
-    bootfs: "/sbin/seed0root.elf"
-    rootfs: "/sbin/seed0root.elf"
-  seed0root_boot_profile:
-    file: {recipe: create_empty_artifact, path: ".artifacts/seed0root_boot_profile.txt"}
+  boot_profile:
+    file: {recipe: create_empty_artifact, path: ".artifacts/boot_profile.txt"}
     out: "BOOTPROFILE.TXT"
     rootfs: "/etc/pacha_boot_profile"
   filed:

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "../src/relay.c"
+#include "../src/dispatch/management.c"
 #include "no_audio_control.h"
 #define FILED_TEST_SHARED_CONTROL
 #include "no_session_control.h"

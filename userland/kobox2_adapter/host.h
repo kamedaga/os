@@ -15,6 +15,7 @@
 #include "boot/image_layout.h"
 #include "machine/domain.h"
 #include "stack_layout.h"
+#include "signal_native.h"
 
 /* Internal PachaOS host (ph_) API. One sandbox process owns one Linux core. */
 #define PH_PAGE_SIZE 4096ul
@@ -27,15 +28,7 @@
 #define PH_RAM_SIZE (384ul << 20)
 #define PH_IMAGE_PHYSICAL_BASE ((size_t)KOBOX_CORE_PHYSICAL_BASE)
 
-/* Each dedicated native waiter owns this cache. Fiber waits may migrate
- * between native threads and must continue using the transient helper. */
-struct ph_wait_retained {
-    size_t count;
-    int valid;
-    struct { uint64_t fd, events, minimum; } items[256];
-};
-long ph_wait_many_retained(struct ph_wait_retained *cache,
-    struct pacha_pollfd *fds, size_t count, uint64_t timeout);
+long ph_poll(struct pacha_pollfd *, size_t, uint64_t timeout_ms);
 
 struct ph_window {
     void *base;
@@ -179,8 +172,8 @@ int ph_notifications_dispatch_preserved(void);
 void ph_number(const char *name, uint64_t value);
 _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result);
 void ph_set_failure_reporter(void (*reporter)(const char *, unsigned, uint64_t));
-void ph_set_exception_reporter(void (*reporter)(const struct pacha_native_fault_frame *));
-void ph_report_exception(const struct pacha_native_fault_frame *frame);
+void ph_set_exception_reporter(void (*reporter)(const struct pacha_signal_frame *));
+void ph_report_exception(const struct pacha_signal_frame *frame);
 /* Stop waits for any in-flight port callback before its context is revoked. */
 #include "port_io.h"
 void ph_port_io_start(ph_port_io_fn operation, void *context);
@@ -229,7 +222,8 @@ struct ph_task *ph_fiber_thread_start(struct ph_fiber *fiber);
 void ph_dispatch_notifications(void);
 void ph_machine_init(struct ph_image *image);
 int ph_exceptions_install(kobox_linux_exception_fn dispatch);
-void ph_exception(struct pacha_native_fault_frame *frame);
+void ph_exception(struct pacha_signal_frame *frame);
+void ph_fault_resume(struct ph_interruption *record);
 
 /* Bounded core ELF loading and the host-operation tables passed into Linux. */
 int ph_image_open(struct ph_image *image, const void *file, size_t size);

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "host.h"
+#include "runtime_native.h"
 #include "arch/x86_64/fp_entry.h"
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
 #include "scheduler_diagnostic.h"
@@ -9,12 +10,9 @@ _Static_assert(sizeof(((struct ph_task *)0)->diagnostic_stack_words) /
     sizeof(atomic_ullong) == PH_SCHED_STACK_WORDS, "diagnostic stack word count");
 #endif
 
-extern void ph_notification_entry(void);
 extern void ph_thread_entry(void);
 extern void ph_fiber_start(void);
 extern void ph_fiber_thread_entry(void);
-extern char __start_ph_trampoline[];
-extern char __stop_ph_trampoline[];
 
 KOBOX_GPR_LEAF int ph_notifications_save(uint64_t *previous_mask) {
     /* Only this native thread writes its mask. An upcall between load/store
@@ -53,26 +51,23 @@ KOBOX_GPR_LEAF int ph_notifications_restore(uint64_t mask) {
     return 0;
 }
 
-/* Only the assembly prologue/return is inhibited. Linux may enable nested
- * notifications inside its callback and may return on another logical CPU. */
-void ph_notification_body(struct pacha_native_signal_frame *frame) {
-    PH_CHECK(frame->magic == PACHA_PROCESS_SIGNAL_FRAME_MAGIC);
+/* 通知の個数はCPUドメインが所有する。マスク中は再検査の要求だけを残す。 */
+static bool defer_notification(void)
+{
+    if (!PH_TLS_LOAD(uint64_t, notification_mask)) return false;
+    PH_TLS_STORE(notification_deferred, 1u);
+    return true;
+}
 
-    if (frame->signo == 0) {
-        ph_exception((struct pacha_native_fault_frame *)frame);
-        return;
+static _Noreturn void receive_signal(struct pacha_signal_frame *signal)
+{
+    if (!signal->signal.number) {
+        ph_exception(signal);
+        ph_exit(1);
     }
-
-    PH_CHECK(frame->signo == PH_NOTIFICATION_SIGNAL);
-    /* Native delivery remains asynchronous. A protected host operation only
-     * defers Linux entry; the CPU domain retains every event and its count.
-     * Unmasking drains this hint before returning to the interrupted caller.
-     * Linux may switch fibers inside the dispatch below; the frame lives on
-     * this fiber's stack and returns statelessly on whichever thread resumes
-     * it, so nothing after dispatch may use this thread. */
+    PH_CHECK(signal->signal.number == PH_NOTIFICATION_SIGNAL);
 #if defined(PH_SCHED_DIAGNOSTIC) && PH_SCHED_DIAGNOSTIC
-    /* Diagnostic snapshot only: a nested unmasked upcall can migrate this
-     * handler, which at worst records into the thread it started on. */
+    const struct pacha_context *frame = &signal->context;
     struct ph_task *task = ph_current_task();
     struct ph_fiber *fiber = ph_current_fiber();
     unsigned frame_free = 0;
@@ -102,12 +97,20 @@ void ph_notification_body(struct pacha_native_signal_frame *frame) {
         atomic_store_explicit(&task->diagnostic_frame_busy, 0, memory_order_release);
     }
 #endif
-    /* A set mask also rules out migration between these two accesses. */
-    if (PH_TLS_LOAD(uint64_t, notification_mask)) {
-        PH_TLS_STORE(notification_deferred, 1u);
+    if (defer_notification()) ph_return_signal(signal);
+    /* 代替スタックはスレッド専用。カーネルへの復帰が完了するまで移動を抑止する。 */
+    PH_TLS_STORE(notification_mask, (uint64_t)PH_NOTIFICATION_MASK);
+    ph_redirect_signal(signal, 0);
+}
+
+void ph_resume_interruption(struct ph_interruption *record)
+{
+    if (!record->frame.signal.number) {
+        ph_fault_resume(record);
         return;
     }
-    ph_dispatch_notifications();
+    PH_TLS_STORE(notification_deferred, 1u);
+    PH_OK(ph_notifications_restore(record->mask));
 }
 
 void ph_thread_setup(struct ph_task *task) {
@@ -133,23 +136,7 @@ void ph_thread_setup(struct ph_task *task) {
 #endif
     PH_CHECK(atomic_is_lock_free(&task->notification_mask) &&
         atomic_is_lock_free(&task->notification_deferred));
-    PH_OK(pacha_syscall6(PACHA_PROCESS_SYSCALL_SIGNAL_CTL, PACHA_PROCESS_SIGNAL_CTL_REGISTER,
-        (uintptr_t)&(struct pacha_signal_registration){
-            .entry = (uintptr_t)ph_notification_entry,
-            .inhibit_start = (uintptr_t)__start_ph_trampoline,
-            .inhibit_end = (uintptr_t)__stop_ph_trampoline,
-            .inhibit_secondary_start = 0,
-            .inhibit_secondary_end = 0,
-            .scratch_base = 0,
-            .scratch_size = 0,
-            .flags = PACHA_SIGNAL_REGISTRATION_PROCESS_OWNER,
-        }, 0, 0, 0, 0));
-    PH_OK(pacha_syscall4(PACHA_PROCESS_SYSCALL_SIGNAL_CTL,
-        PACHA_PROCESS_SIGNAL_CTL_REGISTER_FAULT, (uintptr_t)ph_notification_entry,
-        (uintptr_t)task->fault_stack, PH_THREAD_STACK_SIZE));
-    /* New threads can inherit a blocked native mask from their creator. */
-    PH_OK(pacha_syscall2(PACHA_PROCESS_SYSCALL_SIGNAL_CTL,
-        PACHA_PROCESS_SIGNAL_CTL_SET_MASK, 0));
+    PH_OK(ph_install_handler(receive_signal, (uintptr_t)task->fault_stack + PH_THREAD_STACK_SIZE));
 }
 
 static struct ph_task *thread_alloc(void) {
@@ -162,15 +149,11 @@ static struct ph_task *thread_alloc(void) {
 }
 
 static void thread_start(struct ph_task *task, void (*entry)(void), uintptr_t stack_top) {
-    const uint64_t rights = PACHA_FD_RIGHT_START | PACHA_FD_RIGHT_WAIT |
-        PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_PROCESS_SIGNAL;
-    long thread_fd = pacha_syscall6(PACHA_THREAD_SYSCALL_CREATE, PACHA_PROCESS_SELF_FD,
-        (uintptr_t)entry, stack_top, 0, (uintptr_t)task, rights);
-    PH_CHECK(thread_fd >= 16);
-
-    /* Publish the handle before START: the new thread can run immediately. */
-    task->fd = (pacha_fd_t)thread_fd;
-    PH_OK(pacha_syscall1(PACHA_THREAD_SYSCALL_START, thread_fd));
+    int fd = ph_new_thread((uintptr_t)entry, stack_top, (uintptr_t)task);
+    if (fd < 0) ph_fail(__FILE__, __LINE__, fd);
+    /* START直後から他CPUがtaskを読むため、FDの公開を先に済ませる。 */
+    task->fd = fd;
+    PH_OK(ph_start_thread(fd));
 }
 
 struct ph_task *ph_thread_create(void *(*entry)(void *), void *argument) {
@@ -192,27 +175,13 @@ void ph_thread_body(void) {
 }
 
 _Noreturn void ph_thread_exit(void) {
-    PH_OK(pacha_syscall3(PACHA_THREAD_SYSCALL_EXIT, 0, 0, 0));
-    ph_fail(__FILE__, __LINE__, 0);
+    ph_exit_thread();
 }
 
 int ph_thread_join(void *opaque) {
     struct ph_task *task = opaque;
-    struct pacha_pollfd completion = {
-        .fd = task->fd,
-        .events = PACHA_FD_EVENT_READABLE,
-    };
-    uint64_t status[4];
-
     PH_CHECK(task != ph_current_task() && !task->bound);
-    long ready_count = ph_wait_readable(&completion, 1);
-    PH_CHECK(ready_count == 1 && completion.revents == PACHA_FD_EVENT_READABLE);
-
-    /* THREAD_WAIT returns state and exit code in the first two words.
-     * State 2 is exited; storage cannot be reclaimed before this point. */
-    PH_OK(pacha_syscall2(PACHA_THREAD_SYSCALL_WAIT, task->fd, (uintptr_t)status));
-    PH_CHECK(status[0] == 2 && status[1] == 0);
-    PH_OK(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, task->fd));
+    PH_OK(ph_join_thread(task->fd));
 
     if (task->stack)
         ph_free(task->stack, PH_THREAD_STACK_SIZE);
@@ -231,8 +200,7 @@ struct ph_fiber *ph_fiber_create(void *(*entry)(void *), void *argument) {
     /* The lowest page stays inaccessible: an overflow faults instead of
      * silently writing the neighbouring mapping. */
     fiber->mapping = ph_alloc(PH_PAGE_SIZE + PH_THREAD_STACK_SIZE);
-    PH_OK(pacha_syscall3(PACHA_VM_SYSCALL_MPROTECT, (uintptr_t)fiber->mapping,
-        PH_PAGE_SIZE, 0));
+    PH_OK(ph_guard_page(fiber->mapping));
     fiber->stack = (char *)fiber->mapping + PH_PAGE_SIZE;
     fiber->stack_size = PH_THREAD_STACK_SIZE;
     fiber->entry = entry;
@@ -294,24 +262,7 @@ _Noreturn void ph_fiber_main(struct ph_fiber *fiber) {
 }
 
 long ph_wait_readable(struct pacha_pollfd *descriptors, size_t count) {
-    for (;;) {
-        for (size_t index = 0; index < count; ++index) {
-            descriptors[index].revents = 0;
-        }
-        long result = pacha_syscall4(PACHA_FD_SYSCALL_WAIT_MANY,
-            (uintptr_t)descriptors, count, PACHA_FD_WAIT_FOREVER, 0);
-        size_t ready = 0;
-
-        for (size_t index = 0; index < count; ++index) {
-            ready += descriptors[index].revents != 0;
-        }
-        if (result > 0 && (size_t)result == ready) {
-            return result;
-        }
-        /* NOT_READY is an interrupted wait, not completion. Its positive
-         * native value also equals a valid two-FD ready count. */
-        if (result != PACHA_SYSCALL_ERR_NOT_READY || ready) {
-            ph_fail(__FILE__, __LINE__, result);
-        }
-    }
+    long result = ph_poll(descriptors, count, UINT64_MAX);
+    if (result <= 0) ph_fail(__FILE__, __LINE__, result);
+    return result;
 }

@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef PACHA_KOBOX_PLATFORM_AUTHORITY_H
 #define PACHA_KOBOX_PLATFORM_AUTHORITY_H
-#include <pacha/abi.h>
 #include <stdint.h>
 
 /* Controller writes include commands with reset effects. This is an

@@ -43,7 +43,7 @@ sandbox_flags=(--foundation-gates)
 [[ "${1:-}" == --device ]] || sandbox_flags+=(--no-device)
 bash "$adapter/build-sandbox.sh" "$out/child.elf" "${sandbox_flags[@]}"
 parent=("$repo_root/tests/native_gpud_core.c" "$repo_root/tests/native_test_init.c"
-  "$repo_root/userland/seed0boot/src/bootfs_reader.c"
+  "$repo_root/userland/archive/bootfs/bootfs_reader.c"
   "$gpud/launch_native.c" "$gpud/arch/x86_64/launch_image.c" "$gpud/process_native.c"
   "$gpud/launch.c" "$gpud/bootstrap.c" "$gpud/process.c" "$gpud/lifecycle.c"
   "$repo_root/kobox2/src/controller/controller.c" "$repo_root/kobox2/src/closure.c"

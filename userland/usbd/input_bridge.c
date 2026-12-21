@@ -70,10 +70,9 @@ static int request(struct usbd_input_bridge *bridge, struct ph_ipc *ipc,
         .value = attach_fd >= 16 ? PH_USB_INPUT_SHARED_BYTES : 0};
     if (attach_fd >= 16) {
         packet.fd_count = 1;
-        packet.fds[0] = (struct pacha_ipc_fd){.fd = (uint64_t)attach_fd,
+        packet.fds[0] = (struct ph_ipc_fd){.fd = (uint64_t)attach_fd,
             .rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_CLOSE |
-                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE,
-            .flags = PACHA_FD_FLAG_CLOEXEC};
+                PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE};
     }
     int result = ph_ipc_send(ipc, &packet);
     if (result) return result;

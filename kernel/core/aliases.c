@@ -11,7 +11,18 @@ struct change {
 
 static bool affected(const struct change *c, const struct vm_entry *e)
 {
-    if (!e->page || e->map->memory != c->memory)
+    if (!e->page)
+        return false;
+    /* 元ページや兄弟の共有先に書込み可能な別名を残すと、書戻し後の更新が
+     * faultを経由せず、次のdirty収集から漏れる。 */
+    if (c->op == WRITEBACK && !(e->value & DETACHED)) {
+        for (struct memory_record *r = e->page->shares; r; r = r->next_share) {
+            if ((r->destination == c->memory && c->start <= r->offset && r->offset < c->end) ||
+                (r->origin == c->memory && c->start <= r->origin_offset && r->origin_offset < c->end))
+                return true;
+        }
+    }
+    if (e->map->memory != c->memory)
         return false;
     if (c->op != TRUNCATE && (e->value & DETACHED))
         return false;

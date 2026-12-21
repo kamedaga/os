@@ -1,0 +1,83 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+tests = Path(__file__).resolve().parent
+sys.path.insert(0, str(tests.parent))
+from compile import parse, validate_elf
+
+
+class Profiles(unittest.TestCase):
+    def profile(self, body):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            path.with_name("test.c").touch()
+            path.write_text('[service.a]\nimage="test.c"\n' + body)
+            return parse(path)
+
+    def test_order(self):
+        plan = self.profile('after=["z"]\n[service.z]\nimage="test.c"')
+        self.assertEqual(list(plan.order), ["z", "a"])
+        self.assertEqual(len(set(plan.images.values())), 1)
+
+    def test_session_manager(self):
+        config = ('self=["SPAWN"]\nsessions={bytes=1024,pages=4}\n'
+                  'provides=[{name="control",fd=7,capacity=4,rights=["RECV","WAIT"]}]')
+        self.profile(config)
+        for invalid in (config.replace("fd=7", "fd=6"), "storage=true\n" + config,
+                        config.split("\n", 1)[1], config.replace("pages=4", "pages=0"),
+                        config.replace(',"WAIT"', ''), config + '\n[service.b]\nimage="test.c"\n'
+                        'uses=[{from="a.control",fd=5,rights=["SEND"]}]'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.profile(invalid)
+
+    def test_storage(self):
+        owner = 'storage=true\nself=["SPAWN"]\n'
+        port = 'provides=[{name="files",fd=7,rights=["RECV","WAIT"],capacity=8}]'
+        app = '\n[service.app]\nimage="/sbin/app.elf"\nloader="a.files"'
+        plan = self.profile(owner + port + app)
+        self.assertEqual(list(plan.order), ["a", "app"])
+        self.assertNotIn("app", plan.images)
+        for body in ("storage=true", owner + port.replace("fd=7", "fd=5"),
+                     owner + app, owner + '[service.b]\nimage="test.c"\n' + owner):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self.profile(body)
+
+    def test_file_manager(self):
+        owner = 'storage=true\nself=["SPAWN"]\n'
+        port = 'provides=[{name="files",file_manager=true,fd=7,rights=["RECV","WAIT"],capacity=8}]'
+        client = '\n[service.app]\nimage="test.c"\nuses=[{from="a.files",fd=5,rights=["CALL"]}]'
+        self.assertEqual(list(self.profile(owner + port + client).order), ["a", "app"])
+        for body in (port, owner + port.replace("fd=7", "fd=8"),
+                     owner + port.replace(',"WAIT"', ''),
+                     owner + port.replace('["RECV","WAIT"]', '1'),
+                     owner + port + client.replace('"CALL"', '"CALL","SEND"')):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self.profile(body)
+
+    def test_invalid(self):
+        for body in ('after=["a"]', 'after=["absent"]', 'cpu=true', 'self=["MAP"]',
+                     'other=1', 'restart={attempts=1}', 'ready_timeout_ms=0',
+                     'uses=[{from="a.missing",fd=5,rights=["CALL"]}]',
+                     'provides=[{name="p",fd=4,rights=["RECV"],capacity=1}]',
+                     'provides=[{name="p",fd=5,rights=["SEND"],capacity=1}]'):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                self.profile(body)
+
+    def test_fd_budget(self):
+        ports = ['{name="p%d",fd=%d,rights=["RECV"],capacity=1}' % (i, 5+i)
+                 for i in range(12)]
+        self.profile("provides=[" + ",".join(ports[:11]) + "]")
+        with self.assertRaisesRegex(ValueError, "FD limit"):
+            self.profile("provides=[" + ",".join(ports) + "]")
+        with self.assertRaisesRegex(ValueError, "duplicate FD"):
+            self.profile("provides=[" + ",".join([ports[0]] * 2) + "]")
+
+    def test_elf(self):
+        with self.assertRaises(ValueError):
+            validate_elf(tests / "fixture.c")
+
+
+if __name__ == "__main__":
+    unittest.main()

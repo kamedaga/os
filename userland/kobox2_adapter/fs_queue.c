@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "fs_queue.h"
-#include <pacha/pressure.h>
+#include "image_native.h"
+#include "runtime_native.h"
+#include "pressure.h"
 #include "arena_prefault.h"
 #include "boot/module_launch.h"
 
@@ -30,6 +32,9 @@ struct ph_fs_shared_export {
     uint64_t id, client, sequence, rights;
     pacha_fd_t fd;
     enum { FS_EXPORT_PENDING, FS_EXPORT_ACTIVE, FS_EXPORT_RETIRING } state;
+    size_t size, count, words;
+    uint64_t *pages;
+    uint64_t dirty[];
 };
 
 static uint64_t shared_lock(struct ph_fs_queue *queue) {
@@ -50,68 +55,72 @@ static struct ph_fs_shared_export **shared_find(struct ph_fs_queue *queue, uint6
 
 static int wake(void *context);
 
-static int shared_create_mode(bool lazy, void *context, uint64_t client, uint64_t sequence,
-    const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
-    struct ph_fs_queue *queue = context;
-    if (!count || flags & ~UINT64_C(3)) return -EINVAL;
-    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size,
-            pages, count, true)) return -EPROTO;
-    struct ph_fs_shared_export *view = ph_alloc(sizeof(*view));
-    if (!view) return -ENOMEM;
-    uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_DUP |
-        PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_MAP_READ;
-    if (flags & 1) rights |= PACHA_FD_RIGHT_MAP_WRITE;
-    if (flags & 2) rights |= PACHA_FD_RIGHT_MAP_EXEC;
-    long fd = pacha_syscall5(PACHA_FD_SYSCALL_VMO_CREATE_PAGE_VIEW,
-        ph_core.ram_fd, (uintptr_t)pages, count, rights | PACHA_FD_RIGHT_REVOKE |
-            (lazy ? PACHA_FD_RIGHT_PAGER_ATTACH : 0),
-        PACHA_FD_FLAG_CLOEXEC | PACHA_FD_FLAG_PRIVATE | PACHA_VMO_PAGE_VIEW_SPARSE);
-    if (fd < 16) { ph_free(view, sizeof(*view)); return -ENOMEM; }
-    uint64_t mask = shared_lock(queue);
-    if (queue->next_shared == UINT64_MAX) {
-        shared_unlock(queue, mask);
-        PH_CHECK(!pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, fd));
-        ph_free(view, sizeof(*view));
-        return -EOVERFLOW;
-    }
-    *view = (struct ph_fs_shared_export){.id = ++queue->next_shared,
-        .client = client, .sequence = sequence, .fd = fd, .rights = rights,
-        .next = queue->shared_exports, .state = FS_EXPORT_PENDING};
-    if (lazy) {
-        if (pacha_syscall4(PACHA_PAGER_SYSCALL_ATTACH, queue->pager_port, fd, view->id, 0)) {
-            shared_unlock(queue, mask);
-            pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, fd);
-            ph_free(view, sizeof(*view));
-            return -EIO;
-        }
-    }
-    queue->shared_exports = view;
-    *id = view->id;
-    shared_unlock(queue, mask);
-    return 0;
-}
-
 static void *pager_receive(void *arg) {
     struct ph_fs_queue *queue = arg;
     for (;;) {
-        struct pacha_pager_event event = {0};
         unsigned state = atomic_load(&queue->pager_state);
         if (state == 2) return NULL;
         if (state == 1) {
             ph_wait(&queue->pager_state, 1);
             continue;
         }
-        long status = pacha_syscall3(PACHA_PAGER_SYSCALL_WAIT, queue->pager_port,
-            (uintptr_t)&event, 0);
-        if (status == PACHA_SYSCALL_ERR_NOT_READY) continue;
-        if (status) return NULL;
-        if (event.kind != PACHA_PAGER_EVENT_FAULT) continue;
-        queue->pager_event = event;
+        int error = ph_pager_receive(queue->pager_port, &queue->pager_event);
+        if (error == -EAGAIN) continue;
+        PH_OK(error);
         unsigned idle = 0;
         if (!atomic_compare_exchange_strong(&queue->pager_state, &idle, 1))
             return NULL;
         PH_OK(wake(queue));
     }
+}
+
+/* Linux側の登録処理は直列化されている。最初のFDを渡す前に受信を開始する。 */
+static int start_pager(struct ph_fs_queue *queue) {
+    if (queue->pager_receiver) return 0;
+    int port = ph_pager_open();
+    if (port < 0) return port;
+    queue->pager_port = port;
+    queue->pager_receiver = ph_thread_create(pager_receive, queue);
+    if (queue->pager_receiver) return 0;
+    PH_OK(ph_pager_close(port));
+    return -ENOMEM;
+}
+
+static int shared_create_mode(bool lazy, void *context, uint64_t client, uint64_t sequence,
+    const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
+    struct ph_fs_queue *queue = context;
+    if (!count || count > SIZE_MAX / 4096 || flags & ~UINT64_C(3)) return -EINVAL;
+    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, pages, count, true)) return -EPROTO;
+    if (queue->next_shared == UINT64_MAX) return -EOVERFLOW;
+    int error = start_pager(queue);
+    if (error) return error;
+
+    uint64_t rights = PACHA_R_INSPECT | PACHA_R_DUP | PACHA_R_TRANSFER | PACHA_R_READ;
+    if (flags & 1) rights |= PACHA_R_WRITE;
+    if (flags & 2) rights |= PACHA_R_MAP_EXEC;
+    size_t words = (count + 63) / 64;
+    size_t size = sizeof(struct ph_fs_shared_export) + (words + (lazy ? 0 : count)) * 8;
+    struct ph_fs_shared_export *view = ph_alloc(size);
+    if (!view) return -ENOMEM;
+    int fd = ph_view_create(queue->pager_port, ++queue->next_shared, count, rights);
+    if (fd < 0) {
+        ph_free(view, size);
+        return fd;
+    }
+    *view = (struct ph_fs_shared_export){.id = queue->next_shared, .client = client,
+        .sequence = sequence, .fd = fd, .rights = rights, .state = FS_EXPORT_PENDING,
+        .size = size, .count = count, .words = words};
+    memset(view->dirty, 0, words * 8);
+    if (!lazy) {
+        view->pages = view->dirty + words;
+        memcpy(view->pages, pages, count * 8);
+    }
+    uint64_t mask = shared_lock(queue);
+    view->next = queue->shared_exports;
+    queue->shared_exports = view;
+    *id = view->id;
+    shared_unlock(queue, mask);
+    return 0;
 }
 
 static int shared_create(void *context, uint64_t client, uint64_t sequence,
@@ -121,44 +130,62 @@ static int shared_create(void *context, uint64_t client, uint64_t sequence,
 
 static int shared_create_lazy(void *context, uint64_t client, uint64_t sequence,
     const uint64_t *pages, size_t count, uint64_t flags, uint64_t *id) {
-    struct ph_fs_queue *queue = context;
-    /* Creation is serialized by the filesystem export registry. Start the
-     * receiver before exposing a view that could park a faulting client. */
-    if (!queue->pager_receiver) {
-        long port = pacha_syscall1(PACHA_PAGER_SYSCALL_PORT_CREATE, PACHA_FD_FLAG_PRIVATE);
-        if (port < 16) return -ENOMEM;
-        queue->pager_port = port;
-        queue->pager_receiver = ph_thread_create(pager_receive, queue);
-        if (!queue->pager_receiver) {
-            pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, port);
-            queue->pager_port = 0;
-            return -ENOMEM;
-        }
-    }
     return shared_create_mode(true, context, client, sequence, pages, count, flags, id);
 }
 
 static int shared_supply(void *context, uint64_t id, uint64_t generation,
     uint64_t request, uint64_t offset, uint64_t pfn) {
     struct ph_fs_queue *queue = context;
-    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, &pfn, 1, false))
-        return -EIO;
-    struct pacha_pager_supply reply = {.key=id, .vmo_generation=generation,
-        .request_id=request, .source_fd=ph_core.ram_fd, .source_offset=pfn*4096,
-        .target_offset=offset, .length=4096};
-    return pacha_syscall2(PACHA_PAGER_SYSCALL_SUPPLY, queue->pager_port,
-        (uintptr_t)&reply) ? -EIO : 0;
+    struct ph_page_request e = queue->pager_event;
+    if (id != e.cookie || generation != e.id || request != e.id || offset != e.offset)
+        return -ESTALE;
+    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, &pfn, 1, false)) return -EIO;
+    return ph_pager_supply(queue->pager_port, request, ph_core.ram_fd, pfn);
+}
+
+static void shared_resolve(struct ph_fs_queue *queue) {
+    struct ph_page_request e = queue->pager_event;
+    uint64_t mask = shared_lock(queue);
+    struct ph_fs_shared_export *view = *shared_find(queue, e.cookie);
+    size_t index = e.offset / 4096;
+    int error = -ENXIO;
+    if (view && view->state != FS_EXPORT_RETIRING && index < view->count) {
+        if (!view->pages) {
+            /* shmemの穴はLinuxが解決する。コールバック中は表のロックを持たない。 */
+            shared_unlock(queue, mask);
+            error = queue->shared_fault(queue->filesystem, e.cookie, e.id, e.id, e.offset);
+            goto done;
+        }
+        uint64_t pfn = view->pages[index];
+        if (pfn != UINT64_MAX)
+            error = ph_pager_supply(queue->pager_port, e.id, ph_core.ram_fd, pfn);
+    }
+    shared_unlock(queue, mask);
+done:
+    if (error) {
+        int rc = ph_pager_fail(queue->pager_port, e.id, error);
+        if (rc != -ECANCELED) PH_OK(rc);
+    }
 }
 
 static int shared_refresh(void *context, uint64_t id, const uint64_t *pages, size_t count) {
     struct ph_fs_queue *queue = context;
-    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size,
-            pages, count, true)) return -EPROTO;
+    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, pages, count, true)) return -EPROTO;
     uint64_t mask = shared_lock(queue);
     struct ph_fs_shared_export *view = *shared_find(queue, id);
-    int error = !view || view->state == FS_EXPORT_RETIRING ? -ESTALE :
-        pacha_syscall4(PACHA_FD_SYSCALL_VMO_REFRESH_PAGE_VIEW, view->fd,
-            ph_core.ram_fd, (uintptr_t)pages, count) ? -EIO : 0;
+    int error = -ESTALE;
+    if (!view || view->state == FS_EXPORT_RETIRING || view->count != count) goto out;
+    error = ph_view_discard(view->fd, count);
+    if (error == -EBUSY) {
+        error = ph_view_dirty(queue->pager_port, view->fd, count, view->dirty);
+        if (!error) error = ph_view_discard(view->fd, count);
+    }
+    if (!error) {
+        /* 成功時はLinuxが旧folioの全体を変更済みとして処理する。 */
+        if (view->pages) memcpy(view->pages, pages, count * 8);
+        memset(view->dirty, 0, view->words * 8);
+    }
+out:
     shared_unlock(queue, mask);
     return error;
 }
@@ -167,9 +194,14 @@ static int shared_collect_dirty(void *context, uint64_t id, uint64_t *bitmap, si
     struct ph_fs_queue *queue = context;
     uint64_t mask = shared_lock(queue);
     struct ph_fs_shared_export *view = *shared_find(queue, id);
-    int error = !view ? -ESTALE :
-        pacha_syscall4(PACHA_FD_SYSCALL_VMO_COLLECT_DIRTY, view->fd,
-            (uintptr_t)bitmap, words, 0) ? -EIO : 0;
+    int error = -ESTALE;
+    if (view && words == view->words && bitmap) {
+        error = ph_view_dirty(queue->pager_port, view->fd, view->count, view->dirty);
+        if (!error) {
+            memcpy(bitmap, view->dirty, words * 8);
+            memset(view->dirty, 0, words * 8);
+        }
+    }
     shared_unlock(queue, mask);
     return error;
 }
@@ -178,31 +210,20 @@ static int shared_retire(void *context, uint64_t id, int force) {
     struct ph_fs_queue *queue = context;
     uint64_t mask = shared_lock(queue);
     struct ph_fs_shared_export **link = shared_find(queue, id), *view = *link;
-    int result = 0;
-    if (!view) { result = -ESTALE; goto out; }
+    int result = -ESTALE;
+    if (!view) goto out;
+    result = 0;
     if (!force && view->state == FS_EXPORT_PENDING) goto out;
-    if (!force && view->state == FS_EXPORT_ACTIVE) {
-        struct pacha_fd_info info;
-        if (pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, view->fd, (uintptr_t)&info)) {
-            result = -EIO; goto out;
-        }
-        // This is stronger than treating an arbitrary refcount snapshot as a
-        // lease: we are the ONLY creator and never republish an ACTIVE view.
-        // Queued IPC, pending fork/fault retains and VMAs count as owners.
-        // With 1/1 no external authority can create a future reference. The
-        // irreversible RETIRING transition is serialized with every refresh
-        // and publication, and the FD cannot be closed/reused behind it.
-        if ((info.extra & PACHA_VMO_INFO_OBJECT_REFS_MASK) != 1 ||
-            (info.extra >> PACHA_VMO_INFO_NATIVE_REFS_SHIFT) != 1) goto out;
+    if (force) view->state = FS_EXPORT_RETIRING;
+    result = ph_view_retire(queue->pager_port, view->fd, view->state == FS_EXPORT_RETIRING);
+    if (result == -EBUSY && view->state == FS_EXPORT_ACTIVE) {
+        result = 0;
+        goto out;
     }
-    view->state = FS_EXPORT_RETIRING;
-    if (pacha_syscall1(PACHA_FD_SYSCALL_VMO_REVOKE, view->fd)) {
-        result = -EBUSY;
-        goto out; // Keep native inventory AND Linux pins for a later retry.
-    }
+    if (result) goto out;
     *link = view->next;
-    ph_free(view, sizeof(*view));
-    result = 1; // REVOKE removed owner FD and waited for every alias TLB ACK.
+    ph_free(view, view->size);
+    result = 1;
 out:
     shared_unlock(queue, mask);
     return result;
@@ -221,7 +242,7 @@ static int shared_publish(struct ph_fs_queue *queue, struct ph_ipc *ipc,
     struct ph_ipc_packet packet = {.operation = PH_FS_SHARED_ATTACHMENT,
         .generation = queue->config[0].generation, .correlation = view->sequence,
         .value = view->id, .fd_count = 1, .fds = {{.fd = view->fd,
-            .rights = view->rights, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+            .rights = view->rights}}};
     error = ph_ipc_send(ipc, &packet);
     // Successful enqueue owns a reference even before FileD receives it.
     // No ACTIVE view is ever exported again, including error retries.
@@ -288,7 +309,7 @@ static void profile_dump(struct ph_fs_queue *queue) {
                 line[at++] = "0123456789abcdef"[(value >> shift) & 15];
         }
         line[at++] = '\n';
-        (void)pacha_syscall2(1, (uintptr_t)line, at);
+        ph_console_write(line, at);
     }
 }
 #endif
@@ -302,8 +323,8 @@ static int fault(struct ph_fs_queue *queue) {
 static void client_fault(struct ph_fs_queue *queue, struct ph_fs_client_queue *client) {
     lane_fault(&client->lane);
     watch_lock(queue);
-    int changed = client->watch_fd != 0;
-    client->watch_fd = 0;
+    int changed = client->watching;
+    client->watching = false;
     if (changed) ++queue->watch_epoch;
     watch_unlock(queue);
     /* Interrupt a snapshot containing this FD before closing it. The helper
@@ -345,8 +366,7 @@ static int lane_retire(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     if (lane->inflight) return -EBUSY;
     if (lane->bound) kb2_vq_channel_fault(&lane->channel.channel);
     if (lane->mapping) {
-        if (pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP,
-            (uintptr_t)lane->mapping, lane->mapping_bytes)) return -EIO;
+        if (ph_unmap(lane->mapping, lane->mapping_bytes)) return -EIO;
         lane->mapping = NULL;
     }
     size_t count = config->queue_size;
@@ -362,7 +382,7 @@ static int lane_retire(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
 static int client_retire(struct ph_fs_queue *queue, struct ph_fs_client_queue *client) {
     if (client->lane.inflight) return -EBUSY;
     client_fault(queue, client);
-    if (client->ipc.generation && (client->ipc.fd || client->ipc.rejected.fd_count)) {
+    if (client->ipc.generation && (client->ipc.owned || client->ipc.rejected.fd_count)) {
         int error = ph_ipc_destroy(&client->ipc, client->config.generation);
         if (error) return error;
     }
@@ -378,20 +398,6 @@ static int reply_management(struct ph_fs_queue *queue, struct ph_ipc *ipc,
 
 static int client_prepare(struct ph_fs_queue *queue, struct ph_ipc_packet *packet) {
     if (queue->reply_operation || !packet->correlation) return fault(queue);
-    if (packet->operation == PACHA_PRESSURE_BIND) {
-        if (queue->pressure.generation || packet->fd_count != 1 || packet->correlation || packet->value ||
-            packet->fds[0].rights != PACHA_PRESSURE_RIGHTS ||
-            packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC || packet->fds[0].transfer_flags)
-            return fault(queue);
-        watch_lock(queue);
-        int error = ph_ipc_init(&queue->pressure, packet->fds[0].fd, packet->generation);
-        if (!error) ++queue->watch_epoch;
-        watch_unlock(queue);
-        if (error) return error;
-        packet->fds[0].fd = PH_IPC_NO_FD;
-        PH_OK(wake(queue));
-        return PH_LIFECYCLE_SERVICE_IDLE;
-    }
     if (packet->operation == PH_FS_CLIENT_PREPARE) {
         if (packet->fd_count || !packet->value || packet->correlation <= queue->client_watermark ||
             packet->correlation <= queue->config[0].channel_id ||
@@ -434,22 +440,13 @@ static int client_prepare(struct ph_fs_queue *queue, struct ph_ipc_packet *packe
     size_t offset;
     int error = ph_fs_channel_layout(&client->config, &lane->mapping_bytes, &offset);
     if (error) return error;
-    struct pacha_fd_info info = {0};
-    const struct pacha_ipc_fd *vmo = &packet->fds[0], *doorbell = &packet->fds[1];
-    if (vmo->rights != PH_FS_QUEUE_RIGHTS || vmo->flags != PACHA_FD_FLAG_CLOEXEC ||
-        vmo->transfer_flags || doorbell->rights != PH_FS_CLIENT_DOORBELL_RIGHTS ||
-        doorbell->flags != PACHA_FD_FLAG_CLOEXEC || doorbell->transfer_flags ||
-        pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, vmo->fd, (uintptr_t)&info) ||
-        info.kind != PACHA_FD_KIND_VMO || info.size != lane->mapping_bytes ||
-        info.rights != PH_FS_QUEUE_RIGHTS || info.flags != PACHA_FD_FLAG_CLOEXEC) return -EACCES;
-    if (pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, doorbell->fd, (uintptr_t)&info) ||
-        info.kind != PACHA_FD_KIND_CHANNEL || info.rights != PH_FS_CLIENT_DOORBELL_RIGHTS ||
-        info.flags != PACHA_FD_FLAG_CLOEXEC) return -EACCES;
+    const struct ph_ipc_fd *vmo = &packet->fds[0], *doorbell = &packet->fds[1];
+    if (vmo->rights != PH_FS_QUEUE_RIGHTS || doorbell->rights != PH_FS_CLIENT_DOORBELL_RIGHTS)
+        return -EACCES;
     error = lane_allocate(queue, lane, &client->config);
     if (error) return error;
     lane->direct = 1;
-    long mapped = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, vmo->fd, 0, lane->mapping_bytes,
-        PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_SHARED, 0);
+    long mapped = ph_map_queue(vmo->fd, lane->mapping_bytes);
     if (mapped < (long)PH_PAGE_SIZE) return -ENOMEM;
     lane->mapping = (void *)(uintptr_t)mapped;
     error = ph_fs_channel_bind(&lane->channel, lane->mapping, lane->mapping_bytes,
@@ -461,6 +458,7 @@ static int client_prepare(struct ph_fs_queue *queue, struct ph_ipc_packet *packe
     lane->bound = 1;
     watch_lock(queue);
     client->watch_fd = client->ipc.fd;
+    client->watching = true;
     ++queue->watch_epoch;
     watch_unlock(queue);
     PH_OK(wake(queue));
@@ -475,8 +473,7 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
     if (packet->operation == PH_FS_BACKLIGHT_BIND) {
         if (queue->next_backlight.generation || packet->fd_count != 1 ||
             packet->correlation || packet->value ||
-            packet->fds[0].rights != PH_FS_BACKLIGHT_RIGHTS ||
-            packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC || packet->fds[0].transfer_flags)
+            packet->fds[0].rights != PH_FS_BACKLIGHT_RIGHTS)
             return fault(queue);
         int error = ph_ipc_init(&queue->next_backlight, packet->fds[0].fd, packet->generation);
         if (error) return error;
@@ -485,8 +482,7 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
     }
     if (packet->operation == PACHA_PRESSURE_BIND) {
         if (queue->pressure.generation || packet->fd_count != 1 || packet->correlation || packet->value ||
-            packet->fds[0].rights != PACHA_PRESSURE_RIGHTS ||
-            packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC || packet->fds[0].transfer_flags)
+            packet->fds[0].rights != PH_IPC_CHANNEL_RIGHTS)
             return fault(queue);
         watch_lock(queue);
         int error = ph_ipc_init(&queue->pressure, packet->fds[0].fd, packet->generation);
@@ -539,18 +535,12 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
         size_t offset;
         int error = ph_fs_channel_layout(&queue->config[i], &lane->mapping_bytes, &offset);
         if (error) return error;
-        struct pacha_fd_info info = {0};
         if (packet->fd_count != 1 || (i != 2 && packet->value != queue->config[i].channel_id) ||
-            packet->fds[0].rights != PH_FS_QUEUE_RIGHTS || packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC ||
-            packet->fds[0].transfer_flags || pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO,
-                packet->fds[0].fd, (uintptr_t)&info) || info.kind != PACHA_FD_KIND_VMO ||
-            info.size != lane->mapping_bytes || info.rights != PH_FS_QUEUE_RIGHTS ||
-            info.flags != PACHA_FD_FLAG_CLOEXEC) return -EACCES;
+            packet->fds[0].rights != PH_FS_QUEUE_RIGHTS) return -EACCES;
         error = lane_allocate(queue, lane, &queue->config[i]);
         if (error) return error;
         lane->direct = i == 2;
-        long mapped = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, packet->fds[0].fd, 0,
-            lane->mapping_bytes, PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_SHARED, 0);
+        long mapped = ph_map_queue(packet->fds[0].fd, lane->mapping_bytes);
         if (mapped < (long)PH_PAGE_SIZE) return -ENOMEM;
         lane->mapping = (void *)(uintptr_t)mapped;
         error = ph_fs_channel_bind(&lane->channel, lane->mapping, lane->mapping_bytes,
@@ -943,37 +933,18 @@ static int pressure_advance(struct ph_fs_queue *queue) {
         watch_lock(queue); queue->pressure_have_result = 1; ++queue->watch_epoch; watch_unlock(queue);
     }
     if (queue->pressure_have_result) {
-        const struct pacha_ipc_msg ack = {
-            .word0 = pacha_pressure_tag(queue->pressure_sequence, PACHA_PRESSURE_ACK),
-            .word1 = queue->pressure_result.requested_pages,
-            .word2 = queue->pressure_result.linux_freed_pages,
-            .word3 = queue->pressure_result.reported_ok_pages};
-        int error = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_SEND, queue->pressure.fd, &ack, NULL, 0, 0, NULL);
+        int error = ph_pressure_ack(queue->pressure.fd, queue->pressure_sequence, &queue->pressure_result);
+        if (error == -EAGAIN) return 0;
         if (!error) {
             queue->pressure_pending = 0;
             watch_lock(queue); queue->pressure_have_result = 0; ++queue->watch_epoch; watch_unlock(queue);
             return PH_LIFECYCLE_SERVICE_PROGRESS;
         }
-        if (error == PACHA_SYSCALL_ERR_NOT_READY || error == PACHA_SYSCALL_ERR_EMPTY) return 0;
         goto disconnected;
     }
     if (queue->pressure_pending) return 0;
-    struct pacha_ipc_msg request = {0};
-    int error = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_RECV, queue->pressure.fd, NULL, &request, 0, 0, NULL);
-    if (error == PACHA_SYSCALL_ERR_NOT_READY || error == PACHA_SYSCALL_ERR_EMPTY) return 0;
-    if (error || request.fd_count || (request.word0 & 0xffff) != PACHA_PRESSURE_REQUEST ||
-        (request.word0 >> 16) <= queue->pressure_sequence || !request.word1 ||
-        request.word1 > PACHA_PRESSURE_MAX_PAGES || request.word3) goto disconnected;
-    queue->pressure_sequence = request.word0 >> 16;
-    uint64_t time[2];
-    if (pacha_syscall2(PACHA_RUNTIME_SYSCALL_CLOCK_GETTIME, 1, (uintptr_t)time)) goto disconnected;
-    uint64_t now = time[0] * UINT64_C(1000000000) + time[1];
-    if (now >= request.word2) goto disconnected;
-    uint64_t budget = request.word2 - now;
-    if (budget > UINT64_C(100000000)) budget = UINT64_C(100000000);
-    /* Linux ktime and the host monotonic clock have different boot origins.
-     * Pass a duration into Linux, never the host's absolute timestamp. */
-    error = queue->pressure_submit(request.word1, budget);
+    int error = ph_pressure_request(queue->pressure.fd, &queue->pressure_sequence, queue->pressure_submit);
+    if (error == -EAGAIN) return 0;
     if (error) goto disconnected;
     queue->pressure_pending = 1;
     return PH_LIFECYCLE_SERVICE_PROGRESS;
@@ -988,11 +959,10 @@ disconnected:
 static int backlight_level(void *context, unsigned attr, bool write, unsigned level)
 {
     struct ph_fs_queue *queue = context;
-    struct pacha_ipc_msg request = {.word0 = attr, .word1 = write, .word2 = level};
-    struct pacha_ipc_msg reply = {0};
-    long status = pacha_ipc_message_syscall(PACHA_IPC_SYSCALL_CALL, queue->backlight.fd,
-        &request, &reply, 5000, PACHA_WAIT_UNINTERRUPTIBLE, NULL);
-    return status ? -EIO : (int)(int64_t)reply.word0;
+    uint64_t request[] = {attr, write, level, 0}, reply[4], now;
+    if (ph_ipc_now(&now)) return -EIO;
+    int rc = ph_ipc_words(queue->backlight.fd, request, reply, now + UINT64_C(5000000000));
+    return rc ? rc : (int)(int64_t)reply[0];
 }
 
 static void detach_backlight(struct ph_fs_queue *queue)
@@ -1007,12 +977,7 @@ static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool 
     (void)linux_service;
     if (!queue->workers) return -EPROTO;
     if (atomic_load(&queue->pager_state) == 1) {
-        struct pacha_pager_event e = queue->pager_event;
-        int error = queue->shared_fault(queue->filesystem, e.key, e.vmo_generation,
-            e.request_id, e.page_offset);
-        if (error) pacha_syscall5(PACHA_PAGER_SYSCALL_FAIL, queue->pager_port, e.key,
-            e.vmo_generation, e.request_id, error == -ENXIO ?
-                PACHA_PAGER_FAIL_EOF_OR_TRUNCATE : PACHA_PAGER_FAIL_IO);
+        shared_resolve(queue);
         atomic_store(&queue->pager_state, 0);
         ph_wake(&queue->pager_state);
     }
@@ -1064,8 +1029,8 @@ static int finish(void *context, void *linux_service) {
     if (!error && queue->pager_receiver) {
         atomic_store(&queue->pager_state, 2);
         ph_wake(&queue->pager_state);
-        PH_OK(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, queue->pager_port));
         PH_OK(ph_thread_join(queue->pager_receiver));
+        PH_OK(ph_pager_close(queue->pager_port));
         queue->pager_receiver = NULL;
     }
     if (!error) error = queue->destroy(queue->workers);
@@ -1097,11 +1062,9 @@ static int stop(void *context) {
     return error;
 }
 
-static int wait_events(struct ph_fs_queue *queue, struct pacha_pollfd *events,
+static int wait_events(struct pacha_pollfd *events,
     size_t count, uint64_t timeout) {
-    /* A zero deadline is a snapshot; only the blocking path retains links. */
-    long status = timeout ? ph_wait_many_retained(&queue->wait_set, events, count, timeout) :
-        pacha_syscall2(PACHA_FD_SYSCALL_POLL, (uintptr_t)events, count);
+    long status = ph_poll(events, count, timeout);
     size_t ready = 0;
     for (size_t i = 0; i < count; ++i) ready += events[i].revents != 0;
     if (ready) return status > 0 && (size_t)status == ready ? 1 : -EIO;
@@ -1134,9 +1097,9 @@ static uint64_t wait_snapshot(struct ph_fs_queue *queue, pacha_fd_t control_fd, 
                 (queue->pressure_have_result ? PACHA_FD_EVENT_WRITABLE : 0)};
     for (struct ph_fs_client_queue *client = queue->clients; client; client = client->next) {
         /* A faulted doorbell stays readable until the owner closes it. */
-        if (!client->watch_fd || client->config.channel_id <= after ||
+        if (!client->watching || client->config.channel_id <= after ||
             atomic_load_explicit(&client->doorbell_fault, memory_order_relaxed)) continue;
-        if (*count == 256) { following = last; break; }
+        if (*count == PACHA_BATCH) { following = last; break; }
         events[(*count)++] = (struct pacha_pollfd){.fd = client->watch_fd,
             .events = PACHA_FD_EVENT_READABLE | PACHA_FD_EVENT_HANGUP};
         last = client->config.channel_id;
@@ -1159,8 +1122,8 @@ static void drain_doorbells(struct ph_fs_queue *queue, const struct pacha_pollfd
     for (size_t i = 2; i < count; ++i) {
         if (!events[i].revents) continue;
         struct ph_fs_client_queue *client = queue->clients;
-        while (client && (uint64_t)client->watch_fd != events[i].fd) client = client->next;
-        if (!client || !client->watch_fd ||
+        while (client && (!client->watching || (uint64_t)client->watch_fd != events[i].fd)) client = client->next;
+        if (!client || !client->watching ||
             atomic_load_explicit(&client->doorbell_fault, memory_order_relaxed)) continue;
         /* Client doorbells are kernel latches: consuming one carries no
          * payload or capability, so there is nothing to validate or retain. */
@@ -1187,10 +1150,10 @@ static int wait_clients(void *context, pacha_fd_t control_fd, uint64_t timeout) 
     for (;;) {
         uint64_t after = 0;
         do {
-            struct pacha_pollfd events[256];
+            struct pacha_pollfd events[PACHA_BATCH];
             size_t count; uint64_t epoch; int whole;
             after = wait_snapshot(queue, control_fd, after, events, &count, &epoch, &whole);
-            int ready = wait_events(queue, events, count, 0);
+            int ready = wait_events(events, count, 0);
             if (ready > 0) drain_doorbells(queue, events, count, epoch);
             watch_lock(queue);
             int changed = epoch != queue->watch_epoch;
@@ -1199,11 +1162,11 @@ static int wait_clients(void *context, pacha_fd_t control_fd, uint64_t timeout) 
             if (changed || ready) return changed || ready > 0 ? 0 : ready;
         } while (after);
         if (!timeout) return 0;
-        struct pacha_pollfd events[256];
+        struct pacha_pollfd events[PACHA_BATCH];
         size_t count; uint64_t epoch; int whole;
         uint64_t following = wait_snapshot(queue, control_fd, queue->wait_after,
             events, &count, &epoch, &whole);
-        int ready = wait_events(queue, events, count, whole ? timeout : 1);
+        int ready = wait_events(events, count, whole ? timeout : 1);
         if (ready > 0) drain_doorbells(queue, events, count, epoch);
         queue->wait_after = following;
         watch_lock(queue);
@@ -1271,10 +1234,9 @@ int ph_fs_queue_init(struct ph_fs_queue *queue, void *core,
     LOAD(close, "kobox_linux_fs_workers_close");
     LOAD(destroy, "kobox_linux_fs_workers_destroy");
 #undef LOAD
-    uint64_t pair[2] = {0};
-    long status = pacha_syscall3(PACHA_IPC_SYSCALL_CHANNEL_CREATE, (uintptr_t)pair,
-        PH_IPC_CHANNEL_RIGHTS | PACHA_FD_RIGHT_CLOSE, PACHA_FD_FLAG_CLOEXEC | PACHA_FD_FLAG_PRIVATE);
-    if (status) return -ENOMEM;
+    int pair[2];
+    int status = ph_ipc_pair(pair);
+    if (status) return status;
     /* Creation owns both FDs even if initialization fails. Keep them in a
      * packet until init takes ownership; every failure closes the remainder. */
     struct ph_ipc_packet inventory = {.fd_count = 2, .fds = {{.fd = pair[0]}, {.fd = pair[1]}}};
@@ -1292,11 +1254,11 @@ int ph_fs_queue_init(struct ph_fs_queue *queue, void *core,
 
 int ph_fs_queue_finish(struct ph_fs_queue *queue) {
     if (!queue) return -EINVAL;
-    if (queue->shared_exports || queue->workers || queue->inflight || queue->wake_tx.fd || queue->wake_rx.fd ||
+    if (queue->shared_exports || queue->workers || queue->inflight || queue->wake_tx.owned || queue->wake_rx.owned ||
         queue->wake_tx.rejected.fd_count || queue->wake_rx.rejected.fd_count) return -EBUSY;
     while (queue->clients) {
         struct ph_fs_client_queue *client = queue->clients;
-        if (client->lane.mapping || client->lane.slots || client->ipc.fd || client->ipc.rejected.fd_count) return -EBUSY;
+        if (client->lane.mapping || client->lane.slots || client->ipc.owned || client->ipc.rejected.fd_count) return -EBUSY;
         queue->clients = client->next;
         queue->inventory_bytes -= sizeof(*client);
         ph_free(client, sizeof(*client));

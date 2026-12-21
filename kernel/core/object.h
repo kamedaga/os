@@ -17,6 +17,7 @@ enum status {
 
 enum object_type {
     OBJ_FACTORY = PACHA_FACTORY,
+    OBJ_JOB = PACHA_JOB,
     OBJ_TASK = PACHA_TASK,
     OBJ_THREAD = PACHA_THREAD,
     OBJ_REPLY = PACHA_REPLY,

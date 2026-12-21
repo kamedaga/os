@@ -2,7 +2,7 @@
 /* Test-launcher packaging. The adapter's image loader receives only a bounded ELF. */
 #include "host.h"
 #include "bootfs.h"
-#include "../seed0boot/src/bootstrap_abi.h"
+#include "../archive/bootfs/bootstrap_abi.h"
 
 /* Bootfs wire offsets, decoded explicitly rather than cast to native structs. */
 enum {

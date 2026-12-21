@@ -384,7 +384,10 @@ static int switch_table(struct device_slot *s, const struct dma_domain *domain,
 {
     assert(s == &slot && operation >= submitted);
     assert(!domain || (domain == &s->pool->domain && domain->maps && domain->tables));
-    active = false;
+    if (!domain || domain->state != DMA_ON)
+        active = false;
+    else
+        assert(active && domain->update_id == operation);
     submitted = operation;
     *done = delayed ? stale : operation;
     return switch_error;
@@ -400,9 +403,10 @@ static int master(struct device_slot *s, bool enabled)
 
 static const struct dma_ops dma = {table_bytes, switch_table, master, NULL};
 
-static int dma_map(int fd, unsigned direction, const int32_t *sources, unsigned count)
+static int dma_ranges(int fd, unsigned direction, const struct pacha_dma_source *sources,
+                      unsigned count, uint64_t iova)
 {
-    struct pacha_dma a = {{-1, 0, R_CONFIG | R_DUP}, {BASE + 2 * P, count}, direction};
+    struct pacha_dma a = {{-1, 0, R_CONFIG | R_DUP}, {BASE + 2 * P, count}, direction, iova};
     struct user_span span = {0};
     size_t bytes = count * sizeof *sources;
     assert(user_pin(sys_space(caller), a.sources.address, bytes, true, &span) == OK);
@@ -410,6 +414,15 @@ static int dma_map(int fd, unsigned direction, const int32_t *sources, unsigned 
     user_unpin(&span);
     int rc = device(PACHA_DEVICE_MAP, fd, &a);
     return rc ? rc : result.dma_result.fd;
+}
+
+static int dma_map(int fd, unsigned direction, const int32_t *fds, unsigned count)
+{
+    struct pacha_dma_source sources[PACHA_BATCH];
+    assert(count <= PACHA_BATCH);
+    for (unsigned i = 0; i < count; ++i)
+        sources[i] = (struct pacha_dma_source){fds[i], 2, 0};
+    return dma_ranges(fd, direction, sources, count, 0);
 }
 
 static int dma_owner(void)
@@ -489,6 +502,19 @@ static int map_shared(int pool, int32_t fd)
     assert(dma_map(pool, PACHA_FROM_DEVICE, &fd, 1) == BUSY);
     assert(!page_pinned(first->page) && !first->dirty);
     last->writeback = 0;
+    struct pacha_dma_source one = {fd, 1, P};
+    uint64_t at = DMA_BASE + 7 * P;
+    assert(dma_ranges(pool, PACHA_FROM_DEVICE, &one, 1, at + 1) == INVALID);
+    assert(dma_ranges(pool, PACHA_FROM_DEVICE, &one, 1, at + P) == INVALID);
+    one.offset = UINT64_MAX - P + 1;
+    assert(dma_ranges(pool, PACHA_FROM_DEVICE, &one, 1, at) == INVALID);
+    one.offset = P;
+    int part = dma_ranges(pool, PACHA_FROM_DEVICE, &one, 1, at);
+    assert(part >= 0 && result.dma_result.iova == at);
+    assert(!page_pinned(first->page) && !first->dirty && page_pinned(last->page) && last->dirty);
+    assert(dma_ranges(pool, PACHA_FROM_DEVICE, &one, 1, at) == BUSY);
+    close_fd(part);
+    assert(!page_pinned(last->page));
     int mapping = dma_map(pool, PACHA_FROM_DEVICE, &fd, 1);
     assert(mapping >= 0 && result.dma_result.iova == DMA_BASE && first->dirty && last->dirty);
     assert(memory_discard(m, 0, P) == BUSY && memory_resize(m, 0) == BUSY);
@@ -573,7 +599,21 @@ static void dma_lifetime(void)
     stale = submitted;
     delayed = false;
     assert(device(PACHA_DEVICE_ENABLE, fd, &(uint64_t){1}) == OK && active);
+    /* 別の要求が残ったまま追加・撤去する。古い完了でIOVAを再利用しない。 */
+    int extra = dma_map(pool, PACHA_TO_DEVICE, &shared, 1);
+    assert(extra >= 0 && active);
+    stale = submitted;
+    delayed = true;
+    assert(device(PACHA_DEVICE_ENABLE, fd, &(uint64_t){1}) == AGAIN && active);
+    delayed = false;
+    assert(device(PACHA_DEVICE_ENABLE, fd, &(uint64_t){1}) == OK && active);
+    stale = submitted;
+    delayed = true;
+    assert(device(PACHA_DEVICE_QUIESCE, extra, &(uint64_t){PACHA_RETIRE}) == AGAIN && active);
     assert(dma_map(pool, PACHA_TO_DEVICE, &shared, 1) == BUSY);
+    delayed = false;
+    assert(device(PACHA_DEVICE_QUIESCE, extra, &(uint64_t){PACHA_RETIRE}) == OK && active);
+    close_fd(extra);
     const struct capability *cap = sys_cap(caller, buf);
     struct frame *page = ((struct shared_memory *)cap->object)->records->page;
     cpu_unmap_during_dma(cap);

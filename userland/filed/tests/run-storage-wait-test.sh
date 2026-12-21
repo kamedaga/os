@@ -12,6 +12,6 @@ mkdir -p "$out"
   -Iuserland/filed/include -Iuserland/libipc/include -Iuserland/libpacha/include \
   -Iuserland/libcapsule/include \
   -Iuserland/personality/include -Iuserland/storage/include \
-  userland/filed/tests/storage_wait_test.c userland/kobox2_adapter/ipc.c \
+  userland/filed/tests/storage_wait_test.c userland/filed/tests/management_peer.c \
   -o "$out/storage-wait-test"
 timeout 20 "$out/storage-wait-test"

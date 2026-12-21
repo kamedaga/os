@@ -1,27 +1,54 @@
-# PachaOS musl port
+# PachaOS native musl
 
-ここには musl の PachaOS native port に必要な glue を置く。
+## 静的プログラムの起動
 
-## Design
+リポジトリ直下で次を実行する。Clang、LLD と[カーネル起動試験の環境](../../pacha_docs/build.md)を使う。
 
-- static link を最初の対象にする。
-- syscall ABI は PachaOS native ABI を直接使う。
-- `libipc` と `libcapsule` は libc に混ぜず、daemon が明示的に link する library として分離する。
-- filesystem syscall は filed を経由して sandbox の Linux VFS へ渡す。
-- malloc は `mmap(MAP_ANONYMOUS)` を土台にする。
-- thread/TLS は kernel の fd-based thread syscall と `thread_set_fs_base` を使う。
-
-## Planned Files
-
-```text
-pachaos/
-  include/       # PachaOS native ABI headers used by the port scaffold
-  syscall/       # small OS syscall entry points not provided by musl target files
-  smoke/         # first static smoke programs
-  build/         # WSL clang build scripts
+```sh
+python3 -B musl/pachaos/smoke/boot.py
 ```
 
-## ABI Boundary
+`.artifacts/musl-phase1/` に sysroot を含む `libc/`、試験 ELF、ビルドログを作る。
+既定のシリアルログは `boot/*.log`。1・2・4 CPU で [initial.c](smoke/initial.c) を
+実行し、初期スタック、TLS、errno、標準入出力、ヒープ、匿名写像、終了時のページ回収を確認する。
+[protection.c](smoke/protection.c) は読み取り専用にしたページへの書き込みを試す。
+この試験だけは対象アドレスでのページフォルトと終了値 -11 が成功条件になる。
+
+任意の C ファイルを同じ libc とリンクして起動イメージに組み込む例。
+
+```sh
+out="$PWD/.artifacts/musl-phase1"
+PACHAOS_MUSL_LIBC_DIR="$out/libc" PACHAOS_MUSL_APP_SOURCE="$PWD/example.c" \
+  bash musl/pachaos/build/build-smokes.sh "$out/example.elf"
+(cd kernel && zig build kernel -Dinitial-elf="$out/example.elf")
+```
+
+## 起動と資源の所有権
+
+[bootstrap](../../userland/bootstrap/launch.c) が子 Task に x86-64 静的
+`ET_EXEC` をロードし、64 KiB のスタックに argv、空の環境、補助ベクタを置く。
+`argv[0]` は `initial`。子の終了を待ち、同じ終了値でローダーも終了する。
+
+| 子の FD | 用途 |
+|---:|---|
+| 0 | 書き手のいないパイプ。読み取りは EOF |
+| 1・2 | カーネルログへの書き込み |
+| 3 | 自己 Task の MAP 権限。libc の写像操作用に予約 |
+
+[syscall/core.c](syscall/core.c) が musl 内部の呼び出しを公開 ABI に変換する。
+初期スレッドの FS ベースは thread.tls で設定する。TLS 初期化中にも使うため、
+変換層は負のエラー番号を返し、errno の更新は musl に任せる。
+mallocng は匿名 mmap と mprotect で管理領域とヒープを確保する。
+共有匿名写像では作成した Memory の FD を map の成否にかかわらず閉じる。
+
+この構成は filed、rootfs、libipc を必要としない。ファイル操作、pthread による
+スレッド生成、動的リンクは未移植。未対応の syscall は原則 ENOSYS を返す。
+
+## 旧ランタイムの資料
+
+以下は旧 ABI 向けの実装記録で、上記の静的ビルドには適用しない。
+
+### ABI Boundary
 
 musl port が直接使う kernel ABI は、process/thread、runtime、fd、mmap/munmap、futex に限定する。
 daemon の IPC と capsule は `libipc` / `libcapsule` 経由で使う。
@@ -47,23 +74,6 @@ handle は共有の可変長 codec を使い、bootstrap VMO の handle 欄を f
 が patch する。成功後は親の handle だけを close し、子の duplicate を
 残す。same-PID POSIX exec と MAP_SHARED の page-cache coherence は
 この cutover では実装せず、後者は EOPNOTSUPP を返す。
-
-## Current Scaffold
-
-`build/build-smokes.sh` builds a small PachaOS musl sysroot and links a
-static smoke ELF at:
-
-```text
-.artifacts/musl-pachaos/hello-libc-scaffold.elf
-```
-
-The sysroot contains upstream musl headers, PachaOS arch bits, generated
-`bits/alltypes.h` / `bits/syscall.h`, `crt1.o` / `crti.o` / `crtn.o`, and
-`libc.a`. Smoke programs are linked through the compiler's normal musl driver
-path instead of `-nostdlib`; PachaOS-specific code is limited to the
-PachaOS target bits and OS syscall glue. The syscall translation lives in
-`musl/pachaos/syscall`, outside upstream; `build/runtime.mk` consumes the
-upstream makefile unchanged and replaces only native port objects/includes.
 
 `build/build-runtime.sh` builds the fuller PachaOS native musl runtime:
 

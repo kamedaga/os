@@ -57,7 +57,7 @@ func TestCreateSeed0rootProfileScratchUsesUniqueLockedSnapshots(t *testing.T) {
 		if got := string(data); got != snapshot.want {
 			t.Fatalf("snapshot %s = %q, want %q", snapshot.path, got, snapshot.want)
 		}
-		if !strings.HasPrefix(snapshot.path, filepath.Join(artifacts, "seed0root-profile-")) {
+		if !strings.HasPrefix(snapshot.path, filepath.Join(artifacts, "boot-profile-")) {
 			t.Fatalf("snapshot path is not run-specific: %s", snapshot.path)
 		}
 	}
@@ -94,7 +94,7 @@ func TestCreateSeed0rootProfileScratchFailsBeforeWritingWhenSourceBusy(t *testin
 		t.Fatal(err)
 	}
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), "seed0root-profile-") {
+		if strings.HasPrefix(entry.Name(), "boot-profile-") {
 			t.Fatalf("busy snapshot left scratch directory %s", entry.Name())
 		}
 	}

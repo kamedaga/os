@@ -35,9 +35,9 @@ int gpud_gpu_rpc_call(struct gpud_gpu_rpc *rpc, unsigned int queue,
     const unsigned char *request, size_t request_size,
     unsigned char *reply, size_t reply_capacity, size_t *reply_size);
 int gpud_gpu_rpc_take_mapping(struct gpud_gpu_rpc *rpc,
-    uint64_t correlation, uint64_t exchange_id, struct pacha_ipc_fd *fd);
+    uint64_t correlation, uint64_t exchange_id, struct ph_ipc_fd *fd);
 int gpud_gpu_rpc_take_dma_buf(struct gpud_gpu_rpc *rpc,
-    uint64_t correlation, uint64_t exchange_id, struct pacha_ipc_fd *fd);
+    uint64_t correlation, uint64_t exchange_id, struct ph_ipc_fd *fd);
 /* Typed object control: Linux CPU access flags and exporter errno, independent
  * of the lifetime of the exporting DRM open-file description. */
 int gpud_gpu_rpc_prime_cpu_sync(struct gpud_gpu_rpc *rpc,

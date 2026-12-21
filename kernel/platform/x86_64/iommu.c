@@ -82,6 +82,31 @@ static uint64_t pte(const struct iommu *unit, uint64_t pa, uint64_t access, uint
     return unit->amd ? pa | (access << 61) | (next << 9) | 1 : pa | access;
 }
 
+static void write_leaves(const struct iommu *unit, uint64_t *leaves,
+                         const struct device *d, bool remove)
+{
+    uint64_t index = (d->range.address - DMA_BASE) / PAGE_SIZE;
+    for (unsigned i = 0; i < d->mapping.count; ++i) {
+        struct frame *f = d->mapping.pins[i].frame;
+        uint64_t value = remove ? 0 : pte(unit, frame_phys(f->pool, f), d->mapping.direction, 0);
+        __atomic_store_n(&leaves[index + i], value, __ATOMIC_RELEASE);
+    }
+}
+
+static void update_leaves(const struct device_slot *s, const struct dma_domain *domain)
+{
+    const struct iommu *unit = controller(s);
+    uint64_t *table = (uint64_t *)((uintptr_t)domain->tables + context_bytes(s));
+    uint64_t *leaves = table + (unit->levels - 1) * ENTRIES;
+    for (const struct device *d = domain->maps; d; d = d->mapping.next) {
+        if (domain->removing ? d != domain->removing : d->mapping.published)
+            continue;
+        write_leaves(unit, leaves, d, domain->removing != NULL);
+        uint64_t index = (d->range.address - DMA_BASE) / PAGE_SIZE;
+        iommu_clean(&leaves[index], d->mapping.count * sizeof *leaves);
+    }
+}
+
 static uint64_t build(const struct device_slot *s, const struct dma_domain *domain)
 {
     /* IOVAは先頭1GiBに収まる。上位表は各一枚、2MiBごとに葉を一枚使う。
@@ -97,13 +122,8 @@ static uint64_t build(const struct device_slot *s, const struct dma_domain *doma
     uint64_t *leaves = directory + ENTRIES;
     for (unsigned i = 0; i * LEAF_BYTES < domain->limit; ++i)
         directory[DMA_BASE / LEAF_BYTES + i] = pte(unit, (uintptr_t)&leaves[i * ENTRIES] - unit->direct, 3, 1);
-    for (const struct device *d = domain->maps; d; d = d->mapping.next) {
-        uint64_t index = (d->range.address - DMA_BASE) / PAGE_SIZE;
-        for (unsigned i = 0; i < d->mapping.count; ++i) {
-            struct frame *f = d->mapping.pins[i].frame;
-            leaves[index + i] = pte(unit, frame_phys(f->pool, f), d->mapping.direction, 0);
-        }
-    }
+    for (const struct device *d = domain->maps; d; d = d->mapping.next)
+        write_leaves(unit, leaves, d, false);
     /* 二次バスのコンテキスト表も未使用部分まで0を主記憶へ反映してから公開する。 */
     iommu_clean(domain->tables, bytes);
     return root;
@@ -141,17 +161,22 @@ static int switch_table(struct device_slot *s, const struct dma_domain *domain,
     struct pci_function *p = (struct pci_function *)s;
     struct iommu *unit = p->iommu;
     struct in_flight *flight = &unit->flight;
-    p->blocked = true;
-    if (!pci_apply(p) || config_read(p, 0, 4) != s->info.start)
-        return hold(p, operation, "PCI command or identity mismatch");
-    if (!unit->ready(unit))
-        return hold(p, operation, "IOMMU register mismatch");
-    if (pci_pending(p)) {
-        if (!p->stop_deadline)
-            p->stop_deadline = now() + 100000000;
-        return now() < p->stop_deadline ? AGAIN : hold(p, operation, "PCI transactions pending");
+    bool live = domain && domain->state == DMA_ON;
+    if (!live) {
+        p->blocked = true;
+        if (!pci_apply(p) || config_read(p, 0, 4) != s->info.start)
+            return hold(p, operation, "PCI command or identity mismatch");
+        if (!unit->ready(unit))
+            return hold(p, operation, "IOMMU register mismatch");
+        if (pci_pending(p)) {
+            if (!p->stop_deadline)
+                p->stop_deadline = now() + 100000000;
+            return now() < p->stop_deadline ? AGAIN : hold(p, operation, "PCI transactions pending");
+        }
+        p->stop_deadline = 0;
+    } else if (!unit->ready(unit) || config_read(p, 0, 4) != s->info.start) {
+        return hold(p, operation, "Live DMA identity or IOMMU mismatch");
     }
-    p->stop_deadline = 0;
     int error = completion(unit);
     if (!error && p->completed != operation) {
         /* 完了語はVT-dで32ビット。前の書込みとHeadの進行を確認した組だけを
@@ -164,7 +189,9 @@ static int switch_table(struct device_slot *s, const struct dma_domain *domain,
         uint64_t *word = (uint64_t *)(unit->direct + unit->completion);
         *word = 0;
         iommu_clean(word, sizeof *word);
-        unit->publish(p, domain ? build(s, domain) : 0, flight->token);
+        if (live)
+            update_leaves(s, domain);
+        unit->publish(p, domain && !live ? build(s, domain) : 0, flight->token, live);
         error = completion(unit);
     }
     if (error)

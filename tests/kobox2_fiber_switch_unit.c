@@ -22,7 +22,7 @@ _Noreturn void ph_fail(const char *file, unsigned line, uint64_t result) {
     fprintf(stderr, "%s:%u result=%llu\n", file, line, (unsigned long long)result);
     abort();
 }
-void ph_exception(struct pacha_native_fault_frame *frame) { (void)frame; abort(); }
+void ph_exception(struct pacha_signal_frame *frame) { (void)frame; abort(); }
 void ph_dispatch_notifications(void) { abort(); }
 void *ph_alloc(size_t size) {
     void *memory = aligned_alloc(PH_PAGE_SIZE, (size + PH_PAGE_SIZE - 1) & ~(PH_PAGE_SIZE - 1));
@@ -33,12 +33,10 @@ void *ph_alloc(size_t size) {
     return memory;
 }
 void ph_free(void *base, size_t size) { (void)size; free(base); }
-long pacha_syscall3(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    assert(nr == PACHA_VM_SYSCALL_MPROTECT && a && b == PH_PAGE_SIZE && !c);
-    return 0;
-}
+int ph_guard_page(void *base) { assert(base); return 0; }
+int ph_join_thread(int fd) { (void)fd; abort(); }
+_Noreturn void ph_exit_thread(void) { abort(); }
 
-/* Origin-thread join paths; no origin thread exists in this test. */
 long pacha_syscall1(uint64_t nr, uint64_t a) { (void)nr; (void)a; abort(); }
 long pacha_syscall2(uint64_t nr, uint64_t a, uint64_t b) { (void)nr; (void)a; (void)b; abort(); }
 long pacha_syscall4(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {

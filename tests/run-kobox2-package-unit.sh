@@ -7,7 +7,7 @@ out="$repo_root/.artifacts/tests/kobox2-package-unit/${CC:-cc}"
 mkdir -p "$out"
 sandbox="$repo_root/kobox2/linux-sandbox/kobox"
 protocol="$repo_root/kobox2/protocol"
-sources=("$repo_root/tests/kobox2_package_unit.c" "$repo_root/userland/kobox2_adapter/package.c"
+sources=("$repo_root/tests/kobox2_package_unit.c"
   "$sandbox/boot/package.c" "$sandbox/arch/x86_64/elf.c"
   "$protocol/src/closure_manifest.c" "$protocol/src/resource_grant.c" "$protocol/src/sha256.c")
 "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra -Werror -Wpedantic \
@@ -16,6 +16,6 @@ sources=("$repo_root/tests/kobox2_package_unit.c" "$repo_root/userland/kobox2_ad
   -I "$sandbox" -I "$protocol/include" -I "$protocol/generated/include" \
   "${sources[@]}" -o "$out/package-unit"
 "$out/package-unit" | tee "$out/result.log"
-sha256sum "${sources[@]}" "$repo_root/userland/kobox2_adapter/package.h" \
+sha256sum "$repo_root/userland/kobox2_adapter/package.c" "${sources[@]}" "$repo_root/userland/kobox2_adapter/package.h" \
   "$repo_root/userland/kobox2_adapter/bootstrap.h" "$repo_root/tests/run-kobox2-package-unit.sh" \
   >"$out/inputs.sha256"

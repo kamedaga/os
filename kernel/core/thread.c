@@ -95,6 +95,7 @@ void thread_finish(struct thread *th)
     if (th->state == READY)
         queue_remove(th);
     th->state = DEAD;
+    watch_exit(&th->watches);
     th->cpu = NULL;
     th->wait.state = IDLE;
     task_detach(th);

@@ -1,65 +1,25 @@
 /* SPDX-License-Identifier: MIT */
 #include "device_pci.h"
-#include "boot.h"
-#include <pacha/syscall.h>
+#include "../../abi/include/pacha/invoke.h"
+#if __has_include(<errno.h>)
 #include <errno.h>
-#include <string.h>
+#else
+#include <bits/errno.h>
+#endif
 
 #define PH_PCI_PAGE_SIZE 4096ul
 
-long ph_pci_export_pages(struct ph_pci *pci, uint64_t *pages, size_t count,
-                        unsigned int protection, enum kobox_mmio_cache cache) {
-    if (!pci || !pci->admitted || !pages || !count ||
-        count > SIZE_MAX / PH_PCI_PAGE_SIZE ||
-        !(protection & KOBOX_LINUX_MEMORY_READ) ||
-        protection & ~(KOBOX_LINUX_MEMORY_READ | KOBOX_LINUX_MEMORY_WRITE) ||
-        (cache != KOBOX_MMIO_UC && cache != KOBOX_MMIO_WC)) {
-        ph_boot_log_gpu_bar_export_failure(1, PACHA_SYSCALL_ERR_INVALID,
-            KOBOX_PCI_MEMORY_WINDOWS, protection, cache, count, 0, 0);
-        return PACHA_SYSCALL_ERR_INVALID;
-    }
-    const uint64_t first_page = pages[0];
-    const uint64_t last_page = pages[count - 1];
-    for (unsigned int bar = 0; bar < KOBOX_PCI_MEMORY_WINDOWS; ++bar) {
-        const struct pacha_capsule_bar_info *info = &pci->bars[bar];
-        if (!info->size || info->end > UINT64_MAX - PH_PCI_PAGE_SIZE) continue;
-        const uint64_t first = info->start & ~(uint64_t)(PH_PCI_PAGE_SIZE - 1);
-        const uint64_t end = (info->end + PH_PCI_PAGE_SIZE) &
-            ~(uint64_t)(PH_PCI_PAGE_SIZE - 1);
-        size_t i;
-        for (i = 0; i < count; ++i) {
-            if (pages[i] > UINT64_MAX / PH_PCI_PAGE_SIZE) break;
-            const uint64_t physical = pages[i] * PH_PCI_PAGE_SIZE;
-            if (physical < first || physical >= end) break;
-        }
-        if (i != count) continue;
-        for (i = 0; i < count; ++i) pages[i] = pages[i] * PH_PCI_PAGE_SIZE - first;
-        uint64_t flags = PACHA_CAPSULE_MMIO_EXPORT_VMO |
-            (cache == KOBOX_MMIO_WC ? PACHA_CAPSULE_MMIO_CACHE_WC : PACHA_CAPSULE_MMIO_CACHE_UC);
-        if (!(protection & KOBOX_LINUX_MEMORY_WRITE)) flags |= PACHA_CAPSULE_MMIO_READ_ONLY;
-        long result = pacha_syscall6(PACHA_CAPSULE_SYSCALL_DERIVE_MMIO,
-            pci->config.device_fd, bar, (uintptr_t)pages,
-            count * PH_PCI_PAGE_SIZE, flags, 0);
-        if (result < 16)
-            ph_boot_log_gpu_bar_export_failure(3, result, bar,
-                protection, cache, count, first_page, last_page);
-        return result;
-    }
-    ph_boot_log_gpu_bar_export_failure(2, PACHA_SYSCALL_ERR_INVALID,
-        KOBOX_PCI_MEMORY_WINDOWS, protection, cache, count,
-        first_page, last_page);
-    return PACHA_SYSCALL_ERR_INVALID;
-}
-
-static int native_status(long result) {
+static int native_status(int result)
+{
     switch (result) {
     case 0: return 0;
-    case PACHA_SYSCALL_ERR_INVALID: return -EINVAL;
-    case PACHA_SYSCALL_ERR_NOT_READY: return -EBUSY;
-    case PACHA_SYSCALL_ERR_ALLOC: return -ENOMEM;
-    case PACHA_SYSCALL_ERR_MAP: return -EIO;
-    case PACHA_SYSCALL_ERR_CLOSED: return -ENODEV;
-    default: return -EPROTO;
+    case PACHA_INVALID: return -EINVAL;
+    case PACHA_NO_MEMORY: return -ENOMEM;
+    case PACHA_BUSY: return -EBUSY;
+    case PACHA_DENIED: return -EACCES;
+    case PACHA_BAD_FD: return -ENODEV;
+    case PACHA_QUOTA: return -ENOSPC;
+    default: return -EIO;
     }
 }
 
@@ -70,14 +30,14 @@ static int config_range(uint32_t offset, uint32_t width) {
 
 static int config_read_raw(struct ph_pci *pci, uint32_t offset, uint32_t width,
     uint32_t *out) {
-    uint32_t value = 0;
-
     if (!pci->admitted) return -ENODEV;
     if (!out || !config_range(offset, width)) return -EINVAL;
-    int result = native_status(pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_CONFIG_READ,
-        pci->config.device_fd, offset, (uintptr_t)&value, width));
-    if (!result) *out = value;
-    return result;
+    struct pacha_access query = {.space = PACHA_PCI_CONFIG, .offset = offset, .width = width};
+    uint64_t value;
+    int rc = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_ACCESS, pci->config.device_fd,
+                          &query, sizeof query, &value, sizeof value);
+    if (!rc) *out = value;
+    return native_status(rc);
 }
 
 static bool bar_access(uint32_t offset) {
@@ -100,10 +60,12 @@ static int config_read(void *context, uint32_t offset, uint32_t width, uint32_t 
     }
     int result = config_read_raw(pci, offset, width, out);
     if (result) return result;
-    /* BAR resources remain MMIO-only. The VGA legacy alias is independent;
-     * hide optional I/O BARs, including all-ones sizing probes, so Linux
-     * cannot claim ports absent from its granted resource interface. */
-    if (offset == 0x04 && pci->hidden_io_bars && !pci->legacy_vga_io) *out &= ~1u;
+    if (offset == 4) {
+        /* 実機のバスマスタと割込みはDMA・IRQの寿命に従う。Linuxには要求値を返す。 */
+        *out = (*out & ~0xffffu) | (pci->command & access_mask(width));
+    } else if (offset == 5) {
+        *out = pci->command >> 8;
+    }
     return 0;
 }
 
@@ -112,9 +74,7 @@ static int config_write(void *context, uint32_t offset, uint32_t width, uint32_t
 
     if (!pci->admitted) return -ENODEV;
     if (!config_range(offset, width)) return -EINVAL;
-    /* Ordinary MMIO profiles cannot re-enable I/O decode. A root VGA must
-     * retain its separately checked implicit legacy alias; its optional I/O
-     * BAR still stays immutable and hidden from Linux's resource scan. */
+    /* Linuxのサイズ照会で実機のBARを変更すると、ほかの装置と衝突し得る。 */
     if (bar_access(offset)) {
         unsigned i = (offset - 0x10) / 4;
         if (pci->hidden_io_bars & (1u << i)) return 0;
@@ -128,21 +88,40 @@ static int config_write(void *context, uint32_t offset, uint32_t width, uint32_t
         pci->sizing_bars &= ~(1u << i);
         return 0;
     }
-    if (offset == 0x04 && pci->hidden_io_bars && !pci->legacy_vga_io) value &= ~1u;
-    return native_status(pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_CONFIG_WRITE,
-        pci->config.device_fd, offset, (uintptr_t)&value, width));
+    if (offset == 4 || offset == 5) {
+        unsigned shift = (offset - 4) * 8;
+        uint32_t mask = access_mask(width) << shift;
+        uint16_t next = (pci->command & ~mask) | ((value << shift) & mask);
+        if (pci->hidden_io_bars && !pci->legacy_vga_io) next &= ~1u;
+        if ((next ^ pci->command) & ~0x407u) return -EACCES;
+        pci->command = next;
+        return 0;
+    }
+    uint32_t current;
+    int rc = config_read_raw(pci, offset, width, &current);
+    if (rc) return rc;
+    return current == (value & access_mask(width)) ? 0 : -EACCES;
+}
+
+/* 予約領域とMMIOの交換を1回のmemory.mapで行う。別の割当てが入れる穴を作らない。 */
+static int replace_window(const struct ph_pci *pci, uintptr_t address, size_t length,
+                          int source, uint32_t prot)
+{
+    struct pacha_mapping region = {
+        .address = address, .bytes = length, .source = source, .placement = PACHA_REPLACE,
+        .private_copy = source == PACHA_NO_FD, .protection = prot, .ceiling = prot,
+    };
+    struct pacha_list list = {(uintptr_t)&region, 1};
+    uint64_t placed;
+    int result = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, pci->config.task_fd,
+                              &list, sizeof list, &placed, sizeof placed);
+    return native_status(result);
 }
 
 static int memory_map(void *context, void *address, uint64_t physical,
     size_t length, unsigned int protection, enum kobox_mmio_cache cache) {
-    static const uint64_t cache_flags[] = {
-        [KOBOX_MMIO_UC] = PACHA_CAPSULE_MMIO_CACHE_UC,
-        [KOBOX_MMIO_UC_MINUS] = PACHA_CAPSULE_MMIO_CACHE_UC_MINUS,
-        [KOBOX_MMIO_WC] = PACHA_CAPSULE_MMIO_CACHE_WC,
-        [KOBOX_MMIO_WB] = PACHA_CAPSULE_MMIO_CACHE_WB,
-        [KOBOX_MMIO_WT] = PACHA_CAPSULE_MMIO_CACHE_WT,
-        [KOBOX_MMIO_WP] = PACHA_CAPSULE_MMIO_CACHE_WP,
-    };
+    if (cache != KOBOX_MMIO_UC && cache != KOBOX_MMIO_UC_MINUS)
+        return -EOPNOTSUPP;
     struct ph_pci *pci = context;
     const struct ph_pci_config *config = &pci->config;
     const uintptr_t target = (uintptr_t)address;
@@ -154,8 +133,7 @@ static int memory_map(void *context, void *address, uint64_t physical,
     if (!target || !length || (target | physical | length) % PH_PCI_PAGE_SIZE ||
         target > UINTPTR_MAX - length || physical > UINT64_MAX - length ||
         !(protection & KOBOX_LINUX_MEMORY_READ) ||
-        protection & ~(KOBOX_LINUX_MEMORY_READ | KOBOX_LINUX_MEMORY_WRITE) ||
-        (unsigned int)cache >= sizeof(cache_flags) / sizeof(cache_flags[0])) return -EINVAL;
+        protection & ~(KOBOX_LINUX_MEMORY_READ | KOBOX_LINUX_MEMORY_WRITE)) return -EINVAL;
     if (target < base || target - base >= config->reservation_size ||
         length > config->reservation_size - (target - base)) return -ERANGE;
 
@@ -171,7 +149,7 @@ static int memory_map(void *context, void *address, uint64_t physical,
     if (!slot) return -ENOSPC;
 
     for (unsigned int bar = 0; bar < KOBOX_PCI_MEMORY_WINDOWS; ++bar) {
-        const struct pacha_capsule_bar_info *info = &pci->bars[bar];
+        const struct ph_bar *info = &pci->bars[bar];
         if (!info->size) continue;
         const uint64_t first_page = info->start & ~(uint64_t)(PH_PCI_PAGE_SIZE - 1);
         const uint64_t end_page = (info->end + PH_PCI_PAGE_SIZE) &
@@ -179,14 +157,20 @@ static int memory_map(void *context, void *address, uint64_t physical,
         if (physical < first_page || physical >= end_page ||
             length > end_page - physical) continue;
 
-        uint64_t flags = PACHA_CAPSULE_MMIO_REPLACE_EXISTING | cache_flags[cache];
-        if (!(protection & KOBOX_LINUX_MEMORY_WRITE)) flags |= PACHA_CAPSULE_MMIO_READ_ONLY;
-        long fd = pacha_syscall6(PACHA_CAPSULE_SYSCALL_DERIVE_MMIO,
-            config->device_fd, bar, target, length, flags, physical - first_page);
-        if (fd < 16 || fd >= PACHA_THREAD_SELF_FD) {
-            return fd == 0 ? -EPROTO : native_status(fd);
-        }
-        *slot = (struct ph_pci_mapping){.address = target, .length = length, .fd = (pacha_fd_t)fd};
+        int write = protection & KOBOX_LINUX_MEMORY_WRITE;
+        struct pacha_mmio mmio = {
+            .create = {PACHA_NO_FD, 0, PACHA_R_READ | (write ? PACHA_R_WRITE : 0)},
+            .range = {physical, length}, .attributes = PACHA_UC,
+        };
+        int view = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_MMIO, config->device_fd,
+                                &mmio, sizeof mmio, NULL, 0);
+        if (view < 0) return native_status(view);
+        int rc = replace_window(pci, target, length, view, PACHA_VM_READ | (write ? PACHA_VM_WRITE : 0));
+        /* 成功後は写像が参照を保持する。失敗時にも一時FDは残さない。 */
+        if (pacha_invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, view, NULL, 0, NULL, 0))
+            __builtin_trap();
+        if (rc) return rc;
+        *slot = (struct ph_pci_mapping){.address = target, .length = length};
         return 0;
     }
     return -ERANGE;
@@ -199,8 +183,8 @@ static int memory_unmap(void *context, void *address, size_t length) {
         struct ph_pci_mapping *mapping = &pci->config.mappings[i];
         if (!length || mapping->address != (uintptr_t)address || mapping->length != length)
             continue;
-        int result = native_status(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, mapping->fd));
-        if (result) return result; /* Keep ownership; Linux must not reuse it. */
+        int result = replace_window(pci, mapping->address, length, PACHA_NO_FD, 0);
+        if (result) return result;
         *mapping = (struct ph_pci_mapping){0};
         return 0;
     }
@@ -217,15 +201,12 @@ static int discover_bars(struct ph_pci *pci) {
     if (result) return result;
     result = config_read_raw(pci, 4, 2, &command);
     if (result) return result;
-    /* A standard root VGA has implicit legacy ports independent of its I/O
-     * BAR. Retain firmware's enabled decode so unmodified vgaarb can own it;
-     * the kernel revalidates the entire route for every byte transaction.
-     * Do not expose/enable the unrelated optional I/O BAR to Linux. */
+    pci->command = command;
     pci->legacy_vga_io = !pci->config.segment && !pci->config.bus &&
         (class_revision >> 8) == 0x030000 && (command & 1u);
 
     for (unsigned int bar = 0; bar < KOBOX_PCI_MEMORY_WINDOWS; ++bar) {
-        struct pacha_capsule_bar_info *info = &pci->bars[bar];
+        struct ph_bar *info = &pci->bars[bar];
         uint32_t raw;
         result = config_read_raw(pci, 0x10 + bar * 4, 4, &raw);
         if (result) return result;
@@ -236,15 +217,18 @@ static int discover_bars(struct ph_pci *pci) {
         }
         if (((raw >> 1) & 3) == 1 || ((raw >> 1) & 3) == 3)
             return -EOPNOTSUPP; /* No obsolete MMIO BAR emulation. */
-        long words = pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_BAR_INFO,
-            pci->config.device_fd, bar, (uintptr_t)info, 4);
-        if (words != 4) return words ? native_status(words) : -EPROTO;
-        if (!(info->flags & PACHA_CAPSULE_BAR_MEM) || !info->size || !info->start ||
-            info->start > UINT64_MAX - info->size ||
-            info->end != info->start + info->size - 1 ||
-            info->end > UINT64_MAX - PH_PCI_PAGE_SIZE) return -EPROTO;
+        struct pacha_resource resource;
+        uint64_t index = bar;
+        int rc = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_INSPECT, pci->config.device_fd,
+                              &index, sizeof index, &resource, sizeof resource);
+        if (rc) return native_status(rc);
+        if (resource.kind != PACHA_MMIO_BAR || !resource.bytes || !resource.start ||
+            resource.start > UINT64_MAX - resource.bytes ||
+            resource.start + resource.bytes > UINT64_MAX - PH_PCI_PAGE_SIZE + 1 ||
+            (resource.start & 0xfffffff0u) != (raw & 0xfffffff0u)) return -EPROTO;
+        *info = (struct ph_bar){resource.start, resource.bytes, resource.start + resource.bytes - 1};
         for (unsigned int prior = 0; prior < bar; ++prior) {
-            const struct pacha_capsule_bar_info *other = &pci->bars[prior];
+            const struct ph_bar *other = &pci->bars[prior];
             if (other->size && other->start <= info->end && info->start <= other->end)
                 return -EPROTO;
         }
@@ -261,40 +245,27 @@ static int discover_bars(struct ph_pci *pci) {
     }
     if (!pci->host.window_count)
         return pci->hidden_io_bars ? -EOPNOTSUPP : -ENODEV;
-    if (pci->hidden_io_bars && !pci->legacy_vga_io) {
-        uint32_t command;
-        result = config_read_raw(pci, 0x04, 2, &command);
-        if (result) return result;
-        if (command & 1u) {
-            command &= ~1u;
-            /* Port-I/O decoding may have been left on by firmware. Disable
-             * it before publishing the MMIO-only PCI view to Linux. */
-            result = native_status(pacha_syscall4(PACHA_CAPSULE_SYSCALL_PCI_CONFIG_WRITE,
-                pci->config.device_fd, 0x04, (uintptr_t)&command, 2));
-            if (result) return result;
-        }
-    }
+    if (pci->hidden_io_bars && !pci->legacy_vga_io) pci->command &= ~1u;
     return 0;
 }
 
-long ph_pci_port_io(void *context, uint16_t port, bool writing, uint8_t value) {
+long ph_pci_port_io(void *context, uint16_t port, bool writing, uint8_t value)
+{
     struct ph_pci *pci = context;
     if (!pci || !pci->admitted || !pci->legacy_vga_io) return -ENODEV;
-    if (!writing) return pacha_syscall3(PACHA_CAPSULE_SYSCALL_IO_READ,
-        pci->config.device_fd, port, 1);
-    const long result = pacha_syscall4(PACHA_CAPSULE_SYSCALL_IO_WRITE,
-        pci->config.device_fd, port, 1, value);
-    return result ? -EIO : 0;
+    struct pacha_access op = {
+        .space = PACHA_PORT_IO, .offset = port, .width = 1, .write = writing, .value = value,
+    };
+    uint64_t result = 0;
+    int rc = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_ACCESS, pci->config.device_fd,
+                          &op, sizeof op, &result, sizeof result);
+    return rc ? native_status(rc) : (long)result;
 }
 
-int ph_pci_init(struct ph_pci *pci, const struct ph_pci_config *config) {
-    struct pacha_capsule_info device = {0};
-    const uint64_t rights = PACHA_FD_RIGHT_QUERY | PACHA_FD_RIGHT_CONFIG_READ |
-        PACHA_FD_RIGHT_CONFIG_WRITE | PACHA_FD_RIGHT_DERIVE_MMIO |
-        PACHA_FD_RIGHT_MMIO_MAP_READ;
-
+int ph_pci_init(struct ph_pci *pci, const struct ph_pci_config *config)
+{
     if (!pci || !config || pci->config.generation || !config->generation ||
-        config->device_fd < 16 || config->device_fd >= PACHA_THREAD_SELF_FD ||
+        config->device_fd < 0 || config->task_fd < 0 ||
         config->segment > UINT16_MAX || config->bus > UINT8_MAX || config->devfn > UINT8_MAX ||
         !config->reservation || !config->reservation_size ||
         ((uintptr_t)config->reservation | config->reservation_size) % PH_PCI_PAGE_SIZE ||
@@ -302,15 +273,14 @@ int ph_pci_init(struct ph_pci *pci, const struct ph_pci_config *config) {
         !config->mappings || !config->mapping_capacity ||
         config->mapping_capacity > SIZE_MAX / sizeof(*config->mappings))
         return -EINVAL;
-    long words = pacha_syscall3(PACHA_CAPSULE_SYSCALL_QUERY,
-        config->device_fd, (uintptr_t)&device, 11);
-    if (words != 11) return words ? native_status(words) : -EPROTO;
-    if (device.kind != PACHA_CAPSULE_KIND_DEVICE || !device.device ||
-        (device.rights & rights) != rights) return -EACCES;
-    if (device.flags & PACHA_CAPSULE_DMA_QUARANTINED) return -ENODEV;
-
+    uint64_t index = PACHA_IRQ_INFO;
+    struct pacha_resource resource;
+    int rc = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_INSPECT, config->device_fd,
+                          &index, sizeof index, &resource, sizeof resource);
+    if (rc) return native_status(rc);
+    if (resource.kind != PACHA_INTERRUPTS) return -ENODEV;
     struct ph_pci candidate = {
-        .config = *config, .native_device = device.device, .admitted = 1,
+        .config = *config, .native_device = resource.id, .admitted = 1,
         .host = {.size = sizeof(candidate.host), .segment = config->segment,
             .bus = config->bus, .devfn = config->devfn,
             .config_read = config_read, .config_write = config_write,
@@ -318,7 +288,7 @@ int ph_pci_init(struct ph_pci *pci, const struct ph_pci_config *config) {
     };
     int result = discover_bars(&candidate);
     if (result) return result;
-    memset(config->mappings, 0, config->mapping_capacity * sizeof(*config->mappings));
+    __builtin_memset(config->mappings, 0, config->mapping_capacity * sizeof(*config->mappings));
     *pci = candidate;
     pci->host.context = pci;
     return 0;

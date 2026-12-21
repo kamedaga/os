@@ -7,7 +7,7 @@
 #define PH_BOOTSTRAP_MAX_ARTIFACTS 64u
 #define PH_BOOTSTRAP_MAX_RESOURCES 64u
 #define PH_BOOTSTRAP_MAX_ITEMS (2u + PH_BOOTSTRAP_MAX_ARTIFACTS + PH_BOOTSTRAP_MAX_RESOURCES)
-#define PH_BOOTSTRAP_BLOB_RIGHTS (PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_MAP_READ)
+#define PH_BOOTSTRAP_BLOB_RIGHTS (PACHA_R_INSPECT | PACHA_R_READ)
 
 /* Native launch protocol, not GPU wire opcodes. The two first blobs contain
  * the existing canonical closure manifest and resource grant. Artifacts then
@@ -27,7 +27,7 @@ struct ph_package_identity {
 };
 
 struct ph_bootstrap_item {
-    struct pacha_ipc_fd capability;
+    struct ph_ipc_fd capability;
     uint64_t size;
 };
 

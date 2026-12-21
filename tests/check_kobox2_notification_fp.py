@@ -12,9 +12,8 @@ GPR = set('endbr64 push pop mov movabs lea xor test cmp xchg add sub and or '
           'je jne jz jnz jmp ja jae jb jbe call ret nop nopl nopw cs data16 ud2 '
           'lock imul movslq movzbl movzwl movb movl movw cmpb cmpl cmpq '
           'testb testl addl inc incl incq dec decl sbb neg not sar shr shl sal sete setne seta cmove cmovne'.split())
-# The clock page reader converts KVM pvclock with 128-bit integer arithmetic
-# and an lfence-ordered rdtsc. None of these touch x87/MMX/SSE/AVX state.
-GPR |= set('lfence rdtsc mul shld shrd js jl jg cmova cmovb movsbl'.split())
+# カーネルが公開したTSCの換算には整数の乗除算と順序付きRDTSCを使う。
+GPR |= set('lfence rdtsc mul div shld shrd js jl jg cmova cmovb movsbl'.split())
 # A constant 64-bit integer memory store is printed as movq. MMX/SSE movq
 # still fails the operand register check below; the suffix alone is not SIMD.
 GPR |= {'movq', 'xadd'}
@@ -152,13 +151,13 @@ for argument in sys.argv[1:]:
     report = {'path': str(path), 'entries': {}, 'symbol_copies': {}}
     if re.search(r'\b(?:monotonic|mono_call)$', names, re.M) and not re.search(r'\bkobox_posix_monotonic_ns$', names, re.M):
         specialized = set(re.findall(r'\b(clock_ns\.[\w.]+)$', names, re.M))
-        clock_allowed = specialized | {'clock_ns', 'pacha_clock_read', 'pacha_syscall2', 'clock_mock', 'ph_tail_begin', 'ph_tail_end'}
+        clock_allowed = specialized | {'clock_ns', 'ph_read_clock', 'pacha_invoke', 'clock_mock', 'ph_tail_begin', 'ph_tail_end'}
         for symbol in ('ph_tail_begin', 'ph_tail_end'):
             if re.search(r'\b' + symbol + r'$', names, re.M):
                 report['entries'][symbol] = leaf(path, symbol, {'ph_current_cpu', 'ph_current_fiber'})
-        for symbol in ('monotonic', 'realtime', 'clock_ns', 'mono_call', 'real_call', 'invalid_call', 'pacha_clock_read', 'pacha_syscall2', 'clock_mock'):
+        for symbol in ('monotonic', 'realtime', 'clock_ns', 'mono_call', 'real_call', 'invalid_call', 'ph_read_clock', 'pacha_invoke', 'clock_mock'):
             if re.search(r'\b' + symbol + r'$', names, re.M):
-                report['entries'][symbol] = leaf(path, symbol, clock_allowed | {'ph_notifications_dispatch_preserved'}, syscall_leaf=symbol in ('pacha_clock_read', 'pacha_syscall2'))
+                report['entries'][symbol] = leaf(path, symbol, clock_allowed | {'ph_notifications_dispatch_preserved'}, syscall_leaf=symbol in ('pacha_invoke',))
         # Specialized static copies are part of the same ABI callgraph.
         for symbol in specialized:
             report['entries'][symbol] = leaf(path, symbol, clock_allowed)

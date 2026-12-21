@@ -17,6 +17,7 @@ union sys_record {
 #include "../../abi/include/pacha/layout.def"
 #undef PACHA_LAYOUT
     uint64_t words[PACHA_BATCH];
+    struct pacha_event events[PACHA_BATCH];
 };
 
 struct sys_context;
@@ -26,7 +27,7 @@ struct sys_runtime {
     struct scheduler *scheduler;
     struct device_bus *devices;
     struct futex_domain futexes;
-    struct slab nodes;
+    struct slab nodes, watches;
     /* 課金・Buddy・Slab・liveの公開を保護する。既存FDの利用時は取得不要。 */
     struct klock allocation;
     struct klock retirement;
@@ -55,7 +56,6 @@ struct sys_context {
     /* 可変長入出力は固定後に用意した領域だけを渡す。コールバック後に破棄する。 */
     const struct io_vec *vectors;
     uint32_t vector_count;
-    int32_t sources[PACHA_BATCH];
     /* ここから下は一回の呼出し専用。待機中も同じ場所に保持する。 */
     struct pacha_regs regs;
     struct object *target;

@@ -153,8 +153,8 @@ static void loan_and_wait(void)
     assert(space_fault(&space, va[1] + P, VM_READ, &pending) == LIMIT);
     struct page_request req;
     assert(pager_receive(&port, &req) == OK && req.id == id);
-    assert(pager_supply_fd(&port, id, &to, 0) == DENIED);
-    assert(pager_supply_fd(&port, id, &from, 0) == OK);
+    assert(pager_supply_fd(&port, id, &to, 0, false) == DENIED);
+    assert(pager_supply_fd(&port, id, &from, 0, false) == OK);
     assert(space_fault(&space, BASE, VM_READ, &pending) == BUSY);
     assert(memory_resize(&src, 0) == BUSY);
     assert(*access_page(&space, va[1], VM_READ) == 19);
@@ -162,6 +162,31 @@ static void loan_and_wait(void)
     assert(lender.used.pages == 1 && owner.used.pages == 0);
     assert(memory_discard(&dst, 0, P) == OK);
     assert(*access_page(&space, BASE, VM_READ) == 19);
+
+    /* 同時共有では先に存在した書込み可能な別名も再保護される。 */
+    assert(space_fault(&space, va[1], VM_READ, &id) == AGAIN);
+    assert(pager_receive(&port, &req) == OK);
+    assert(pager_supply_fd(&port, id, &from, 0, true) == OK);
+    assert(memory_resize(&src, 0) == BUSY && memory_resize(&dst, 4) == BUSY);
+    assert(pager_release(&port, &to) == DENIED);
+    struct capability manager = {&dst.object, R_RESIZE | R_PAGER};
+    assert(pager_release(&port, &manager) == BUSY);
+    *access_page(&space, BASE, VM_WRITE) = 41;
+    assert(*access_page(&space, va[1], VM_READ) == 41);
+    struct write_page page;
+    uint32_t count;
+    uint64_t batch;
+    assert(pager_writeback_begin(&port, &dst, 0, P, &page, 1, &count, &batch) == OK);
+    assert(count == 1 && page.data[0] == 41);
+    *access_page(&space, va[1], VM_WRITE) = 42;
+    assert(*access_page(&space, BASE, VM_READ) == 42);
+    assert(pager_writeback_end(&port, batch, true) == OK);
+    assert(memory_discard(&dst, 0, P) == BUSY);
+    assert(pager_writeback_begin(&port, &dst, 0, P, &page, 1, &count, &batch) == OK);
+    assert(count == 1 && page.data[0] == 42);
+    assert(pager_writeback_end(&port, batch, true) == OK);
+    assert(memory_discard(&dst, 0, P) == OK);
+    *access_page(&space, BASE, VM_WRITE) = 19;
 
     struct task task;
     struct thread th;
@@ -204,7 +229,7 @@ static void loan_and_wait(void)
                                      .protection = RW, .ceiling = RW, .placement = VM_REPLACE };
     assert(space_map(&space, &replacement, 1, va) == OK);
     *access_page(&space, va[0], VM_WRITE) = 77;
-    assert(pager_supply_fd(&port, id, &from, 0) == OK);
+    assert(pager_supply_fd(&port, id, &from, 0, false) == OK);
     assert(*access_page(&space, va[0], VM_READ) == 77);
     assert(task_exit(&task, 0) == OK);
     assert(sched_save(&cpu, EXIT_THREAD, 1, false, &id) == OK && sched_saved(&cpu, id) == OK);

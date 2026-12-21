@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../userland/kobox2_owner/bootfs.h"
-#include <pacha/ipc.h>
+#include "kobox2_invoke.h"
+#include "../userland/kobox2_owner/bootfs.c"
 #include <assert.h>
 #include <errno.h>
 #include <stdint.h>
@@ -9,10 +10,19 @@
 
 static unsigned char image[240], valid[240];
 static unsigned calls;
-void *pacha_mmap(pacha_fd_t fd, uint64_t size, uint64_t prot, uint64_t flags, uint64_t offset)
-{ (void)fd; (void)size; (void)prot; (void)flags; (void)offset; ++calls; return image; }
-int pacha_munmap(void *address, uint64_t size)
-{ (void)address; (void)size; return 0; }
+static int64_t dispatch(uint64_t group, uint64_t op, int64_t fd, const void *in,
+                        uint64_t size, void *out, uint64_t capacity)
+{
+    assert(group == PACHA_SYS_MEMORY && fd == PACHA_LIBC_SELF);
+    if (op == PACHA_MEMORY_UNMAP) return 0;
+    assert(op == PACHA_MEMORY_MAP && size == sizeof(struct pacha_list) && capacity == 8);
+    const struct pacha_list *list = in;
+    const struct pacha_mapping *map = (void *)list->address;
+    assert(map->source == 16 && map->protection == PACHA_VM_READ && map->ceiling == PACHA_VM_READ);
+    ++calls;
+    *(uint64_t *)out = (uintptr_t)image;
+    return 0;
+}
 static void wr(unsigned offset, uint64_t value, unsigned size)
 { for (unsigned i = 0; i < size; ++i) image[offset + i] = (unsigned char)(value >> (8 * i)); }
 static void bad(void)
@@ -48,6 +58,8 @@ int main(void)
     assert(ph_bootfs_open(&archive, 16, UINT64_MAX) == -EINVAL && !calls);
     assert(ph_bootfs_open(&archive, 16, sizeof(image)) == 0 && calls == 1);
     assert(ph_bootfs_close(&archive) == 0 && !archive.image);
+    assert(!ph_bootfs_open(&archive, 16, 0) && calls == 3);
+    assert(!ph_bootfs_close(&archive));
     puts("owner bootfs: valid aliases, exact header extent, legacy rejection and malformed/overflow cases passed");
     return 0;
 }

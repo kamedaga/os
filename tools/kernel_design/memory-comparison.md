@@ -1,6 +1,6 @@
 # 私有匿名メモリの表現を比較する実験
 
-[仮想アドレス管理](../../pacha_docs/kernel-structure.md#private-memory)の論理モデルを比較する。対象は予約、保護変更、私有ページの保持、fork、解放と再利用。カーネルの実装や性能計測は含まない。
+[仮想アドレス管理](../../pacha_docs/kernel/kernel-structure.md#private-memory)の論理モデルを比較する。対象は予約、保護変更、私有ページの保持、fork、解放と再利用。カーネルの実装や性能計測は含まない。
 
 リポジトリ直下で `python3 tools/kernel_design/memory_models.py` を実行する。Python 3.10以上、標準ライブラリのみ。検査にassertを使うため最適化オプションは付けない。
 

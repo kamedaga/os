@@ -1,5 +1,8 @@
+#define _POSIX_C_SOURCE 200809L
+#include <pthread.h>
 #include "memory_test.h"
 #include "api.h"
+#include "job.h"
 #include <string.h>
 
 /* テスト用の番地も全て通常のページ表を通す。ホストのポインタはABIに渡さない。 */
@@ -41,7 +44,7 @@ static void close_fd(int fd)
 static void malformed(void)
 {
     unsigned count = 0;
-    for (unsigned group = 1; group <= 13; ++group) {
+    for (unsigned group = 1; group <= PACHA_SYS_SYSTEM; ++group) {
         unsigned op = 1;
         for (; sys_spec(group, op); ++op) {
             const struct sys_spec *s = sys_spec(group, op);
@@ -57,7 +60,7 @@ static void malformed(void)
         }
         assert(!sys_spec(group, 0) && !sys_spec(group, op));
     }
-    assert(count == 93 && !sys_spec(UINT64_MAX, 1) && !sys_spec(1, UINT64_MAX));
+    assert(count == 98 && !sys_spec(UINT64_MAX, 1) && !sys_spec(1, UINT64_MAX));
     struct pacha_regs r = {PACHA_SYS_FD, PACHA_FD_INSPECT, UINT64_C(1) << 32, 0, 0, OUT, 16};
     assert(pacha_syscall(&first, &r) == INVALID);
     r.rsi = 0;
@@ -295,6 +298,191 @@ static void stream_watches(void)
     assert(!runtime.live);
 }
 
+static int new_set(void)
+{
+    struct pacha_create create = {-1, 0, R_WAIT | R_CONTROL | R_CANCEL};
+    int fd = run(&first, PACHA_SYS_WAIT, PACHA_WAIT_BIND, -1, &create, sizeof create, NULL, 0);
+    assert(fd >= 0);
+    return fd;
+}
+
+static int change_watch(int set, unsigned op, int fd, unsigned flags, uint64_t cookie)
+{
+    struct pacha_watch_control ctl = {op, fd, op == PACHA_WATCH_DEL ? 0 : PACHA_READABLE, flags, cookie};
+    return run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, set, &ctl, sizeof ctl, NULL, 0);
+}
+
+static int64_t next_batch(struct sys_context *c, int set, uint64_t deadline, struct pacha_event *out)
+{
+    return run(c, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, set, &deadline, 8, out,
+               PACHA_BATCH * sizeof *out);
+}
+
+static int new_event(unsigned initial)
+{
+    struct pacha_alloc a = {{-1, 0, R_WRITE | R_READ | R_WAIT | R_DUP}, initial};
+    int fd = run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &a, sizeof a, NULL, 0);
+    assert(fd >= 0);
+    return fd;
+}
+
+static void toggle_event(int fd, bool write)
+{
+    struct io_port *port = (struct io_port *)caller.files.slots[fd].cap.object;
+    uint64_t value = 1;
+    struct io_vec vec = {(unsigned char *)&value, sizeof value};
+    size_t bytes;
+    assert(io_transfer(port, write, &vec, 1, &bytes) == OK && bytes == sizeof value);
+}
+
+static void watch_batches(void)
+{
+    struct pacha_event events[PACHA_BATCH];
+    int set = new_set(), fds[33];
+    assert(change_watch(set, PACHA_WATCH_ADD, set, 0, 0) == INVALID);
+    for (unsigned i = 0; i < 33; ++i) {
+        fds[i] = new_event(1);
+        assert(change_watch(set, PACHA_WATCH_ADD, fds[i], PACHA_EDGE, i) == OK);
+    }
+    assert(change_watch(set, PACHA_WATCH_ADD, fds[0], 0, 0) == BUSY);
+    for (unsigned start = 0; start < 33; start += PACHA_BATCH) {
+        int n = next_batch(&first, set, 0, events);
+        assert(n == (start == 32 ? 1 : PACHA_BATCH));
+        for (int i = 0; i < n; ++i)
+            assert(events[i].cookie == start + i && events[i].events == PACHA_READABLE);
+    }
+    toggle_event(fds[0], true);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    toggle_event(fds[0], false);
+    toggle_event(fds[0], true);
+    assert(next_batch(&first, set, 0, events) == 1);
+    assert(change_watch(set, PACHA_WATCH_MOD, fds[0], PACHA_ONESHOT, 99) == OK);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].cookie == 99);
+    toggle_event(fds[0], false);
+    toggle_event(fds[0], true);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    assert(change_watch(set, PACHA_WATCH_MOD, fds[0], 0, 100) == OK);
+    for (unsigned i = 0; i < 2; ++i)
+        assert(next_batch(&first, set, 0, events) == 1 && events[0].cookie == 100);
+    close_fd(fds[0]);
+    assert(new_event(1) == fds[0]);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    assert(change_watch(set, PACHA_WATCH_DEL, fds[1], 0, 0) == OK);
+    /* replaceが失敗した時だけ元の監視と未取得イベントが残る。 */
+    assert(change_watch(set, PACHA_WATCH_ADD, fds[0], 0, 101) == OK);
+    struct pacha_dup replace = {fds[0], 0, R_EXEC};
+    assert(run(&first, PACHA_SYS_FD, PACHA_FD_REPLACE, fds[1], &replace, sizeof replace, NULL, 0) == DENIED);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].cookie == 101);
+    replace.rights = R_WAIT;
+    assert(run(&first, PACHA_SYS_FD, PACHA_FD_REPLACE, fds[1], &replace, sizeof replace, NULL, 0) == OK);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    close_fd(set);
+    assert(!caller.files.watch_count);
+    for (unsigned i = 0; i < 33; ++i) close_fd(fds[i]);
+    assert(!runtime.live);
+}
+
+static void shared_waits(void)
+{
+    int a = new_set(), b = new_set(), fd = new_event(0);
+    struct pacha_event events[PACHA_BATCH];
+    struct factory *f = caller.object.owner;
+    uint64_t limit = f->limit.bytes, used = f->used.bytes;
+    f->limit.bytes = used;
+    assert(change_watch(a, PACHA_WATCH_ADD, fd, 0, 0) == QUOTA);
+    f->limit.bytes = limit;
+    assert(!caller.files.watch_count && f->used.bytes == used);
+    assert(change_watch(a, PACHA_WATCH_ADD, fd, PACHA_EXCLUSIVE, 1) == OK);
+    assert(change_watch(b, PACHA_WATCH_ADD, fd, PACHA_EXCLUSIVE, 2) == OK);
+    /* 同一の購読では先頭だけが起床する。待機取消は既に確定した通知に触れない。 */
+    assert(next_batch(&first, a, 500, events) == SYS_PENDING);
+    assert(next_batch(&second, a, 500, events) == SYS_PENDING);
+    toggle_event(fd, true);
+    assert(first.thread->wait.state == DONE && second.thread->wait.state == ARMED);
+    assert(sys_resume(&first) == 1);
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CANCEL, a, NULL, 0, NULL, 0) == OK);
+    assert(sys_resume(&second) == CANCELLED);
+    assert(next_batch(&first, b, 0, events) == AGAIN);
+    toggle_event(fd, false);
+    toggle_event(fd, true);
+    assert(next_batch(&first, a, 0, events) == AGAIN);
+    assert(next_batch(&first, b, 0, events) == 1 && events[0].cookie == 2);
+    /* 選択された登録が消えても、残った登録が現在のレベルを引き継ぐ。 */
+    assert(change_watch(b, PACHA_WATCH_DEL, fd, 0, 0) == OK);
+    assert(next_batch(&first, a, 0, events) == 1);
+    toggle_event(fd, false);
+    int normal = new_set();
+    assert(change_watch(normal, PACHA_WATCH_ADD, fd, 0, 3) == OK);
+    assert(change_watch(b, PACHA_WATCH_ADD, fd, PACHA_EXCLUSIVE, 2) == OK);
+    /* 通常通知は排他選択の影響を受けない。待機中の購読を優先する。 */
+    assert(next_batch(&second, b, 500, events) == SYS_PENDING);
+    toggle_event(fd, true);
+    assert(sys_resume(&second) == 1);
+    assert(next_batch(&first, normal, 0, events) == 1 && events[0].cookie == 3);
+    assert(next_batch(&first, a, 0, events) == AGAIN);
+    close_fd(normal);
+    assert(change_watch(b, PACHA_WATCH_DEL, fd, 0, 0) == OK);
+    assert(change_watch(a, PACHA_WATCH_DEL, fd, 0, 0) == OK);
+    assert(f->used.bytes == used);
+    assert(next_batch(&second, a, 500, events) == SYS_PENDING);
+    close_fd(a);
+    assert(sys_resume(&second) == CLOSED);
+    close_fd(b);
+    close_fd(fd);
+    assert(!runtime.live);
+}
+
+enum { WATCH_ROUNDS = 300 };
+static pthread_barrier_t watch_barrier;
+
+static void sync_watch(void)
+{
+    int rc = pthread_barrier_wait(&watch_barrier);
+    assert(!rc || rc == PTHREAD_BARRIER_SERIAL_THREAD);
+}
+
+static void *publish_events(void *arg)
+{
+    int fd = *(int *)arg;
+    for (unsigned i = 0; i < WATCH_ROUNDS; ++i) {
+        sync_watch();
+        toggle_event(fd, true);
+        sync_watch();
+    }
+    return NULL;
+}
+
+/* 編集区間に戻らず、空判定と登録の間に通知を失わないことを確かめる。 */
+static void watch_races(void)
+{
+    int set = new_set(), fd = new_event(0);
+    assert(change_watch(set, PACHA_WATCH_ADD, fd, PACHA_EDGE, 123) == OK);
+    struct pacha_event event;
+    struct pacha_regs next = {PACHA_SYS_WAIT, PACHA_WAIT_NEXT, set, IN, 8, OUT, sizeof event};
+    put(IN, &(uint64_t){PACHA_FOREVER}, 8);
+    pthread_t worker;
+    assert(!pthread_barrier_init(&watch_barrier, NULL, 2));
+    assert(!pthread_create(&worker, NULL, publish_events, &fd));
+    struct sys_context receiver = first;
+    for (unsigned i = 0; i < WATCH_ROUNDS; ++i) {
+        sync_watch();
+        int64_t result = sys_parallel(&receiver, &next);
+        sync_watch();
+        if (result == SYS_PENDING)
+            result = sys_parallel(&receiver, NULL);
+        assert(result == 1);
+        assert(user_read(&space, OUT, &event, sizeof event) == OK);
+        assert(event.cookie == 123 && event.events == PACHA_READABLE);
+        toggle_event(fd, false);
+    }
+    assert(!pthread_join(worker, NULL));
+    assert(!pthread_barrier_destroy(&watch_barrier));
+    close_fd(fd);
+    close_fd(set);
+    assert(!runtime.live);
+    puts("300 subscription registration/notification races passed");
+}
+
 static unsigned rearm;
 
 static void timer_kick(struct cpu *cpu)
@@ -319,21 +507,25 @@ static void waits(void)
     assert(run(&first, PACHA_SYS_TIME, PACHA_TIME_ARM, timer, &set, sizeof set, &old, sizeof old) == OK);
     assert(rearm == 2 && old.first == 170);
     second.thread->cpu->kick = NULL;
-    struct pacha_watch watch = {timer, PACHA_READABLE};
-    put(EXTRA, &watch, sizeof watch);
-    struct pacha_bind sub = {{-1, 0, R_WAIT | R_CANCEL}, {EXTRA, 1}};
+    struct pacha_create sub = {-1, 0, R_WAIT | R_CANCEL | R_CONTROL};
     int fd = run(&first, PACHA_SYS_WAIT, PACHA_WAIT_BIND, -1, &sub, sizeof sub, NULL, 0);
     assert(fd == 3);
+    struct pacha_watch_control ctl = {PACHA_WATCH_ADD, timer, PACHA_READABLE, 0, 42};
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, fd, &ctl, sizeof ctl, NULL, 0) == OK);
+    struct pacha_event event;
     uint64_t deadline = 200;
-    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &deadline, 8, NULL, 0) == SYS_PENDING);
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &deadline, 8, &event, sizeof event) == SYS_PENDING);
     assert(run(&second, PACHA_SYS_WAIT, PACHA_WAIT_CANCEL, fd, NULL, 0, NULL, 0) == OK);
     assert(sys_resume(&first) == CANCELLED);
-    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &deadline, 8, NULL, 0) == SYS_PENDING);
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &deadline, 8, &event, sizeof event) == SYS_PENDING);
     assert(!io_expire(&first.thread->cpu->deadlines, 150));
     assert(io_expire(&second.thread->cpu->deadlines, 150));
     assert(sys_resume(&first) == 1);
+    assert(user_read(&space, OUT, &event, sizeof event) == OK);
+    assert(event.cookie == 42 && event.events == PACHA_READABLE);
     close_fd(timer);
-    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &deadline, 8, NULL, 0) == CANCELLED);
+    uint64_t poll = 0;
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_NEXT, fd, &poll, 8, &event, sizeof event) == AGAIN);
     close_fd(fd);
     struct pacha_futex_wait wait = {EXTRA + 256, 200, 0, 0};
     struct pacha_wake wake = {wait.address, 1, 0};
@@ -402,7 +594,7 @@ static void vm_calls(void)
 
 static void execution(void)
 {
-    struct pacha_new_task a = {{-1, 0, R_SPAWN | R_INSPECT | R_CONTROL}, {0, 0}};
+    struct pacha_new_task a = {{-1, 0, R_SPAWN | R_INSPECT | R_CONTROL}, -1, 0, {0, 0}};
     struct pacha_initial_fd bad[2] = {{-1, 0, R_INSPECT}, {-1, 0, R_INSPECT}};
     put(EXTRA, bad, sizeof bad);
     a.initial = (struct pacha_list){EXTRA, 2};
@@ -470,6 +662,80 @@ static void execution(void)
     assert(!runtime.live);
 }
 
+static struct pacha_job_info job_info(int fd)
+{
+    struct pacha_job_info info;
+    assert(run(&first, PACHA_SYS_JOB, PACHA_JOB_QUERY, fd, NULL, 0, &info, sizeof info) == OK);
+    return info;
+}
+
+static void jobs(void)
+{
+    uint64_t before = owner.used.bytes;
+    assert(job_root(&runtime, &caller, 2) == OK);
+    struct pacha_create create = {-1, 0, R_USE | R_DELEGATE | R_INSPECT | R_CONTROL | R_WAIT};
+    int branch = run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, 2, &create, sizeof create, NULL, 0);
+    int leaf = run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, branch, &create, sizeof create, NULL, 0);
+    assert(branch >= 0 && leaf >= 0 && job_info(branch).children == 1);
+    int set = new_set();
+    struct pacha_watch_control add = {PACHA_WATCH_ADD, branch, PACHA_EXITED, PACHA_ONESHOT, 42};
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, set, &add, sizeof add, NULL, 0) == OK);
+    struct pacha_event events[PACHA_BATCH];
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    struct pacha_watch watch = {branch, PACHA_EXITED};
+    put(EXTRA, &watch, sizeof watch);
+    struct pacha_once once = {{EXTRA, 1}, 0};
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_ONCE, -1, &once, sizeof once, NULL, 0) == AGAIN);
+
+    /* USEだけで祖先や兄弟に出られないことを、同じFD表で始点を替えて検査する。 */
+    int sibling = run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, 2, &create, sizeof create, NULL, 0);
+    assert(sibling >= 0);
+    struct sys_context selection = first;
+    struct job *base = (struct job *)caller.files.slots[branch].cap.object;
+    selection.in.new_task.job = sibling;
+    assert(job_select(&selection, &base) == DENIED);
+    selection.in.new_task.job = 2;
+    assert(job_select(&selection, &base) == DENIED);
+    selection.in.new_task.job = leaf;
+    assert(job_select(&selection, &base) == OK);
+    close_fd(sibling);
+
+    struct pacha_new_task task = {.create = {-1, 0, R_INSPECT}, .job = leaf};
+    int child = run(&first, PACHA_SYS_TASK, PACHA_TASK_CREATE, 0, &task, sizeof task, NULL, 0);
+    assert(child >= 0 && job_info(leaf).tasks == 1);
+    struct pacha_reason reason = {37, 0};
+    assert(run(&first, PACHA_SYS_JOB, PACHA_JOB_TERMINATE, branch, &reason, sizeof reason, NULL, 0) == OK);
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_ONCE, -1, &once, sizeof once, NULL, 0) == 1);
+    assert(next_batch(&first, set, 0, events) == 1);
+    assert(events[0].events == PACHA_EXITED && events[0].cookie == 42);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    close_fd(set);
+    reason.reason = 99;
+    assert(run(&first, PACHA_SYS_JOB, PACHA_JOB_TERMINATE, leaf, &reason, sizeof reason, NULL, 0) == OK);
+    assert(job_info(leaf).reason == 37 && job_info(leaf).state == PACHA_JOB_TERMINATED);
+    assert(job_info(branch).children == 0 && job_info(2).state == PACHA_JOB_ACTIVE);
+    assert(run(&first, PACHA_SYS_TASK, PACHA_TASK_CREATE, 0, &task, sizeof task, NULL, 0) == CLOSED);
+    assert(run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, branch, &create, sizeof create, NULL, 0) == CLOSED);
+    close_fd(child);
+    close_fd(leaf);
+    close_fd(branch);
+
+    create.rights = R_INSPECT | R_DELEGATE;
+    int restricted = run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, 2, &create, sizeof create, NULL, 0);
+    assert(restricted >= 0);
+    task.job = restricted;
+    assert(run(&first, PACHA_SYS_TASK, PACHA_TASK_CREATE, 0, &task, sizeof task, NULL, 0) == DENIED);
+    create.rights |= R_CONTROL;
+    assert(run(&first, PACHA_SYS_JOB, PACHA_JOB_CREATE, restricted, &create, sizeof create, NULL, 0) == DENIED);
+    close_fd(restricted);
+    assert(!job_info(2).children);
+    close_fd(2);
+    /* この試験の呼出元だけはsys_nodeの外で管理している。 */
+    job_leave(&caller);
+    sys_collect(&runtime);
+    assert(!runtime.live && owner.used.bytes == before);
+}
+
 void test_syscall(void)
 {
     vm_setup();
@@ -506,10 +772,21 @@ void test_syscall(void)
     channels();
     endpoint_watches();
     stream_watches();
+    watch_batches();
+    shared_waits();
+    watch_races();
     waits();
     vm_calls();
+    /* 通常の実行試験はFD番号と回収対象を固定するため、親だけを試験側で持つ。 */
+    struct job parent = {.info.state = PACHA_JOB_ACTIVE};
+    object_init(&parent.object, OBJ_JOB, &owner);
+    assert(job_join(&parent, &caller) == OK);
     execution();
+    assert(parent.info.tasks == 1);
+    job_leave(&caller);
+    assert(!parent.info.tasks && object_put(&parent.object));
     test_devices(&first);
+    jobs();
     /* 他Threadからの終了要求が復帰より先でも、最後の後始末まで保持する。 */
     uint64_t deadline = 1000, save;
     assert(run(&second, PACHA_SYS_WAIT, PACHA_WAIT_SLEEP, -1, &deadline, 8, NULL, 0) == SYS_PENDING);

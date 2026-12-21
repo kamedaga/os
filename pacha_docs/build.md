@@ -2,7 +2,7 @@
 
 WSL Linux 上で動作確認を行っている。
 
-## 新カーネルと初期サービスの起動
+## カーネルと初期サービスの起動
 
 リポジトリ直下から実行する。下記の試験は専用のEFIイメージを作り、rootfsを使わずに起動する。
 
@@ -14,19 +14,20 @@ tests/boot/run.py
 python3 -B tests/boot/native.py
 ```
 
-通常版は `kernel/zig-out/bin/kernel.elf`。新ABI向けの[seed0boot](../userland/seed0boot/native/main.c)から
-[logd](../userland/logd/native/main.c)を別Taskで起動する。`seed0boot supervising logd` はELFの実行とIPC応答の確認後に出る。
+通常版は `kernel/zig-out/bin/kernel.elf`。[bootstrap](storage-boot.md)から
+[root](root-service.md)を起動する。rootが[logd](logd.md)の準備を確認すると
+`root: logd ready`、続いて `bootstrap: root ready` が出る。
 この構成はメモリ上で動作する。既存rootfsのマウント、filed、LPR、デスクトップの起動は含まない。
 `native.py` で通常版の1・2・4 CPUと電源断・再起動を試す。
 
 `run.py` はRing 3試験版（`zig build kernel -Dsmoke=true`）と例外試験版を
 `.artifacts/phase9/` に別途ビルドする。QEMU TCGで1・2・4 CPUの各構成を
 max（256 MiB）とqemu64（512 MiB）で起動する。APIC IDが不連続な4 CPU、
-NX非対応、例外試験版、RDSEEDとRDRANDを片方ずつ外した場合を含む11構成に、[デバイス管理とDMA](kernel-device.md)の25構成を加えた計36構成。
+NX非対応、例外試験版、RDSEEDとRDRANDを片方ずつ外した場合を含む11構成に、[デバイス管理とDMA](kernel/device.md)の25構成を加えた計36構成。
 シリアル出力、CPU別レジスタ、装置のトレース、転送中の表から読み取った `*.dma.json` は同ディレクトリに残る。
-Ring 3試験版は[起動ログ](kernel-log-design.md)に `Starting the initial task` を出した後、独立リンクした [初期プログラム](../userland/boot_smoke/main.c) をRing 3で実行する。
+Ring 3試験版は[起動ログ](kernel/log.md)に `Starting the initial task` を出した後、独立リンクした [初期プログラム](../userland/boot_smoke/main.c) をRing 3で実行する。
 書込み保護試験で `User fault` が1回出る。全Taskを回収するとCPU別の記録と
-`User tasks finished` を出して停止する。[SMP同期設計](kernel-smp.md)と[検証記録](../kernel/tests/README.md)を参照。
+`User tasks finished` を出して停止する。[SMP同期設計](kernel/smp.md)と[検証記録](../kernel/tests/README.md)を参照。
 
 Zig 0.16.0、Python 3、nm、mtools、Limine、OVMF、QEMU x86_64 8.2.2を使用した。
 装置試験にはQEMUのedu、e1000e、pci-testdev、nvme、intel-iommu、amd-iommu、userネットワークとトレース機能が必要。
@@ -48,6 +49,17 @@ VT-dの撤去済みIOVAに対する試験では `iova=0x202fc0` の変換失敗�
 [連続試験](../kernel/tests/boot/stress.py)は `kernel/` で `python3 -Bu tests/boot/stress.py --rounds 131072` を実行する。
 既定は1・2・4・8 CPU。回数は各CPUのIPC往復数で、`--cpus 4 8` のように絞れる。
 生成先は起動試験と同様に `CAPOS_TEST_OUT` で指定できる。
+
+### Native musl の起動試験
+
+リポジトリ直下で `python3 -B musl/pachaos/smoke/boot.py` を実行する。
+通常版の logd に代えて、静的リンクした C プログラムを子 Task で動かす。
+試験内容と任意のプログラムを組み込む手順は [native musl](../musl/pachaos/README.md) を参照。
+
+### Native サービスの起動試験
+
+`python3 -B userland/native/tests/boot.py` で [libpacha・libipc・libcapsule](../userland/native/README.md)
+をビルドし、別Taskで動くサービスへのFD委譲とIPCを検査する。
 
 ## 構成
 
@@ -215,8 +227,7 @@ app の外にある source は独立した recipe とし、consumer は `needs` 
 - `zydis_source`: `pack/scripts/download_zydis.sh` が pin した Zydis / Zycore を lock 下で
   一度だけ取得し、`.git` のない tree を `.artifacts/third_party/zydis-v4.1.1/tree` に置く。
 - `live_console_assets`: libvterm の生成 table と console font を
-  `.artifacts/third_party/libvterm-0.3.3/build` に組み立てる。カーネルと
-  `seed0root` のビルドがこのレシピを実行する。
+  `.artifacts/third_party/libvterm-0.3.3/build` に組み立てる。
 - `kobox2_protocol_check`: `kobox2/protocol/schema` から生成済み header が最新かを検査する。
   protocol の consumer は schema ではなく `arch`、`generated`、`include`、`src` を宣言し、
   この check を `needs` にする。
@@ -354,7 +365,7 @@ Btrfs ではメタデータ UUID ではなく FSID を使う。3 種類を同じ
 
 新規ディスクの disk GUID / partition GUID はランダムに生成する。既存ディスクを
 開く際や rootfs の再生成時には GUID を書き換えない。この変更前の BOOTFS は
-PARTUUID / FS 種別を持たないため、`storage_boot`、`seed0root`、FileD、storage sandbox/core を
+PARTUUID / FS 種別を持たないため、`storage_boot`、FileD、storage sandbox/core を
 一緒に再ビルドして BOOTFS を更新する。PachaOS の syscall ABI に変更はない。
 
 ## QEMU
@@ -472,3 +483,21 @@ plain 表示では recipe ごとに `start <recipe> <secs>` と
 | `.artifacts/pack/hashcache` | file content hash の persistent stat cache |
 | `.artifacts/pack/logs/` | recipe ごとの stdout / stderr log |
 | `.artifacts/pack/nix-env.json` | devShell 環境 cache |
+
+### NVMeからのroot起動試験
+
+`KOBOX_STORAGE_PACKAGE` にkobox2のPCIストレージ用パッケージのディレクトリを指定し、
+`python3 -B userland/kobox2_adapter/tests/launch.py` を実行する。
+QEMUの1・2・4 CPUで、試験用ext4上の `/sbin/root.elf` を起動し、FileD経由で
+`/sbin/probe.elf` を読み込んでnative libcのファイル操作と終了時の回収を確認する。
+packの `native_root` は `filed` を先にビルドし、
+[ディスク用構成](../userland/root/profiles/storage.toml) を使う。試験用probeと自動停止は含まない。
+`KOBOX_RAM_PACKAGE` だけを指定するとRAM上の空のファイルシステムを、
+両方を未設定にすると不正なパッケージの拒否を試験する。
+
+カーネル単体のビルドでは `-Dinitial-elf=<storage_bootの絶対パス> -Dinitial-storage=true`
+で起動用NVMeの委譲を選択する。Limineの追加モジュールにはBootFSを一つ指定する。
+`/srv/kobox2/storage/` にsandbox.elfとパッケージを置く。
+`/etc/pacha/` 以下の設定は試験用の [disk.py](../userland/kobox2_adapter/tests/disk.py) で生成する。
+`storage-policy` はRAMバイト数・キュー長・アリーナバイト数の順でリトルエンディアンの64ビット整数3個、
+`root-uuid` はUUIDの16バイト、`root-partuuid` はGPT形式の16バイト、`root-fstype` はFS名を格納する。

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "device.h"
+#include "../../musl/pachaos/include/pachaos/start.h"
 #include "host.h"
 #include <errno.h>
 
@@ -12,9 +13,10 @@ int ph_device_init(struct ph_device *device, const struct ph_device_config *conf
         config->memory.operations != &ph_memory_ops ||
         config->memory.ram_backing != config->image ||
         config->memory.direct_map != config->image->direct ||
-        config->image->ram_fd < 16 ||
+        config->image->ram_fd < 0 ||
         config->memory.ram_size != config->image->ram_size) return -EINVAL;
     struct ph_pci_config pci = {
+        .task_fd = PACHA_LIBC_SELF,
         .device_fd = config->device_fd, .generation = config->generation,
         .segment = config->segment, .bus = config->bus, .devfn = config->devfn,
         .reservation = config->memory.vmalloc_base,
@@ -82,3 +84,8 @@ int ph_device_finish(struct ph_device *device, uint64_t generation) {
     device->generation = 0;
     return 0;
 }
+
+#if defined(PH_DMA_LATENCY) && PH_DMA_LATENCY
+void *ph_dma_task(void) { return ph_current_task(); }
+void *ph_dma_fiber(void) { return ph_current_fiber(); }
+#endif

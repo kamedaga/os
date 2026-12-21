@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static guardrails for the storage-only bootfs and service-owned modules."""
+"""Static guardrails for the bootfs contents and service-owned modules."""
 
 from pathlib import Path
 import re
@@ -10,9 +10,8 @@ ROOT = Path(__file__).resolve().parents[1]
 STORAGE_MANIFEST = "userland/storage/include/storage/stack.def"
 STORAGE_CONSUMERS = (
     "userland/storage_boot/src/main.c",
-    "userland/seed0root/src/main.c",
-    "userland/koboxd/src/bootstrap.c",
-    "userland/koboxd/src/storage_runtime.c",
+    "userland/kobox2_adapter/bootstrap.c",
+    "userland/kobox2_adapter/block_service.c",
 )
 
 MODULE_ORDERS = {
@@ -56,13 +55,13 @@ def main() -> None:
     assert phases == ["NVME"] * 3 + ["FILESYSTEM"] * 4, \
         f"storage phase/order changed: {phases}"
 
-    expected_bootfs = {"/srv/storage_boot.elf", *paths}
+    expected_bootfs = {"/srv/storage_boot.elf", "/srv/kobox2/storage", "/sbin/filed.elf", *paths}
     pack = (ROOT / "pack/pack.yaml").read_text()
     bootfs = set(re.findall(r'^\s+bootfs:\s+"(/[^"]+)"\s*$', pack, re.MULTILINE))
     assert bootfs == expected_bootfs, f"bootfs mismatch: {sorted(bootfs)}"
 
-    seed0boot = ROOT / "userland/seed0boot"
-    for path in seed0boot.rglob("*"):
+    bootstrap = ROOT / "userland/bootstrap"
+    for path in bootstrap.rglob("*"):
         if path.is_file() and path.suffix in {".c", ".h"}:
             assert ".ko" not in path.read_text(), f"module name leaked into {path}"
 
@@ -71,7 +70,7 @@ def main() -> None:
 
     # The network closure is generated from Linux dependency inventory.
     # Boot orchestration and netd must not acquire per-driver tables again.
-    for path in ("userland/seed0root/src/main.c", "userland/netd/src/kobox2_package.c"):
+    for path in ("userland/bootstrap/launch.c", "userland/netd/src/kobox2_package.c"):
         text = (ROOT / path).read_text()
         for driver in ("r8169", "virtio_net.ko", "virtio-net", "0x8125", "0x10ec"):
             assert driver not in text, f"driver name leaked into {path}: {driver}"

@@ -95,9 +95,9 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
         packet->correlation <= query->correlation || packet->fd_count != 1 ||
         packet->value < KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE || packet->value > PH_GPU_QUERY_REQUEST_BYTES)
         return -EPROTO;
-    const struct pacha_ipc_fd *fd = &packet->fds[0];
+    const struct ph_ipc_fd *fd = &packet->fds[0];
     struct pacha_fd_info info = {0};
-    if (fd->rights != PH_GPU_QUERY_RIGHTS || fd->flags != PACHA_FD_FLAG_CLOEXEC || fd->transfer_flags)
+    if (fd->rights != PH_GPU_QUERY_RIGHTS)
         return -EACCES;
     if (pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, fd->fd, (uintptr_t)&info)) return -EIO;
     if (info.kind != PACHA_FD_KIND_VMO || info.size != PH_GPU_QUERY_VMO_SIZE ||
@@ -398,8 +398,7 @@ int ph_gpu_query_publish_attachment(struct ph_gpu_query *query,
         .correlation = query->correlation,
         .value = query->result.mapping_id,
         .fd_count = 1,
-        .fds = {{.fd = (uint64_t)fd, .rights = rights,
-                 .flags = PACHA_FD_FLAG_CLOEXEC}},
+        .fds = {{.fd = (uint64_t)fd, .rights = rights}},
     };
     int result = ph_ipc_send(ipc, &packet);
     int closed = pacha_syscall1(PACHA_FD_SYSCALL_CLOSE,

@@ -37,7 +37,7 @@ int pacha_munmap(void *p,uint64_t n){assert(p==&arena&&n==PH_NET_FRAME_SHARED_BY
 pacha_fd_t pacha_eventfd_create(uint64_t v,uint64_t r,uint32_t f){(void)r;(void)f;assert(!v);event=eventfd(0,EFD_NONBLOCK|EFD_CLOEXEC);assert(event>=0);return 101;}
 int pacha_fd_close(pacha_fd_t fd){assert(fd==100||fd==101);if(fd==101){close(event);event=-1;}closes++;return 0;}
 int ph_ipc_packet_release(struct ph_ipc_packet *p){for(size_t i=0;i<p->fd_count;i++)p->fds[i].fd=PH_IPC_NO_FD;return 0;}
-int ph_ipc_send(struct ph_ipc *ipc,struct ph_ipc_packet *p){
+int ph_ipc_send(struct ph_ipc *ipc,const struct ph_ipc_packet *p){
  (void)ipc;
  if(server.operation){reply=*p;return 0;}
  struct ph_ipc_packet request=*p;
@@ -46,6 +46,7 @@ int ph_ipc_send(struct ph_ipc *ipc,struct ph_ipc_packet *p){
  if(rc)return rc;
  assert(!ph_ipc_packet_release(&request));assert(!dispatch(&server,&server));assert(!complete(&server,ipc));assert(!release(&server));return 0;
 }
+int ph_ipc_now(uint64_t *ns) { *ns = 1000000000; return 0; }
 int ph_ipc_receive_wait(struct ph_ipc *i,uint64_t g,struct ph_ipc_packet *p,uint64_t t){(void)i;(void)g;(void)t;*p=reply;return 0;}
 long pacha_fd_poll(struct pacha_pollfd *p,uint64_t n){(void)p;(void)n;return 0;}
 static void reset(void){memset(&server,0,sizeof(server));server.generation=1;server.rx_wake_fd=-1;server.info=fake_info;server.read=fake_read;server.write=fake_write;server.bind_wake=fake_bind;server.rx_stats=fake_stats;}

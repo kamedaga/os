@@ -133,7 +133,7 @@ const Builder = struct {
     }
 };
 
-pub fn build(response: *const limine.MemmapResponse, loader: u64, address: *const limine.ExecutableAddressResponse, limit: u64) !map.Range {
+pub fn build(response: *const limine.MemmapResponse, loader: u64, address: *const limine.ExecutableAddressResponse, limit: u64, blob: ?map.Range) !map.Range {
     if (response.entry_count == 0 or response.entry_count > entries.len)
         return error.MapSize;
     count = response.entry_count;
@@ -175,6 +175,12 @@ pub fn build(response: *const limine.MemmapResponse, loader: u64, address: *cons
     }
     for (physicalMap()) |entry| {
         if (map.usable(entry)) |r| try builder.linear(r, rw | nx);
+    }
+    if (blob) |data| {
+        // Limineでは実行像とモジュールは同じ種別。末尾の端数を含む全ページが
+        // モジュール専用でなければ、カーネル像への書込み可能な別名が生じる。
+        const pages = try map.modulePages(physicalMap(), image, data, physical_limit);
+        try builder.linear(pages, rw | nx);
     }
     try smp.discover(loader, physicalMap());
     const t = &smp.topology;

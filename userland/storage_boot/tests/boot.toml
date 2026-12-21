@@ -1,0 +1,24 @@
+shutdown_ms = 45000
+stop_when_ready = true
+
+[service.logd]
+image = "../../logd/native/main.c"
+provides = [{ name = "write", fd = 5, rights = ["RECV"], capacity = 8 }]
+
+[service.filed]
+image = "../../../.artifacts/phase3-root/filed.elf"
+self = ["SPAWN"]
+storage = true
+ready_timeout_ms = 30000
+provides = [{ name = "files", file_manager = true, fd = 7, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.receiver]
+image = "/sbin/receiver.elf"
+loader = "filed.files"
+provides = [{ name = "inbox", fd = 5, rights = ["RECV"], capacity = 2 }]
+
+[service.probe]
+image = "/sbin/probe.elf"
+loader = "filed.files"
+uses = [{ from = "filed.files", fd = 5, rights = ["CALL"] },
+        { from = "receiver.inbox", fd = 6, rights = ["CALL","SEND"] }]

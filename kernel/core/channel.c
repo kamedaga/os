@@ -3,6 +3,7 @@
 
 void source_lock(struct wait_source *source, struct source_guard *g)
 {
+    g->publisher = source->publisher;
     g->context = lock_current();
     if (g->context->interrupt ||
         lock_enter(g->context, &g->guard, &source->lock, LOCK_RESOURCE, (uintptr_t)source))
@@ -11,6 +12,9 @@ void source_lock(struct wait_source *source, struct source_guard *g)
 
 void source_unlock(struct source_guard *g)
 {
+    /* 取消によるIPCキューからの撤去も含め、状態が確定してから通知する。 */
+    if (g->publisher)
+        watch_publish(g->publisher);
     if (lock_leave(g->context, &g->guard))
         __builtin_trap();
 }

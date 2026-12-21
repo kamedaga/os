@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#include "../src/relay.c"
+#include "../src/dispatch/management.c"
 #include "no_audio_control.h"
 int filed_storage_owner_cancel_shared(struct filed_storage_owner *owner)
 { (void)owner; abort(); }

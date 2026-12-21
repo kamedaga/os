@@ -63,10 +63,27 @@ func TestNormalNativeProducerClosure(t *testing.T) {
 		}
 	}
 
+	// storage_bootはrootと同じビルド処理で直接リンクする。入力から漏れると古いELFが残る。
+	assertInputs(t, "storage_boot", []string{
+		"userland/storage_boot/build_storage.py", "userland/root/build.py",
+		"userland/storage_boot/src/reader.c", "userland/kobox2_owner/storage_session.c",
+		"userland/kobox2_owner/storage_queue.c", "userland/kobox2_adapter/ipc.c",
+		"abi/include/pacha/calls.def", "kobox2/protocol/src/filesystem.c",
+	})
+
+	// rootに埋め込むFileDと単体のFileDを同じ入力から作る。
+	assertInputs(t, "filed", []string{
+		"userland/storage_boot/build_storage.py", "userland/root/build.py",
+		"userland/filed/src/main.c", "userland/filed/src/runtime.c", "userland/filed/src/relay.c",
+		"userland/filed/src/dispatch/identity.c", "userland/filed/src/storage.c",
+		"userland/filed/src/subscription.c", "userland/filed/include/filed/wire.h",
+		"userland/kobox2_owner/storage_queue.c", "userland/kobox2_owner/volume.c",
+		"abi/include/pacha/calls.def", "userland/libpacha/native/generate.py",
+	})
 	// Native CMake dependencies used to be guessed by parsing one project
 	// helper. Every former consumer now delegates the complete source/header
 	// closure to Ninja and keeps the sourced jobserver helper explicit.
-	for _, appID := range strings.Fields("pachaos_capsule unixd netd logd termd gpud usbd inputd storage_boot seed0boot seed0root filed lpr_supervisor installerd linux_lpr_runtime") {
+	for _, appID := range strings.Fields("pachaos_capsule unixd netd logd termd gpud usbd inputd lpr_supervisor installerd linux_lpr_runtime") {
 		t.Run(appID, func(t *testing.T) {
 			app, ok := workspace.App(appID)
 			if !ok {
@@ -176,7 +193,7 @@ func TestNormalNativeProducerClosure(t *testing.T) {
 	}
 	// These ELFs compile the owner boot code; Ninja discovery (asserted above)
 	// tracks it and its headers once the project lists it as a source.
-	for _, appID := range []string{"netd", "gpud", "usbd", "filed"} {
+	for _, appID := range []string{"netd", "gpud", "usbd"} {
 		project, err := os.ReadFile(workspace.Path("userland", appID, "CMakeLists.txt"))
 		if err != nil {
 			t.Fatal(err)
@@ -199,7 +216,7 @@ func TestProductionKbuildRecipesUseDiscoveredSourceClosure(t *testing.T) {
 	expected := map[string]map[string]int{
 		"gpud_package":    {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 2},
 		"usb_hid_package": {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 1},
-		"storage_package": {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 3},
+		"storage_package": {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 2},
 		"block_packages":  {"kbuild": 1, "kbuild-dir-file": 2, "depfile": 6},
 		"network_package": {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 3},
 		"amdgpu_package":  {"kbuild": 1, "kbuild-dir-file": 1, "depfile": 4},

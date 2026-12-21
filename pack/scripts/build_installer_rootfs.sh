@@ -64,7 +64,6 @@ install_runtime_artifact() {
 }
 
 install_artifact filed FILED.ELF /sbin/filed.elf
-install_artifact seed0root SEED0RT.ELF /sbin/seed0root.elf
 install_artifact lpr_supervisor LPRSUP.ELF /sbin/lpr_supervisor.elf
 install_artifact unixd UNIXD.ELF /srv/unixd.elf
 install_artifact termd TERMD.ELF /srv/termd.elf
@@ -99,7 +98,7 @@ install_runtime_artifact lpr_linux_musl_libc LPRMUSL.SO /lib/linux/ld-musl-x86_6
 install_runtime_artifact lpr_linux_musl_libc LPRMUSL.SO /lib/linux/libc.so
 
 # The compact installed image is intentionally not the developer desktop
-# root.  This profile makes that distinction explicit to seed0root, while the
+# root.  This profile makes that distinction explicit to the boot services, while the
 # BusyBox init policy provides the initial Linux ash on termd's existing PTY.
 install -D -m 0644 "$repo_root/pack/installer-rootfs/pacha_boot_profile" \
     "$stage/etc/pacha_boot_profile"

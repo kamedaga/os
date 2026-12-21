@@ -4,7 +4,7 @@
 #include "device.h"
 #include "bootfs.h"
 #include "boot/virtio_gate.h"
-#include "../seed0boot/src/bootstrap_abi.h"
+#include "../archive/bootfs/bootstrap_abi.h"
 
 static struct ph_device device;
 static struct ph_device_config config;

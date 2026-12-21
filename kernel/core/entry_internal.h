@@ -2,13 +2,16 @@
 #define PACHA_ENTRY_INTERNAL_H
 #include "api.h"
 #include "device.h"
+#include "job.h"
 
 struct sys_subscription {
     struct object object;
     struct charge body;
-    struct subscription sub;
-    struct fd_key keys[PACHA_BATCH];
-    struct pacha_watch watches[PACHA_BATCH];
+    struct wait_source source;
+    struct wait_queue waiters;
+    struct watch *members, *head, *tail;
+    struct slab *pool;
+    uint32_t handles;
 };
 
 /* 本体用のSlabは生成時に予約する。公開後の解放は最後の参照と
@@ -22,6 +25,7 @@ struct sys_node {
     uint64_t id;
     union {
         struct factory factory;
+        struct job job;
         struct shared_memory memory;
         struct pager pager;
         struct sys_subscription subscription;
@@ -70,6 +74,10 @@ int64_t sys_delay(struct sys_context *, uint64_t deadline);
 int64_t sys_vm(struct sys_context *);
 int64_t sys_dma_buffer(struct sys_context *);
 int64_t sys_pending(struct sys_context *);
+int watch_pool_init(struct sys_runtime *);
+int watch_validate(uint16_t, uint32_t);
+int64_t subscription_call(struct sys_context *);
+void subscription_abort(struct sys_context *);
 int64_t sys_watch(struct sys_context *);
 int64_t sys_recheck(struct sys_context *);
 #endif

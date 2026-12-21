@@ -34,12 +34,12 @@ int pacha_fd_get_info(pacha_fd_t fd, struct pacha_fd_info *out) {
     return 0;
 }
 int gpud_gpu_rpc_take_dma_buf(struct gpud_gpu_rpc *rpc, uint64_t correlation, uint64_t token,
-                              struct pacha_ipc_fd *fd) {
+                              struct ph_ipc_fd *fd) {
     (void)rpc;
     (void)correlation;
     assert(token);
-    *fd = (struct pacha_ipc_fd){
-        .fd = 80, .rights = mapping_root_rights(3), .flags = PACHA_FD_FLAG_CLOEXEC};
+    *fd = (struct ph_ipc_fd){
+        .fd = 80, .rights = mapping_root_rights(3)};
     return 0;
 }
 int pacha_ipc_channel_create(struct pacha_ipc_channel_pair *pair, uint64_t rights, uint32_t flags) {

@@ -6,8 +6,19 @@ set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
 project(lpr_supervisor C ASM)
 
 set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-include("${REPO_ROOT}/userland/cmake/pachaos_native_dependencies.cmake")
 set(LPR_SUPERVISOR_ELF "${CMAKE_BINARY_DIR}/lpr_supervisor.elf")
+# 旧LPRの資格情報試験用ビルドと、Jobを受け取る起動経路を分ける。
+option(LPRS_LEGACY_RUNTIME "Build the previous LPR runtime for compatibility tests" OFF)
+if(NOT LPRS_LEGACY_RUNTIME AND NOT LPRS_TEST_CREDENTIALS)
+  add_custom_target(lpr_supervisor ALL
+    COMMAND python3 -B "${CMAKE_CURRENT_SOURCE_DIR}/build.py" "${LPR_SUPERVISOR_ELF}"
+    BYPRODUCTS "${LPR_SUPERVISOR_ELF}"
+    WORKING_DIRECTORY "${REPO_ROOT}"
+    VERBATIM)
+  return()
+endif()
+
+include("${REPO_ROOT}/userland/cmake/pachaos_native_dependencies.cmake")
 option(LPRS_TEST_CREDENTIALS "Seed distinct IDs for QEMU credential regression only" OFF)
 set(LPRS_TEST_CFLAGS "-D__pachaos__")
 if(LPRS_TEST_CREDENTIALS)

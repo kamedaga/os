@@ -15,6 +15,7 @@ struct wait_queue {
 /* Blockedの起床は通知元→Thread→CPUの順に保護し、IPIだけを解放後に送る。
  * 退避中は元CPUが起床を引き受ける。readyは通知関数のない実行環境用。 */
 struct wait_source {
+    struct object *publisher;
     struct klock lock;
     struct wait_queue ready;
     uint32_t attached;

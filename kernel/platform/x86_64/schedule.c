@@ -78,8 +78,16 @@ static _Noreturn void shutdown(void)
     for (uint32_t i = 0; i < graph.count; ++i) {
         while (!__atomic_load_n(&locals[i].stopped, __ATOMIC_ACQUIRE))
             pause_cpu();
-        smp_report(i, locals[i].events);
     }
+    /* 最後のTaskが残したUART出力を、同期出力の終了報告が追い越さないようにする。
+     * 送信不能でも停止を完了できるよう、排出時間には全体で上限を設ける。 */
+    uint64_t start = now();
+    while (console_deadline() != UINT64_MAX && now() - start < 200000000) {
+        console_service();
+        pause_cpu();
+    }
+    for (uint32_t i = 0; i < graph.count; ++i)
+        smp_report(i, locals[i].events);
     struct factory *root = boot_factory();
     if (root->used.bytes || root->used.pages || root->pending.bytes || root->pending.pages ||
         root->delegated.bytes || root->delegated.pages)

@@ -39,7 +39,7 @@ sources=("$repo_root/userland/kobox2_adapter/ipc.c" "$repo_root/userland/kobox2_
   -I "$repo_root/kobox2/include" \
   -DSEED0_BOOTFS_NO_DIAGNOSTICS \
   "$repo_root/tests/native_kobox2_ipc.c" \
-  "$repo_root/userland/seed0boot/src/bootfs_reader.c" \
+  "$repo_root/userland/archive/bootfs/bootfs_reader.c" \
   "$repo_root/userland/gpud/process_native.c" \
   "$repo_root/userland/gpud/launch_native.c" \
   "$repo_root/userland/gpud/launch.c" "$repo_root/userland/gpud/process.c" \

@@ -4,6 +4,7 @@
 #include "power_native.h"
 #endif
 #include "host.h"
+#include "runtime_native.h"
 #include "tail_trace.h"
 #ifndef PH_SANDBOX_AMDGPU
 #define PH_SANDBOX_AMDGPU 0
@@ -78,7 +79,7 @@ static void gpu_log_fields(const struct gpu_log_field *fields, size_t count) {
         if (!pacha_log_emit(gpu_log_fd, PH_BOOT_LOG_SOURCE, line, (size_t)(out - line)) ||
             !PH_SANDBOX_POWER || attempt == 63)
             break;
-        (void)pacha_syscall0(PACHA_RUNTIME_SYSCALL_YIELD);
+        ph_yield_thread();
     }
 }
 
@@ -133,7 +134,7 @@ static void gpu_log_copy(const char *text, size_t length) {
         if (ready && has_text(line, ready, "power: ")) {
             for (unsigned attempt = 0; attempt < 64; ++attempt) {
                 if (!pacha_log_emit(gpu_log_fd, PH_BOOT_LOG_SOURCE, line, ready)) break;
-                (void)pacha_syscall0(PACHA_RUNTIME_SYSCALL_YIELD);
+                ph_yield_thread();
             }
             continue;
         }
@@ -468,10 +469,10 @@ static void console_write(void *context, const char *text, size_t length) {
     size_t prefix_size = strlen(prefix);
     if (length <= sizeof(record)-prefix_size) {
         memcpy(record,prefix,prefix_size);memcpy(record+prefix_size,text,length);
-        (void)pacha_syscall2(1,(uintptr_t)record,prefix_size+length);
-    } else (void)pacha_syscall2(1,(uintptr_t)text,length);
+        ph_console_write(record, prefix_size + length);
+    } else ph_console_write(text, length);
 #else
-    (void)pacha_syscall2(1, (uintptr_t)text, length);
+    ph_console_write(text, length);
 #endif
     ph_tail_console(text, length);
 #if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
@@ -481,8 +482,7 @@ static void console_write(void *context, const char *text, size_t length) {
 
 static void kernel_main(void *argument) {
     service_main(argument, service_context);
-    (void)pacha_syscall1(PACHA_PROCESS_SYSCALL_EXIT, 0);
-    ph_fail(__FILE__, __LINE__, 0);
+    ph_exit(0);
 }
 
 _Noreturn void ph_boot_run(const void *core, size_t size,
@@ -499,23 +499,21 @@ _Noreturn void ph_boot_run(const void *core, size_t size,
     extern char ph_boot_stack[];
     boot_task.stack = ph_boot_stack;
     /* Same overflow guard as every other fiber: its lowest page. */
-    PH_OK(pacha_syscall3(PACHA_VM_SYSCALL_MPROTECT, (uintptr_t)ph_boot_stack,
-        PH_PAGE_SIZE, 0));
+    PH_OK(ph_guard_page(ph_boot_stack));
     boot_fiber.stack = ph_boot_stack + PH_PAGE_SIZE;
     boot_fiber.stack_size = PH_THREAD_STACK_SIZE - PH_PAGE_SIZE;
     boot_fiber.state = PH_FIBER_RUNNING;
     boot_fiber.bound = true;
     boot_fiber.logical_cpu = -1;
     boot_task.fiber = &boot_fiber;
-    PH_OK(pacha_syscall1(PACHA_THREAD_SYSCALL_SET_FS_BASE, (uintptr_t)&boot_task));
+    PH_OK(ph_set_tls((uintptr_t)&boot_task, 0));
     boot_task.fault_stack = ph_alloc(PH_THREAD_STACK_SIZE);
     ph_thread_setup(&boot_task);
 #ifdef PH_USER_PROCESS_SMOKE
     ph_log("USER_PROCESS_BOOT=thread\n");
 #endif
-    boot_task.fd = (pacha_fd_t)pacha_syscall4(PACHA_FD_SYSCALL_DUP, PACHA_THREAD_SELF_FD, 16,
-        PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_PROCESS_SIGNAL, 0);
-    PH_CHECK(boot_task.fd >= 16);
+    extern int ph_main_thread;
+    boot_task.fd = ph_main_thread;
 
     PH_OK(ph_image_open(&ph_core, core, size));
 #ifdef PH_USER_PROCESS_SMOKE

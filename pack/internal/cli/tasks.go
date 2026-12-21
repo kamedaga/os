@@ -107,8 +107,9 @@ func buildLiveImageCommand(ctx *context) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if _, err := buildsys.BuildUserland(ctx.workspace, buildsys.UserlandOptions{AppID: "seed0boot", Progress: ui.NewProgressReporter()}); err != nil {
-				return err
+			initApp, ok := bootInitApp(ctx)
+			if !ok {
+				return fmt.Errorf("missing enabled boot app")
 			}
 			bootfs, err := livebootfs.Build(ctx.workspace, livebootfs.Options{
 				AuthorizedKeysPath: authorizedKeys,
@@ -117,10 +118,6 @@ func buildLiveImageCommand(ctx *context) *cobra.Command {
 			})
 			if err != nil {
 				return err
-			}
-			initApp, ok := ctx.workspace.App("seed0boot")
-			if !ok {
-				return fmt.Errorf("missing seed0boot app")
 			}
 			imageOutputDir := ctx.workspace.Path(livebootfs.OutputDir)
 			if outputDir != "" {
@@ -555,7 +552,7 @@ func profileRunCommand(ctx *context, use string, profile string, marker string, 
 	var noKVM bool
 	cmd := &cobra.Command{
 		Use:   use,
-		Short: "Boot with seed0root profile " + profile,
+		Short: "Boot with profile " + profile,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			return runSeed0rootProfile(ctx, profile, marker, timeout, noKVM)
 		},
@@ -614,7 +611,7 @@ func runSeed0rootProfile(ctx *context, profile string, marker string, timeout ti
 }
 
 func writeSeed0rootBootProfile(ctx *context, profile string) error {
-	path := ctx.workspace.Path(".artifacts", "seed0root_boot_profile.txt")
+	path := ctx.workspace.Path(".artifacts", "boot_profile.txt")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -635,7 +632,7 @@ func createSeed0rootProfileScratch(ctx *context, bootSource string) (string, str
 	}
 	defer locks.Close()
 
-	scratchDir, err := os.MkdirTemp(ctx.workspace.Path(ctx.workspace.Artifacts), "seed0root-profile-")
+	scratchDir, err := os.MkdirTemp(ctx.workspace.Path(ctx.workspace.Artifacts), "boot-profile-")
 	if err != nil {
 		return "", "", "", err
 	}
@@ -669,9 +666,9 @@ func restoreSeed0rootBootProfile(ctx *context) error {
 	if err := writeSeed0rootBootProfile(ctx, ""); err != nil {
 		return err
 	}
-	ui.Task("restore:seed0root-profile")
+	ui.Task("restore:boot-profile")
 	userland, err := buildsys.BuildUserland(ctx.workspace, buildsys.UserlandOptions{
-		AppID:    "seed0root_boot_profile",
+		AppID:    "boot_profile",
 		Progress: ui.NewProgressReporter(),
 	})
 	if err != nil {
@@ -710,7 +707,7 @@ func qemuTestCommand(ctx *context, use string) *cobra.Command {
 				userland, err := buildsys.BuildUserland(
 					ctx.workspace,
 					buildsys.UserlandOptions{
-						AppID:    "seed0root_boot_profile",
+						AppID:    "boot_profile",
 						Progress: ui.NewProgressReporter(),
 					})
 				if err != nil {
@@ -1163,12 +1160,7 @@ func runExternal(name string, args ...string) error {
 }
 
 func bootInitApp(ctx *context) (config.App, bool) {
-	for _, app := range ctx.workspace.Apps() {
-		if app.Role == "boot" && !ctx.workspace.Skipped(app) {
-			return app, true
-		}
-	}
-	return config.App{}, false
+	return ctx.workspace.BootApp()
 }
 
 func generateOrReuseManifests(ctx *context, force bool) (manifests.Result, error) {

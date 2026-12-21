@@ -1,20 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #include "bootstrap.h"
-#include <pacha/syscall.h>
+#include "../../abi/include/pacha/invoke.h"
 #include <errno.h>
 
 #define PH_BOOTSTRAP_METADATA_LIMIT (16u * 1024u * 1024u)
 #define PH_BOOTSTRAP_ARTIFACT_LIMIT (128u * 1024u * 1024u)
-
-static int native_status(long status) {
-    switch (status) {
-    case 0: return 0;
-    case PACHA_SYSCALL_ERR_INVALID: return -EINVAL;
-    case PACHA_SYSCALL_ERR_ALLOC: return -ENOMEM;
-    case PACHA_SYSCALL_ERR_MAP: return -EIO;
-    default: return -EPROTO;
-    }
-}
 
 static int counts_valid(size_t artifacts, size_t resources) {
     return artifacts && artifacts <= PH_BOOTSTRAP_MAX_ARTIFACTS &&
@@ -38,11 +28,9 @@ int ph_bootstrap_sender_init(struct ph_bootstrap_sender *sender, uint64_t genera
     if (!sender || sender->generation || !generation || !items ||
         !counts_valid(artifact_count, resource_count)) return -EINVAL;
     for (size_t i = 0; i < 2 + artifact_count + resource_count; ++i) {
-        const struct pacha_ipc_fd *cap = &items[i].capability;
-        if (cap->fd < 16 || cap->fd >= PACHA_THREAD_SELF_FD ||
+        const struct ph_ipc_fd *cap = &items[i].capability;
+        if (cap->fd > INT32_MAX ||
             !item_size_valid(i, artifact_count, items[i].size)) return -EINVAL;
-        /* Descriptors are borrowed and cannot be moved by this transaction. */
-        if (cap->transfer_flags || cap->flags != PACHA_FD_FLAG_CLOEXEC) return -EINVAL;
         if (i < 2 + artifact_count && cap->rights != PH_BOOTSTRAP_BLOB_RIGHTS) return -EACCES;
     }
     *sender = (struct ph_bootstrap_sender){.generation = generation, .items = items,
@@ -94,7 +82,7 @@ int ph_bootstrap_release(struct ph_bootstrap_receiver *receiver) {
     for (size_t i = 0; i < receiver->received; ++i) {
         struct ph_bootstrap_item *item = &receiver->items[i];
         if (item->capability.fd == PH_IPC_NO_FD) continue;
-        int closed = native_status(pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, item->capability.fd));
+        int closed = pacha_invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, item->capability.fd, NULL, 0, NULL, 0) ? -EBADF : 0;
         if (!closed) item->capability.fd = PH_IPC_NO_FD;
         else if (!result) result = closed;
     }
@@ -118,14 +106,13 @@ static int reject_message(struct ph_bootstrap_receiver *receiver, struct ph_ipc 
 }
 
 static int validate_blob(const struct ph_ipc_packet *packet) {
-    const struct pacha_ipc_fd *cap = &packet->fds[0];
+    const struct ph_ipc_fd *cap = &packet->fds[0];
     struct pacha_fd_info info = {0};
     if (cap->rights != PH_BOOTSTRAP_BLOB_RIGHTS) return -EACCES;
-    int result = native_status(pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO,
-        cap->fd, (uintptr_t)&info));
-    if (result) return result;
-    if (info.kind != PACHA_FD_KIND_VMO) return -ENOTSUP;
-    if (packet->value > info.size) return -EMSGSIZE;
+    if (pacha_invoke(PACHA_SYS_FD, PACHA_FD_INSPECT, cap->fd, NULL, 0, &info, sizeof info))
+        return -EBADF;
+    if (info.type != PACHA_MEMORY || info.rights != cap->rights) return -EACCES;
+    /* 長さは実際に読み取り専用で写像するときにカーネルが検査する。 */
     return 0;
 }
 
@@ -152,8 +139,7 @@ int ph_bootstrap_receive_next(struct ph_bootstrap_receiver *receiver, struct ph_
     const unsigned int operation = index < 2 + receiver->artifact_count ?
         PH_BOOTSTRAP_BLOB : PH_BOOTSTRAP_RESOURCE;
     if (packet->operation != operation || packet->fd_count != 1 ||
-        !item_size_valid(index, receiver->artifact_count, packet->value) ||
-        packet->fds[0].flags != PACHA_FD_FLAG_CLOEXEC || packet->fds[0].transfer_flags)
+        !item_size_valid(index, receiver->artifact_count, packet->value))
         return reject_message(receiver, ipc, -EPROTO);
     if (operation == PH_BOOTSTRAP_BLOB) {
         result = validate_blob(packet);

@@ -1,4 +1,5 @@
 #include "device.h"
+#include "../kobox2_adapter/device_dma.h"
 
 enum { EDU_WINDOW = 0x40000, LENGTH = 128, OFFSET = PAGE - LENGTH / 2 };
 static int buffer(int fd, uint64_t va)
@@ -22,13 +23,13 @@ static int buffer(int fd, uint64_t va)
 static struct pacha_dma_result map_pair(int fd, int pool, uint64_t va, unsigned direction)
 {
     /* 独立した2枚をCPUと装置の両方で連続領域にする。元FDの寿命には依存しない。 */
-    _Alignas(8) int32_t pages[] = {buffer(fd, va), buffer(fd, va + PAGE)};
-    struct pacha_dma request = {{NONE, 0, PACHA_R_CONFIG}, {(uintptr_t)pages, 2}, direction};
+    struct pacha_dma_source pages[] = {{buffer(fd, va), 1, 0}, {buffer(fd, va + PAGE), 1, 0}};
+    struct pacha_dma request = {{NONE, 0, PACHA_R_CONFIG}, {(uintptr_t)pages, 2}, direction, 0};
     struct pacha_dma_result result;
     REQUIRE(invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_MAP, pool, INPUT(request), OUTPUT(result)) == 0);
     REQUIRE(result.fd >= 0 && result.iova && !(result.iova % PAGE) && !result.reserved);
-    close_fd(pages[0]);
-    close_fd(pages[1]);
+    close_fd(pages[0].fd);
+    close_fd(pages[1].fd);
     return result;
 }
 
@@ -110,6 +111,9 @@ static void check_reuse(const struct driver *d, int pool, struct pacha_dma_resul
     /* 明示的な廃止では無効化の完了を待つ。最後のcloseに任せる経路は強制終了で試す。 */
     complete(next.fd, PACHA_DEVICE_QUIESCE, PACHA_RETIRE);
     close_fd(next.fd);
+    /* 受信先だけの撤去では、送信元の写像とバスマスタを維持する。 */
+    check_master(d->fd, 1);
+    enable(d->fd, 0);
     check_master(d->fd, d->mode == PACHA_MSI);
 }
 
@@ -202,28 +206,58 @@ static void nvme_ready(volatile uint32_t *reg, int on)
         REQUIRE(!(reg[0x1c / 4] & 2) && now() < deadline);
 }
 
+_Noreturn void ph_fail(const char *file, unsigned line, uint64_t result)
+{
+    (void)file;
+    (void)result;
+    finish(1000 + line);
+}
+
 void test_nvme(int fd, volatile uint32_t *reg)
 {
     /* 直結PCIeポート配下のQEMUコントローラ。媒体を接続せず管理コマンドだけを使う。
      * SQ取得・応答データ・完了通知で、二次バスの異なる3ページを実際に転送する。 */
     grow();
-    int pool = create_pool(fd);
-    volatile uint32_t *sq = (volatile uint32_t *)0x3400000;
-    volatile uint32_t *cq = sq + PAGE / 4;
-    volatile uint8_t *out = (volatile uint8_t *)0x3500000;
-    struct pacha_dma_result queues = map_pair(fd, pool, (uintptr_t)sq, PACHA_BIDIRECTIONAL);
-    struct pacha_dma_result reply = map_pair(fd, pool, (uintptr_t)out, PACHA_FROM_DEVICE);
+    struct pacha_buffer request = {
+        {{NONE, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_DMA}, 4 * PAGE}, PAGE
+    };
+    int ram = invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_BUFFER, fd, INPUT(request), EMPTY);
+    REQUIRE(ram >= 0);
+    struct pacha_mapping m = {
+        .address = 0x3400000, .bytes = 4 * PAGE, .source = ram,
+        .protection = PACHA_VM_READ | PACHA_VM_WRITE, .ceiling = PACHA_VM_READ | PACHA_VM_WRITE,
+    };
+    struct pacha_list list = {(uintptr_t)&m, 1};
+    uint64_t address;
+    REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, SELF, INPUT(list), OUTPUT(address)) == 0);
+
+    /* Linuxが指定するIOVAの順序とRAMの順序を意図的に変える。 */
+    volatile uint32_t *sq = (void *)(address + 3 * PAGE);
+    volatile uint32_t *cq = (void *)(address + PAGE);
+    volatile uint8_t *out = (void *)(address + 2 * PAGE);
+    struct ph_dma_mapping maps[4];
+    struct ph_dma dma = {0};
+    struct ph_dma_config cfg = {
+        .device_fd = fd, .generation = 1, .ram = (void *)address, .ram_fd = ram,
+        .ram_length = m.bytes, .mappings = maps, .mapping_capacity = 4,
+    };
+    REQUIRE(ph_dma_init(&dma, &cfg) == 0);
+    uint64_t queues = dma.host.aperture_start, reply = queues + 2 * PAGE;
+    const uint64_t pages[] = {3, 1};
+    REQUIRE(dma.host.enable(&dma, 1) == 0);
+    REQUIRE(dma.host.map_page_list(&dma, queues, pages, 2, PACHA_BIDIRECTIONAL) == 0);
+    REQUIRE(dma.host.map(&dma, reply, 2 * PAGE, PAGE, PACHA_FROM_DEVICE) == 0);
     nvme_ready(reg, 0);
     REQUIRE(!(reg[1] & 15)); /* ドアベルは4バイト間隔。 */
     reg[0xc / 4] = UINT32_MAX;
     reg[0x24 / 4] = (1 << 16) | 1;
-    *(volatile uint64_t *)(reg + 0x28 / 4) = queues.iova;
-    *(volatile uint64_t *)(reg + 0x30 / 4) = queues.iova + PAGE;
-    enable(fd, 1);
+    *(volatile uint64_t *)(reg + 0x28 / 4) = queues;
+    *(volatile uint64_t *)(reg + 0x30 / 4) = queues + PAGE;
+    check_master(fd, 1);
     nvme_ready(reg, 1);
     sq[0] = (1 << 16) | 6; /* CID=1、Identify Controller */
-    sq[6] = (uint32_t)reply.iova;
-    sq[7] = (uint32_t)(reply.iova >> 32);
+    sq[6] = (uint32_t)reply;
+    sq[7] = (uint32_t)(reply >> 32);
     sq[10] = 1;
     reg[0x1000 / 4] = 1;
     uint64_t deadline = now() + 1000000000;
@@ -235,12 +269,10 @@ void test_nvme(int fd, volatile uint32_t *reg)
         REQUIRE(out[4 + i] == (unsigned char)serial[i]);
     reg[0x1004 / 4] = 1;
     nvme_ready(reg, 0);
-    enable(fd, 0);
-    close_fd(queues.fd);
-    close_fd(reply.fd);
-    close_fd(pool);
-    struct pacha_range range = {(uintptr_t)sq, 2 * PAGE};
-    REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, SELF, INPUT(range), EMPTY) == 0);
-    range.address = (uintptr_t)out;
+    REQUIRE(dma.host.unmap(&dma, reply, PAGE) == 0);
+    REQUIRE(dma.host.unmap(&dma, queues, 2 * PAGE) == 0);
+    REQUIRE(ph_dma_revoke(&dma, 1) == 0 && ph_dma_destroy(&dma) == 0);
+    close_fd(ram);
+    struct pacha_range range = {address, m.bytes};
     REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, SELF, INPUT(range), EMPTY) == 0);
 }

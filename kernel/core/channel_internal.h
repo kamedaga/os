@@ -4,7 +4,9 @@
 
 /* 端点・バッファごとに独立した排他を使う。元のFDと転送先表は呼出側で
  * 先に保護しておく。割込みからは直接呼ばず、保留を処理する側で取得する。 */
+void watch_publish(struct object *);
 struct source_guard {
+    struct object *publisher;
     struct lock_context *context;
     struct lock_guard guard;
 };

@@ -1,0 +1,13 @@
+shutdown_ms = 5000
+stop_when_ready = true
+
+[service.sessiond]
+image = "../../../.artifacts/phase3-root/sessiond.elf"
+self = ["SPAWN"]
+sessions = {bytes = 67108864, pages = 16384}
+provides = [{name="control", fd=7, rights=["RECV","WAIT"], capacity=8}]
+
+[service.manager]
+image = "manager.c"
+uses = [{from="sessiond.control", fd=5, rights=["CALL"]}]
+ready_timeout_ms = 4500

@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
-#include "../userland/seed0boot/src/bootstrap_abi.h"
+#include "../userland/archive/bootfs/bootstrap_abi.h"
 #ifdef TEST_BOOTFS_ADAPTER
 #include "../userland/kobox2_adapter/bootfs.h"
 #else
-#include "../userland/seed0boot/src/bootfs_reader.h"
+#include "../userland/archive/bootfs/bootfs_reader.h"
 #endif
 #include <assert.h>
 #include <setjmp.h>

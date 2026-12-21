@@ -1,6 +1,6 @@
 # PachaOS pipe stress fixture — run via: bash /cmd/pipe_stress.sh [iterations]
 #
-# ハーネス設計 (tty 入力遅延対策, pacha_docs/refactor-plan.md T3.0):
+# ハーネス設計 (tty 入力遅延対策):
 # - テスト本体は rootfs 同梱のこのスクリプト。コンソールへは起動 1 行だけ送る
 # - 期待マーカーは送信コマンドに含まれない文字列にする (tty エコー誤マッチ防止)
 # - 各ケースは busybox timeout -s KILL でラップし、1 ケースのハングを最大 3 秒に閉じ込める

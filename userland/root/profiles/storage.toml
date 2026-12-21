@@ -1,0 +1,10 @@
+[service.logd]
+image = "../../logd/native/main.c"
+provides = [{ name = "write", fd = 5, rights = ["RECV"], capacity = 8 }]
+
+[service.filed]
+image = "../../../.artifacts/cmake/filed/filed.elf"
+self = ["SPAWN"]
+storage = true
+ready_timeout_ms = 30000
+provides = [{ name = "files", file_manager = true, fd = 7, rights = ["RECV","WAIT"], capacity = 8 }]

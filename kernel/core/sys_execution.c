@@ -89,6 +89,14 @@ static int64_t new_task(struct sys_context *c, bool copy)
 {
     if (copy && c->target != &c->thread->task->object)
         return DENIED;
+    struct job *job = c->thread->task->job;
+    if (!job || job->info.state != PACHA_JOB_ACTIVE)
+        return CLOSED;
+    if (!copy) {
+        int error = job_select(c, &job);
+        if (error)
+            return error;
+    }
     struct pacha_create a = c->in.create;
     struct factory *owner;
     int error = sys_factory(c, &a, OBJ_TASK, &owner);
@@ -112,11 +120,17 @@ static int64_t new_task(struct sys_context *c, bool copy)
     }
     struct task *t = &n->task;
     t->object.flags = SYS_MANAGED;
+    /* 所属の取得に失敗しても通常の終了処理が空間を回収できるようにする。
+     * cloneでは既に空間を接続済み。初期FDを公開する前に所属を確定する。 */
     if (!copy) {
         error = task_attach_space(t, n->storage);
-        if (!error)
-            error = initial_files(c, t);
+        if (error)
+            space_destroy(n->storage);
     }
+    if (!error)
+        error = job_join(job, t);
+    if (!error && !copy)
+        error = initial_files(c, t);
     struct capability cap;
     if (!error)
         error = cap_create(&t->object, a.rights, &cap);

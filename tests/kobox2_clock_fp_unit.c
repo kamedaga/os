@@ -10,7 +10,7 @@ static int clock_error;
 static int mono_call(uint64_t argument);
 
 #ifdef TEST_NATIVE
-static KOBOX_GPR_LEAF long clock_mock(uint64_t id, uint64_t *out)
+static KOBOX_GPR_LEAF int clock_mock(uint64_t id, uint64_t *out)
 {
     ++clock_calls;
     /* A native signal/upcall protects its entry even if its C workload
@@ -22,9 +22,10 @@ static KOBOX_GPR_LEAF long clock_mock(uint64_t id, uint64_t *out)
     *out = clock_error ? 0 : UINT64_C(1000000000) + id;
     return clock_error;
 }
-#define pacha_clock_read clock_mock
+#include "../userland/kobox2_adapter/runtime_native.h"
+#define ph_read_clock clock_mock
 #include "../userland/kobox2_adapter/clock_callbacks.h"
-#undef pacha_clock_read
+#undef ph_read_clock
 static KOBOX_GPR_LEAF int mono_call(uint64_t arg) { return monotonic((void *)(uintptr_t)arg); }
 static KOBOX_GPR_LEAF int real_call(uint64_t arg) { return realtime((void *)(uintptr_t)arg); }
 #else
@@ -73,7 +74,7 @@ int main(void)
     clock_output = UINT64_MAX;
     assert(!checked_call(mono_call, (uintptr_t)&clock_output, &seed));
 #ifdef TEST_NATIVE
-    assert(clock_output == UINT64_C(1000000001));
+    assert(clock_output == UINT64_C(1000000000));
 #else
     assert(clock_output == UINT64_C(2000000003));
     unsigned previous = clock_calls;

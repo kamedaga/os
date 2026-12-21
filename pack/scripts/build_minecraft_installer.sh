@@ -7,7 +7,7 @@ key="${1:?usage: build_minecraft_installer.sh SSH_PUBLIC_KEY}"
 output=.artifacts/minecraft-installer
 mkdir -p "$output"
 ./pacgo build userland --no-rootfs \
-  seed0boot seed0root storage_boot filed linux_lpr_runtime unixd termd inputd \
+  storage_boot filed linux_lpr_runtime unixd termd inputd \
   usbd netd logd gpud pachaos_musl_ldso pachaos_musl_libc lpr_linux_musl_libc \
   live_dropbear live_dropbearkey amdgpu_probe_policy amdgpu_mesa_runtime
 python3 - <<'PY_OVERLAY'

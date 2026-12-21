@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""通常の初期サービスが別Taskで起動し、IPCに応答するまで確認する。"""
+"""通常の初期サービスが別Taskで起動し、準備完了を通知するまで確認する。"""
 import json
 import shutil
 import subprocess
@@ -38,9 +38,9 @@ def boot(image, cpus, action=None):
                 text = log.read_text(errors="replace")
                 if any(item in text for item in ("PANIC", "User fault", "failed", "exited result")):
                     break
-                if "seed0boot supervising logd" in text:
+                if "bootstrap: root ready" in text:
                     run.inspect_log(text, native=True)
-                    for marker in ("seed0boot online", "logd online", "seed0boot services ready"):
+                    for marker in ("bootstrap online", "root: logd starting", "root: logd ready"):
                         if marker not in text:
                             raise RuntimeError(f"Missing {marker}")
                     print(name, "passed")

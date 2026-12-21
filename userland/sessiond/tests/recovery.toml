@@ -1,0 +1,12 @@
+shutdown_ms = 2000
+
+[service.sessiond]
+image = "../../../.artifacts/phase3-root/sessiond-crash.elf"
+self = ["SPAWN"]
+sessions = {bytes = 67108864, pages = 16384}
+provides = [{name="control", fd=7, rights=["RECV","WAIT"], capacity=8}]
+restart = {attempts = 1, window_ms = 5000, delay_ms = 20}
+
+[service.manager]
+image = "start.c"
+uses = [{from="sessiond.control", fd=5, rights=["CALL"]}]

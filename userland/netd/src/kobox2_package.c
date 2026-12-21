@@ -31,8 +31,7 @@ static int make_blob(const void *bytes, size_t size, struct ph_bootstrap_item *i
     int error = pacha_munmap(view, mapped);
     if (error) { (void)pacha_fd_close(fd); return error; }
     *item = (struct ph_bootstrap_item){.size = size,
-        .capability = {.fd = (uint64_t)fd, .rights = PH_BOOTSTRAP_BLOB_RIGHTS,
-            .flags = PACHA_FD_FLAG_CLOEXEC}};
+        .capability = {.fd = (uint64_t)fd, .rights = PH_BOOTSTRAP_BLOB_RIGHTS}};
     return 0;
 }
 
@@ -237,7 +236,7 @@ int netd_kobox2_package_bind(struct netd_kobox2_package *package,
     if (error) return error;
     package->items[package->artifact_count + 2] = (struct ph_bootstrap_item){
         .capability = {.fd = (uint64_t)package->device_fd,
-            .rights = PH_DEVICE_FUNCTION_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}};
+            .rights = PH_DEVICE_FUNCTION_RIGHTS}};
     return 0;
 }
 

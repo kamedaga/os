@@ -26,7 +26,7 @@ def inspect_log(log, native=False):
         raise RuntimeError("Missing or duplicate kernel banner")
     lines = log.split(banner + "\n", 1)[1]
     if native:
-        lines, separator, _ = lines.partition("seed0boot online\n")
+        lines, separator, _ = lines.partition("bootstrap online\n")
         if not separator or not lines.endswith("] Starting the initial task\n"):
             raise RuntimeError("Missing kernel to user handoff")
         if "CR3=" in lines or "boot arena" in lines:
@@ -64,7 +64,7 @@ def limine():
     return max(candidates, key=lambda p: tuple(map(int, re.findall(r"\d+", p.parents[2].name.split("-limine-")[-1]))))
 
 
-def build(probe, smoke=True, action=None, rounds=0):
+def build(probe, smoke=True, action=None, rounds=0, initial_elf=None, supervisor=False, profile=None, module=None, storage=False):
     args = ["zig", "build", "kernel", "--cache-dir", out / "cache", "--prefix", out / "out"]
     if probe:
         args.append("-Dboot-test=true")
@@ -74,18 +74,35 @@ def build(probe, smoke=True, action=None, rounds=0):
             args.append(f"-Dstress-rounds={rounds}")
         if action:
             args.append("-Dpower-test=" + action)
+    if profile is not None:
+        args.append(f"-Droot-profile={profile.resolve()}")
+    if storage:
+        args.append("-Dinitial-storage=true")
+    if supervisor:
+        args.append("-Dinitial-supervisor=true")
+    if initial_elf is not None:
+        args.append(f"-Dinitial-elf={initial_elf.resolve()}")
     subprocess.run(args, cwd=kernel, check=True)
     elf = out / "out/bin" / ("probe.elf" if probe else "kernel.elf")
     image = out / ("probe.img" if probe else "esp.img")
+    if initial_elf is not None:
+        image = out / (initial_elf.stem + ".img")
+    if profile is not None:
+        image = out / (profile.stem + ".img")
     config = out / "limine.conf"
+    files = [(limine(), "EFI/BOOT/BOOTX64.EFI"), (config, config.name), (elf, "KERNEL.ELF")]
+    module_line = ""
+    if module is not None:
+        module_line = "    module_path: boot():/BOOT.BIN\n"
+        files.append((module, "BOOT.BIN"))
     config.write_text("timeout: 0\nserial: yes\ngraphics: no\n/PachaOS\n"
-                      "    protocol: limine\n    path: boot():/KERNEL.ELF\n")
+                      "    protocol: limine\n    path: boot():/KERNEL.ELF\n" + module_line)
     # 既存のシステムディスクに触れず、試験専用のFATだけを作成する。
     with image.open("wb") as f:
-        f.truncate(16 << 20)
+        f.truncate((16 << 20) + (module.stat().st_size if module else 0) + 511 & ~511)
     subprocess.run(["mformat", "-i", image, "::"], check=True)
     subprocess.run(["mmd", "-i", image, "::/EFI", "::/EFI/BOOT"], check=True)
-    for source, dest in [(limine(), "EFI/BOOT/BOOTX64.EFI"), (config, config.name), (elf, "KERNEL.ELF")]:
+    for source, dest in files:
         subprocess.run(["mcopy", "-i", image, source, "::/" + dest], check=True)
     symbols = subprocess.check_output(["nm", elf], text=True)
     return image, {name: int(addr, 16) for addr, name in re.findall(r"^([0-9a-f]+) . (\w+)$", symbols, re.M)}
@@ -262,7 +279,7 @@ def wait_for_stop(proc, cpus, devices, serial, tag, snapshots, rounds):
 
 
 def boot(image, symbols, cpu, ram, probe=False, no_nx=False, cpus=1, sparse=False, devices=None,
-         no_pit=False, rounds=0, low_ram=None):
+         no_pit=False, rounds=0, low_ram=None, check_program=None, extra_args=()):
     tag = "missing-nx" if no_nx else f"{image.stem}-{ram}-smp{cpus}"
     if low_ram:
         tag += f"-low{low_ram}"
@@ -297,6 +314,7 @@ def boot(image, symbols, cpu, ram, probe=False, no_nx=False, cpus=1, sparse=Fals
             "-no-reboot", "-monitor", "none", "-qmp", "stdio"]
     trace = out / (tag + ".trace")
     args += pci.arguments(devices, trace)
+    args.extend(extra_args)
     snapshots = {}
     with (out / f"{tag}.stderr").open("w") as errors, subprocess.Popen(
             args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True) as proc:
@@ -305,6 +323,13 @@ def boot(image, symbols, cpu, ram, probe=False, no_nx=False, cpus=1, sparse=Fals
                 raise RuntimeError("Missing QMP greeting")
             command(proc, "qmp_capabilities")
             log = wait_for_stop(proc, cpus, devices, serial, tag, snapshots, rounds)
+            if check_program is not None:
+                # 外部ELFの出力はプログラム側の試験が検査する。通常版には試験用CR3表示がない。
+                check_program(log)
+                command(proc, "quit")
+                proc.wait(timeout=5)
+                print(f"{tag} ({cpu}) passed")
+                return
             inspect_log(log)
             processors = f"{cpus} CPU" + ("s" if cpus != 1 else "")
             markers = [banner, "CPU0: x86-64, GDT, IDT and TSS loaded, NX and WP enabled",

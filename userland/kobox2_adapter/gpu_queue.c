@@ -345,10 +345,9 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
         if (queue->mapping || queue->channel.identity.generation || packet->fd_count != 1 ||
             packet->value != queue->channel_id)
             return channel_fault(queue);
-        const struct pacha_ipc_fd *fd = &packet->fds[0];
+        const struct ph_ipc_fd *fd = &packet->fds[0];
         struct pacha_fd_info info = {0};
-        if (fd->rights != PH_GPU_QUERY_RIGHTS || fd->flags != PACHA_FD_FLAG_CLOEXEC ||
-            fd->transfer_flags ||
+        if (fd->rights != PH_GPU_QUERY_RIGHTS ||
             pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, fd->fd, (uintptr_t)&info) ||
             info.kind != PACHA_FD_KIND_VMO || info.size != GPUD_GPU_CHANNEL_SIZE ||
             info.rights != PH_GPU_QUERY_RIGHTS || info.flags != PACHA_FD_FLAG_CLOEXEC)

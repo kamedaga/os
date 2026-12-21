@@ -75,3 +75,28 @@ test "exclude reserved and partial pages, reject overlaps and wraparound" {
     entries[3].base = std.math.maxInt(u64) - 4096;
     try std.testing.expectError(error.InvalidMap, select(&entries, kernel, limit));
 }
+
+// selectが全エントリの順序と終端の加算を検査した後に呼ぶ。
+pub fn modulePages(entries: []const Entry, kernel: Range, data: Range, limit: u64) !Range {
+    if (data.start < 0x100000 or data.start % page != 0 or data.end <= data.start or
+        data.end > std.math.maxInt(u64) - (page - 1)) return error.InvalidBootModule;
+    const pages = Range{ .start = data.start, .end = std.mem.alignForward(u64, data.end, page) };
+    if (pages.end > limit or pages.intersects(kernel)) return error.InvalidBootModule;
+    for (entries) |e| {
+        if (e.kind == 6 and e.base <= pages.start and pages.end <= e.base + e.length) return pages;
+    }
+    return error.InvalidBootModule;
+}
+
+test "module pages exclude kernel, reserved RAM and partial pages" {
+    const kernel_area = Range{ .start = 0x100000, .end = 0x180000 };
+    const entries = [_]Entry{.{ .base = 0x100000, .length = 0x100000, .kind = 6 }};
+    const ok = try modulePages(&entries, kernel_area, .{ .start = 0x180000, .end = 0x180001 }, 0x200000);
+    try std.testing.expectEqual(@as(u64, 0x181000), ok.end);
+    for ([_]Range{
+        kernel_area,
+        .{ .start = 0x180001, .end = 0x181000 },
+        .{ .start = 0x1ff000, .end = 0x200001 },
+        .{ .start = 0x1ff000, .end = std.math.maxInt(u64) },
+    }) |invalid| try std.testing.expectError(error.InvalidBootModule, modulePages(&entries, kernel_area, invalid, 0x300000));
+}

@@ -127,9 +127,9 @@ int main(void) {
     device.dma_mappings[PH_DEVICE_DMA_MAPPINGS - 1].length = 4096;
     assert(ph_device_finish(&device, 7) == -EBUSY && calls == before);
     device.dma_mappings[PH_DEVICE_DMA_MAPPINGS - 1].length = 0;
-    device.irq.slots[2].route.cookie = 1;
+    device.irq.slots[PH_IRQ_ROUTES - 1].route.cookie = 1;
     assert(ph_device_finish(&device, 7) == -EBUSY && calls == before);
-    device.irq.slots[2].route.cookie = 0;
+    device.irq.slots[PH_IRQ_ROUTES - 1].route.cookie = 0;
     drain_error = -EIO;
     assert(ph_device_finish(&device, 7) == -EIO && device.generation == 7 && destroys == 3);
     assert(image.device_dma == &device.dma);

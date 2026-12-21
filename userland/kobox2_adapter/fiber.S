@@ -58,14 +58,4 @@ ph_fiber_thread_entry:
     jmp ph_fiber_resume_frame
 .size ph_fiber_thread_entry, . - ph_fiber_thread_entry
 
-.section .text.ph_fault_stub,"ax",@progbits
-.global ph_fault_stub
-.type ph_fault_stub, @function
-/* Linux exception handling resumes here on the faulting fiber's own stack,
- * after the native fault frame was returned. RDI is the fault record. */
-ph_fault_stub:
-    and $-16, %rsp
-    call ph_fault_resume@PLT
-    ud2
-.size ph_fault_stub, . - ph_fault_stub
 .section .note.GNU-stack,"",@progbits

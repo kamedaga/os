@@ -4,6 +4,7 @@
 #include <kobox2/filesystem.h>
 #include "pacha/service_abi.h"
 #define FILED_LEASE_MAGIC UINT64_C(0x31455341454c4446)
+
 /* One dev filesystem catalog, no legacy opcode translation. The host-specific
  * service and VMO policies below are not Linux filesystem flags. */
 enum {

@@ -16,7 +16,7 @@ static size_t vmo_bytes[5];
 static struct ph_ipc_packet client_packets[2];
 static atomic_uint client_sends;
 static unsigned client_bound, client_released, client_closed, wait_calls;
-static unsigned snapshot_polls, retained_replaces, retained_reuses;
+static unsigned snapshot_polls;
 static int many_clients;
 static unsigned data_calls, owner_calls, sends, allocations;
 static unsigned released;
@@ -30,7 +30,7 @@ static int client_readable[2]; /* WAIT_MANY reports this doorbell readable. */
 static int client_latched[2]; /* The kernel notify latch of this doorbell. */
 static kobox_linux_fs_publish_fn mock_publish;
 static struct kobox_linux_fs_shared_ops mock_shared;
-static uint64_t shared_extra = UINT64_C(1) | (UINT64_C(1) << 32);
+static uint64_t shared_busy = 0;
 static unsigned shared_queries, shared_revokes;
 static int shared_revoke_failure;
 static int shared_refresh_failure;
@@ -52,9 +52,9 @@ int ph_notifications_restore(uint64_t mask) {
 void ph_wait(atomic_uint *word, unsigned expected) { (void)word; (void)expected; abort(); }
 void ph_wake(atomic_uint *word) { (void)word; }
 struct ph_task *ph_thread_create(void *(*entry)(void *), void *arg) {
-    (void)entry; (void)arg; abort();
+    assert(entry && arg); return (struct ph_task *)arg;
 }
-int ph_thread_join(void *task) { (void)task; abort(); }
+int ph_thread_join(void *task) { assert(task); return 0; }
 static int mock_shared_fault(struct kobox_linux_fs_service *service, uint64_t id,
     uint64_t generation, uint64_t request, uint64_t offset) {
     (void)service; (void)id; (void)generation; (void)request; (void)offset;
@@ -106,73 +106,54 @@ static long mock_wait_events(uint64_t a, uint64_t b, int probe) {
     return ready ? ready : probe ? 0 : PACHA_SYSCALL_ERR_NOT_READY;
 }
 
-long pacha_syscall2(uint64_t op, uint64_t a, uint64_t b) {
-    if (op == PACHA_FD_SYSCALL_POLL) {
-        ++snapshot_polls;
-        return mock_wait_events(a, b, 1);
-    }
 #ifdef PH_FS_STORAGE_PROFILE
-    if (op == 1) {
-        const char *line = (void *)(uintptr_t)a;
-        assert(b == 121 && !memcmp(line, "[fs-queue-profile]", 18) && line[b-1]=='\n');
-        for (unsigned column=0;column<6;++column) {
-            assert(line[18+column*17]==' ');
-            for(unsigned digit=0;digit<16;++digit)
-                assert(strchr("0123456789abcdef",line[19+column*17+digit]));
-        }
-        ++profile_lines;return 0;
+void ph_console_write(const void *data, size_t b) {
+    const char *line = data;
+    assert(b == 121 && !memcmp(line, "[fs-queue-profile]", 18) && line[b-1]=='\n');
+    for (unsigned column=0;column<6;++column) {
+        assert(line[18+column*17]==' ');
+        for(unsigned digit=0;digit<16;++digit)
+            assert(strchr("0123456789abcdef",line[19+column*17+digit]));
     }
+    ++profile_lines;
+}
 #endif
-    if (op == PACHA_FD_SYSCALL_GET_INFO) {
-        if (a == 200) {
-            struct pacha_fd_info *info = (void *)(uintptr_t)b;
-            *info = (struct pacha_fd_info){.kind = PACHA_FD_KIND_VMO,
-                .extra = shared_extra};
-            ++shared_queries;
-            return 0;
-        }
-        if (a == 100 || a == 101 || a == 30 || a == 31) {
-            struct pacha_fd_info *info = (void *)(uintptr_t)b;
-            *info = (struct pacha_fd_info){.kind = PACHA_FD_KIND_CHANNEL,
-                .rights = PH_FS_CLIENT_DOORBELL_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC};
-            return 0;
-        }
-        assert(a >= 20 && a <= 24);
-        struct pacha_fd_info *info = (void *)(uintptr_t)b;
-        *info = (struct pacha_fd_info){.kind = PACHA_FD_KIND_VMO,
-            .rights = PH_FS_QUEUE_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC,
-            .size = vmo_bytes[a - 20]};
-    } else {
-        assert(op == PACHA_VM_SYSCALL_MUNMAP);
-        unsigned found = 0;
-        for (unsigned i = 0; i < 5; ++i) found |= (void *)(uintptr_t)a == vmos[i];
-        assert(found);
-    }
-    return 0;
-}
 
-long pacha_syscall1(uint64_t op, uint64_t fd) {
-    assert(fd == 200 && (op == PACHA_FD_SYSCALL_CLOSE || op == PACHA_FD_SYSCALL_VMO_REVOKE));
-    if (op == PACHA_FD_SYSCALL_VMO_REVOKE) {
-        ++shared_revokes;
-        return shared_revoke_failure ? PACHA_SYSCALL_ERR_INVALID : 0;
-    }
-    return 0;
+int ph_pager_open(void) { return 0; }
+int ph_pager_close(int fd) { assert(fd == 0); return 0; }
+int ph_pager_receive(int port, struct ph_page_request *request) {
+    (void)port; (void)request; abort();
 }
-
-long pacha_syscall5(uint64_t op, uint64_t parent, uint64_t pages,
-    uint64_t count, uint64_t rights, uint64_t flags) {
-    assert(op == PACHA_FD_SYSCALL_VMO_CREATE_PAGE_VIEW && parent == (uint64_t)ph_core.ram_fd);
-    assert(pages && count && (rights & PACHA_FD_RIGHT_REVOKE));
-    assert(flags == (PACHA_FD_FLAG_PRIVATE | PACHA_FD_FLAG_CLOEXEC | PACHA_VMO_PAGE_VIEW_SPARSE));
+int ph_pager_supply(int port, uint64_t id, int ram, uint64_t pfn) {
+    (void)port; (void)id; (void)ram; (void)pfn; abort();
+}
+int ph_pager_fail(int port, uint64_t id, int error) {
+    (void)port; (void)id; (void)error; abort();
+}
+int ph_view_create(int port, uint64_t cookie, size_t count, uint64_t rights) {
+    assert(!port && cookie && count == 2 && (rights & PACHA_R_READ));
     return 200;
 }
+int ph_view_retire(int port, int fd, int force) {
+    assert(!port && fd == 200);
+    if (!force) {
+        ++shared_queries;
+        if (shared_busy) return -EBUSY;
+    }
+    ++shared_revokes;
+    return shared_revoke_failure ? -EBUSY : 0;
+}
+int ph_view_dirty(int port, int fd, size_t count, uint64_t *bits) {
+    assert(!port && fd == 200 && count == 2);
+    *bits |= 2;
+    return shared_refresh_failure ? -EIO : 0;
+}
+int ph_view_discard(int fd, size_t count) {
+    assert(fd == 200 && count == 2);
+    return shared_refresh_failure ? -EIO : 0;
+}
 
-long pacha_syscall3(uint64_t op, uint64_t a, uint64_t b, uint64_t c) {
-    assert(op == PACHA_IPC_SYSCALL_CHANNEL_CREATE);
-    assert(b == (PH_IPC_CHANNEL_RIGHTS | PACHA_FD_RIGHT_CLOSE));
-    assert(c == (PACHA_FD_FLAG_PRIVATE | PACHA_FD_FLAG_CLOEXEC));
-    uint64_t *pair = (void *)(uintptr_t)a;
+int ph_ipc_pair(int pair[2]) {
     pair[0] = 30; pair[1] = 31;
     return 0;
 }
@@ -181,32 +162,24 @@ _Noreturn void ph_fail(const char *file, unsigned line, uint64_t error) {
     abort();
 }
 
-long pacha_syscall6(uint64_t op, uint64_t a, uint64_t b, uint64_t c,
-    uint64_t d, uint64_t e, uint64_t f) {
-    assert(op == PACHA_VM_SYSCALL_MMAP && a >= 20 && a <= 24 && !b && !f);
-    assert(c == vmo_bytes[a - 20] && d == (PACHA_PROT_READ | PACHA_PROT_WRITE) &&
-        e == PACHA_MMAP_SHARED);
-    return (long)(uintptr_t)vmos[a - 20];
+long ph_map_queue(int fd, size_t size) {
+    assert(fd >= 20 && fd <= 24);
+    return size == vmo_bytes[fd - 20] ? (long)(uintptr_t)vmos[fd - 20] : -ENOMEM;
 }
 
-long pacha_syscall4(uint64_t op, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    if (op == PACHA_FD_SYSCALL_VMO_COLLECT_DIRTY) {
-        assert(a == 200 && b && c == 1 && d == 0);
-        *(uint64_t *)(uintptr_t)b = 2;
-        return shared_refresh_failure ? PACHA_SYSCALL_ERR_INVALID : 0;
-    }
-    if (op == PACHA_FD_SYSCALL_VMO_REFRESH_PAGE_VIEW) {
-        assert(a == 200 && b == (uint64_t)ph_core.ram_fd && c && d == 2);
-        return shared_refresh_failure ? PACHA_SYSCALL_ERR_INVALID : 0;
-    }
-    assert(op == PACHA_FD_SYSCALL_WAIT_MANY && c == 1);
-    assert(d == PACHA_FD_WAIT_SET_REPLACE || d == PACHA_FD_WAIT_SET_REUSE);
-    if (d == PACHA_FD_WAIT_SET_REPLACE) ++retained_replaces;
-    else ++retained_reuses;
-    return mock_wait_events(a, b, 0);
+int ph_unmap(void *ptr, size_t size) {
+    for (unsigned i = 0; i < 5; ++i)
+        if (ptr == vmos[i] && size == vmo_bytes[i]) return 0;
+    abort();
 }
 
-int ph_ipc_init(struct ph_ipc *ipc, pacha_fd_t fd, uint64_t generation) {
+long ph_poll(struct pacha_pollfd *events, size_t count, uint64_t timeout) {
+    assert(count <= PACHA_BATCH);
+    if (!timeout) ++snapshot_polls;
+    return mock_wait_events((uintptr_t)events, count, !timeout);
+}
+
+int ph_ipc_init(struct ph_ipc *ipc, int fd, uint64_t generation) {
     assert(!ipc->generation && (fd == 100 || fd == 101 || fd == 30 || fd == 31 || fd == 32) && generation == 7);
     *ipc = (struct ph_ipc){.generation = generation, .fd = fd, .admitted = 1};
     return 0;
@@ -222,7 +195,7 @@ int ph_ipc_receive(struct ph_ipc *ipc, uint64_t generation, struct ph_ipc_packet
     memset(queued, 0, sizeof(*queued));
     return 0;
 }
-int ph_ipc_notify_consume(pacha_fd_t fd) {
+int ph_ipc_notify_consume(int fd) {
     assert(fd == 100 || fd == 101);
     if (client_receive_error[fd - 100]) return client_receive_error[fd - 100];
     if (!client_latched[fd - 100]) return -EAGAIN;
@@ -244,10 +217,10 @@ int ph_ipc_destroy(struct ph_ipc *ipc, uint64_t generation) {
     return 0;
 }
 
-int ph_ipc_send(struct ph_ipc *ipc, struct ph_ipc_packet *packet) {
+int ph_ipc_send(struct ph_ipc *ipc, const struct ph_ipc_packet *packet) {
     if (packet->operation == PH_FS_SHARED_ATTACHMENT) {
         assert(lock_depth == 1 && packet->fd_count == 1 && packet->fds[0].fd == 200);
-        assert(packet->generation == 7 && !(packet->fds[0].rights & PACHA_FD_RIGHT_REVOKE));
+        assert(packet->generation == 7 && !(packet->fds[0].rights & (PACHA_R_PAGER | PACHA_R_RESIZE | PACHA_R_DISCARD)));
         shared_attachment = *packet;
         return 0;
     }
@@ -308,7 +281,7 @@ static int reply(const void *bytes, size_t size, void *out, size_t capacity,
             r.opcode == KB2_FILESYSTEM_OP_SHARED_FILE_VMO);
         owner_calls++;
         if (r.opcode == KB2_FILESYSTEM_OP_SHARED_FILE_VMO) {
-            uint64_t pages[] = {1, PACHA_VMO_PAGE_VIEW_HOLE};
+            uint64_t pages[] = {1, UINT64_MAX};
             assert(!mock_shared.create(mock_shared.context, r.client, r.sequence,
                 pages, 2, r.flags, &response.handle));
             response.result = 4096;
@@ -470,10 +443,12 @@ static int mock_backlight_attach(const char *name, const struct kobox_fs_backlig
 }
 static void mock_backlight_detach(void) { assert(panel_attached); panel_attached = 0; }
 static void mock_pressure_stop(void) {}
-long pacha_ipc_registers(uint64_t nr, uint64_t fd, uint64_t flags,
-    uint64_t timeout, uint64_t words[4], struct pacha_ipc_extension *extension, int *committed) {
-    (void)nr; (void)fd; (void)flags; (void)timeout; (void)words; (void)extension; (void)committed;
-    abort(); /* These FS-only cases never bind a pressure endpoint. */
+int ph_ipc_now(uint64_t *now) { (void)now; abort(); }
+
+int ph_ipc_words(int fd, const uint64_t request[4], uint64_t reply[4], uint64_t deadline)
+{
+    (void)fd; (void)request; (void)reply; (void)deadline;
+    abort();
 }
 
 void *ph_image_lookup(void *core, const char *name) {
@@ -575,8 +550,8 @@ static void rejected_bind(unsigned scenario) {
         KB2_VQ_DRIVER, &kb2_vq_x86_64_atomics, slots, owners));
     struct ph_ipc_packet packet = {.operation = PH_FS_QUEUE_BIND,
         .generation = 7, .value = 1, .fd_count = 1,
-        .fds = {{.fd = 20, .rights = PH_FS_QUEUE_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
-    if (!scenario) packet.fds[0].rights &= ~PACHA_FD_RIGHT_MAP_WRITE;
+        .fds = {{.fd = 20, .rights = PH_FS_QUEUE_RIGHTS, }}};
+    if (!scenario) packet.fds[0].rights &= ~PACHA_R_WRITE;
     else if (scenario == 1) packet.generation++;
     else if (scenario == 2)
         ((unsigned char *)vmos[0])[KB2_PROTOCOL_CHANNEL_HEADER_ABI_IDENTITY_OFFSET] ^= 1;
@@ -615,7 +590,7 @@ static void temporary_exchange(struct ph_lifecycle_service *service, uint64_t id
     assert(service->prepare(service->context, &packet) == PH_LIFECYCLE_SERVICE_IDLE);
     packet = (struct ph_ipc_packet){.operation = PH_FS_EXCHANGE_BIND,
         .generation = 7, .correlation = id, .value = config.arena_bytes, .fd_count = 1,
-        .fds = {{.fd = 22, .rights = PH_FS_QUEUE_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+        .fds = {{.fd = 22, .rights = PH_FS_QUEUE_RIGHTS, }}};
     assert(service->prepare(service->context, &packet) == PH_LIFECYCLE_SERVICE_IDLE);
     kb2_fs_request_t r = {.opcode = denied ? KB2_FILESYSTEM_OP_EXEC_OPEN :
         owner ? KB2_FILESYSTEM_OP_PREAD : KB2_FILESYSTEM_OP_READ, .generation = 7,
@@ -666,8 +641,8 @@ static void direct_clients(struct ph_lifecycle_service *service, struct driver *
         packet = (struct ph_ipc_packet){.operation = PH_FS_CLIENT_BIND,
             .generation = 7, .correlation = config.channel_id, .value = config.arena_bytes,
             .fd_count = 2, .fds = {{.fd = 23 + i, .rights = PH_FS_QUEUE_RIGHTS,
-                .flags = PACHA_FD_FLAG_CLOEXEC}, {.fd = 100 + i,
-                .rights = PH_FS_CLIENT_DOORBELL_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+                }, {.fd = 100 + i,
+                .rights = PH_FS_CLIENT_DOORBELL_RIGHTS, }}};
         assert(!service->prepare(service->context, &packet));
         assert(packet.fds[1].fd == PH_IPC_NO_FD);
         management(service, 0);
@@ -914,14 +889,15 @@ static void many_client_wait(struct ph_fs_queue *queue, struct ph_lifecycle_serv
         clients[i].lane.bound = 1;
         clients[i].ipc.fd = 100;
         clients[i].watch_fd = 100;
+        clients[i].watching = true;
         clients[i].config.channel_id = 1000 + i;
     }
     queue->clients = clients; many_clients = 1;
     unsigned before = wait_calls;
     assert(!service->wait(service->context, 40, 2));
-    /* Three probes + one rotated sleep per tick, and a final deadline probe. */
-    assert(wait_calls == before + 11);
-    assert(queue->wait_after == 1507);
+    /* 14端点ずつ37回の走査を3巡し、途中で2回待機する。 */
+    assert(wait_calls == before + 113);
+    assert(queue->wait_after == 1027);
     queue->clients = NULL; queue->wait_after = 0;
     many_clients = 0; free(clients);
 }
@@ -939,14 +915,13 @@ int main(void) {
     assert(!service.start(service.context, &io));
     struct ph_ipc_packet panel = {.operation = PH_FS_BACKLIGHT_BIND, .generation = 7,
         .fd_count = 1, .fds = {{.fd = 32, .rights = PH_FS_BACKLIGHT_RIGHTS,
-                                .flags = PACHA_FD_FLAG_CLOEXEC}}};
+                                }}};
     assert(service.prepare(service.context, &panel) == PH_LIFECYCLE_SERVICE_IDLE);
     assert(panel.fds[0].fd == PH_IPC_NO_FD && !panel_attached);
     assert(service.advance(service.context, &io, NULL, false) >= 0 && panel_attached);
-    uint64_t shared_id, shared_pages[] = { 1, PACHA_VMO_PAGE_VIEW_HOLE };
+    uint64_t shared_id, shared_pages[] = { 1, UINT64_MAX };
     assert(!mock_shared.create(mock_shared.context, 7, 999, shared_pages, 2, 1, &shared_id));
-    // Before publication the owner's 1/1 snapshot is NOT proof of expiry:
-    // FileD has not yet received the authority that it is about to transfer.
+    /* 公開前のFDは参照がなくても回収しない。 */
     assert(mock_shared.retire(mock_shared.context, shared_id, 0) == 0);
     assert(!shared_queries && !shared_revokes);
     shared_revoke_failure = 1;
@@ -976,7 +951,7 @@ int main(void) {
             &configs[i], KB2_VQ_DRIVER, &kb2_vq_x86_64_atomics, slots[i], owners[i]));
         struct ph_ipc_packet packet = {.operation = i ? PH_FS_OWNER_BIND : PH_FS_QUEUE_BIND,
             .generation = 7, .value = i + 1, .fd_count = 1,
-            .fds = {{.fd = i + 20, .rights = PH_FS_QUEUE_RIGHTS, .flags = PACHA_FD_FLAG_CLOEXEC}}};
+            .fds = {{.fd = i + 20, .rights = PH_FS_QUEUE_RIGHTS, }}};
         assert(service.prepare(service.context, &packet) == PH_LIFECYCLE_SERVICE_IDLE);
     }
     unsigned char request[KB2_FILESYSTEM_REQUEST_SIZE], response[64 + 16384];
@@ -1055,15 +1030,15 @@ int main(void) {
         kb2_fs_response_t reply;
         assert(!kb2_fs_response_decode(response, used, &reply) && reply.result == 4096);
         assert(shared_attachment.value == reply.handle && shared_attachment.correlation == r.sequence);
-        shared_extra = UINT64_C(2) | (UINT64_C(1) << 32);
+        shared_busy = 1;
         assert(mock_shared.retire(mock_shared.context, reply.handle, 0) == 0);
-        shared_extra = UINT64_C(1) | (UINT64_C(2) << 32);
+        shared_busy = 1;
         assert(mock_shared.retire(mock_shared.context, reply.handle, 0) == 0);
         shared_refresh_failure = 1;
         assert(mock_shared.refresh(mock_shared.context, reply.handle, shared_pages, 2) == -EIO);
         shared_refresh_failure = 0;
         assert(!mock_shared.refresh(mock_shared.context, reply.handle, shared_pages, 2));
-        shared_extra = UINT64_C(1) | (UINT64_C(1) << 32);
+        shared_busy = 0;
         assert(mock_shared.retire(mock_shared.context, reply.handle, 0) == 1);
     }
     assert(service.advance(service.context, &io, NULL, true) == 1);
@@ -1073,17 +1048,6 @@ int main(void) {
     free(vmos[0]); free(vmos[1]);
     vmos[0] = vmos[1] = NULL;
     for (unsigned scenario = 0; scenario < 4; ++scenario) rejected_bind(scenario);
-    struct ph_wait_retained retained = {0};
-    struct pacha_pollfd fds[2] = {
-        {.fd = 40, .events = PACHA_FD_EVENT_READABLE},
-        {.fd = 31, .events = PACHA_FD_EVENT_READABLE},
-    };
-    unsigned replace_before = retained_replaces, reuse_before = retained_reuses;
-    assert(ph_wait_many_retained(&retained, fds, 2, 1) == PACHA_SYSCALL_ERR_NOT_READY);
-    assert(ph_wait_many_retained(&retained, fds, 2, 1) == PACHA_SYSCALL_ERR_NOT_READY);
-    fds[1].events |= PACHA_FD_EVENT_HANGUP;
-    assert(ph_wait_many_retained(&retained, fds, 2, 1) == PACHA_SYSCALL_ERR_NOT_READY);
-    assert(retained_replaces == replace_before + 2 && retained_reuses == reuse_before + 1);
     assert(snapshot_polls > 0);
     puts("kobox2 FS queue: worker publication before collect, descriptor reuse, sender retirement, snapshots, out-of-order completion, client barrier, quota rollback, drain-before-ACK, forgery isolation, 513-client wait, oversized exchange PASS");
     return 0;

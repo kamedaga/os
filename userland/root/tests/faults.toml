@@ -1,0 +1,21 @@
+shutdown_ms = 1200
+
+[service.early]
+image = "fixture.c"
+restart = { attempts = 1, window_ms = 5000, delay_ms = 20 }
+
+[service.silent]
+image = "fixture.c"
+ready_timeout_ms = 60
+
+[service.invalid_cpu]
+image = "fixture.c"
+cpu = 1023
+
+[service.logger]
+image = "../../logd/native/main.c"
+provides = [{ name = "write", fd = 5, rights = ["RECV"], capacity = 4 }]
+
+[service.reader]
+image = "fixture.c"
+uses = [{ from = "logger.write", fd = 7, rights = ["CALL"] }]

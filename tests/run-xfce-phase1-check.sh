@@ -190,13 +190,13 @@ if find "${xfce_root}" -name '*=*' -print -quit | grep -q .; then
 fi
 
 if rg -q 'pacha-xfce-session|PACHAXFS' \
-    userland/seed0root/src/main.c pack/pack.yaml; then
+    userland/bootstrap pack/pack.yaml; then
   echo "Pacha-specific Xfce launcher remains wired into the boot path" >&2
   exit 1
 fi
 if rg -q 'dbus-run-session|startxfce4|xfce4-session|HOME=/home|XDG_RUNTIME_DIR' \
-    userland/seed0root/src/main.c; then
-  echo "seed0root still contains desktop-session policy" >&2
+    userland/bootstrap; then
+  echo "bootstrap still contains desktop-session policy" >&2
   exit 1
 fi
 grep -Fxq 'exec /usr/bin/dbus-run-session -- /usr/bin/startxfce4' \

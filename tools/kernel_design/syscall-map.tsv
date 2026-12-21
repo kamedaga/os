@@ -1,0 +1,91 @@
+fd_table	fd.table
+fd_get_info	fd.inspect
+fd_dup	fd.dup
+fd_set_flags	fd.flags
+fd_close	fd.close
+pipe_create	io.pipe
+eventfd_create	io.event
+fd_read fd_readv	io.read
+fd_write fd_writev	io.write
+process_create	task.create
+process_clone	task.clone
+process_exec_from	task.replace
+process_kill process_stop process_continue	task.control
+process_exit	task.exit
+process_wait	task.inspect
+process_signal	task.signal
+process_memory_barrier	task.barrier
+thread_create	thread.create
+thread_start	thread.start
+thread_context	thread.context
+thread_set_fs_base thread_set_gs_base	thread.tls
+thread_signal	thread.signal
+process_signal_ctl	thread.signal_state
+thread_kill	thread.kill
+thread_exit	thread.exit
+thread_wait	thread.result
+getpid gettid	thread.self
+yield	thread.yield
+fd_poll fd_wait_many	wait.once
+nanosleep	wait.sleep
+ipc_endpoint_create	ipc.endpoint
+ipc_channel_create	ipc.pair
+ipc_send	ipc.send
+ipc_recv ipc_recv_wait	ipc.receive
+ipc_call	ipc.call
+ipc_reply	ipc.reply
+ipc_reply_recv	ipc.reply_receive
+ipc_notify	ipc.notify
+ipc_notify_wait	ipc.take
+futex_wait	futex.wait
+futex_wake	futex.wake
+futex_wake_wait	futex.exchange
+futex_requeue	futex.requeue
+futex_wake_op	futex.update
+futex_pi	futex.pi
+vmo_create	memory.create
+vmo_grow	memory.resize
+vmo_discard	memory.discard
+vmo_cache_policy	device.mmio
+vmo_create_page_view	memory.map
+vmo_refresh_page_view	memory.map
+vmo_collect_dirty	pager.writeback_begin
+vmo_revoke	memory.unmap
+mmap process_map process_map_batch	memory.map
+munmap process_unmap	memory.unmap
+mprotect	memory.protect
+mremap	memory.move
+vm_query	memory.query
+madvise	memory.advise
+pager_port_create	pager.create
+pager_attach	pager.attach
+pager_wait	pager.receive
+pager_supply	pager.supply
+pager_fail	pager.fail
+capsule_platform_enumerate capsule_pci_enumerate	device.list
+capsule_platform_claim capsule_pci_claim	device.claim
+capsule_query capsule_pci_bar_info	device.inspect
+capsule_io_read capsule_io_write capsule_pci_config_read capsule_pci_config_write	device.access
+capsule_derive_mmio	device.mmio
+capsule_derive_dma_buffer	device.buffer
+capsule_dma_pool_create	device.pool
+capsule_derive_dma_mapping capsule_derive_dma_mapping_pages capsule_derive_dma_mapping_from_buffer	device.map
+capsule_dma_set_enabled	device.enable
+capsule_derive_irq	device.irq
+capsule_irq_route capsule_irq_set_mask	device.route
+capsule_irq_poll	device.ack
+capsule_irq_quiesce capsule_irq_retire	device.quiesce
+clock_read clock_gettime clock_getres	time.read
+clock_page_open	time.page
+timerfd_create	time.timer
+timerfd_settime	time.arm
+timerfd_gettime	time.query
+system_info	system.info
+getrandom	system.random
+log	system.log_write
+kernel_log_read	system.log_read
+system_control	system.shutdown
+fd_fcntl	userland
+fd_ioctl	userland
+fd_stat	userland
+ipc_reply_extract	ipc.receive

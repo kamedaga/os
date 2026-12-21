@@ -23,6 +23,10 @@ export var revision align(8) linksection(".limine_requests") = [3]u64{
 export var hhdm: limine.HhdmRequest align(8) linksection(".limine_requests") = .{};
 export var memmap: limine.MemmapRequest align(8) linksection(".limine_requests") = .{};
 export var executable: limine.ExecutableAddressRequest align(8) linksection(".limine_requests") = .{};
+export var modules: limine.ModuleRequest align(8) linksection(".limine_requests") = .{
+    .internal_module_count = 0,
+    .internal_modules = null,
+};
 export var requests_end align(8) linksection(".limine_requests_end") = limine.requests_end_marker;
 
 export fn platform_power(action: c_uint) c_int {
@@ -31,6 +35,18 @@ export fn platform_power(action: c_uint) c_int {
 
 export fn console_try(byte: u8) bool {
     return serial.tryByte(byte);
+}
+
+// ローダーのHHDMはCR3切替で消える。応答のポインタは持ち越さず物理範囲だけを残す。
+fn initialModule(loader: u64) !?map.Range {
+    const response = @as(*volatile limine.ModuleRequest, &modules).*.response orelse return null;
+    if (response.module_count == 0) return null;
+    if (response.module_count != 1) return error.MultipleBootModules;
+    const file = response.modules[0] orelse return error.MissingBootModule;
+    const address = @intFromPtr(file.address orelse return error.MissingBootModule);
+    if (address < loader or file.size == 0) return error.InvalidBootModule;
+    const base = address - loader;
+    return .{ .start = base, .end = try std.math.add(u64, base, file.size) };
 }
 
 extern fn boot_core(usize, u64, u64, *const [512]u64, u32) c_int;
@@ -51,7 +67,9 @@ export fn kernel_main() callconv(.c) noreturn {
     const info = @as(*volatile limine.MemmapRequest, &memmap).*.response orelse failure.stop("Missing memory map");
     const offset = @as(*volatile limine.HhdmRequest, &hhdm).*.response orelse failure.stop("Missing HHDM");
     const address = @as(*volatile limine.ExecutableAddressRequest, &executable).*.response orelse failure.stop("Missing kernel address");
-    const ram = memory.build(info, offset.offset, address, limit) catch |err| failure.stop(@errorName(err));
+    const blob = initialModule(offset.offset) catch |err| failure.stop(@errorName(err));
+    modules.response = null;
+    const ram = memory.build(info, offset.offset, address, limit, blob) catch |err| failure.stop(@errorName(err));
     // 旧ローダーの直結写像は消えている。応答の再参照を防ぐため要求側も切り離す。
     memmap.response = null;
     executable.response = null;
@@ -113,7 +131,8 @@ export fn kernel_main() callconv(.c) noreturn {
     const image = @embedFile("initial");
     const mask = cpu.enableUser();
     log.write(.boot, "FPU: using {s} for user state", .{if (mask != 0) "XSAVE" else "FXSAVE"});
-    user_start(memory.root, mask, image, image.len);
+    const data: ?[*]const u8 = if (blob) |r| @ptrFromInt(map.direct + r.start) else null;
+    user_start(memory.root, mask, image, image.len, data, if (blob) |r| r.size() else 0);
 }
 
 extern fn bsp_hardware(direct: usize, lapic: u64, tsc_hz: u64, pm_timer: u16) [*:0]const u8;
@@ -133,7 +152,17 @@ export fn pci_covered(plan: *const acpi.Remapper, id: u16, bridge: bool) bool {
 }
 extern fn dma_available() bool;
 extern fn remap_ready() bool;
-extern fn user_start(u64, u32, [*]const u8, usize) noreturn;
+extern fn user_start(u64, u32, [*]const u8, usize, ?[*]const u8, usize) noreturn;
+
+// 初期Memoryへのコピーが済むまで元の領域をアロケータに渡さない。
+// 管理情報に使われたページを除く実際の増加分を終了時の回収検査に使う。
+export fn release_boot_module(data: [*]const u8, bytes: usize) void {
+    const base = @intFromPtr(data) - map.direct;
+    const before = boot_free_pages();
+    const end = std.mem.alignForward(u64, base + bytes, map.page);
+    if (boot_add_ram(map.direct, base, end) != 0) failure.stop("Module reclamation failed");
+    log.write(.boot, "Module: {d} bytes, reclaimed {d} pages", .{ bytes, boot_free_pages() - before });
+}
 
 export fn dma_report(requester: u64, operation: u64, reason: [*:0]const u8) void {
     log.write(.diagnostic, "IOMMU: DMA held requester=0x{x:0>16} operation={d} reason={s}", .{

@@ -30,51 +30,27 @@ int ph_exceptions_install(kobox_linux_exception_fn dispatch) {
     return 0;
 }
 
-/* Linux exception handling may enable IRQs and preempt (local_irq_restore,
- * WARN continuation, irqentry_exit_cond_resched), i.e. switch fibers. The
- * native fault frame and fault stack are per thread, and the kernel delivers
- * no signal to the thread until that frame is returned. So the fault handler
- * only moves the fault onto the fiber's own stack: it builds this record
- * below the red zone, returns the fault into ph_fault_stub, and Linux runs
- * there. A synthesized ordinary signal frame then restores the full context;
- * ordinary returns carry no per-thread state, so they work after migration. */
-struct ph_fault_record {
-    struct pacha_native_signal_frame frame; /* First: 64-byte aligned xstate. */
-    uint64_t vector, error_code, address;
-    uint64_t mask;                          /* Notification mask at the fault. */
-};
-
-static bool port_io_fault(struct ph_fault_record *record) {
-    if (record->vector != 13 || record->error_code) return false;
+static bool port_io_fault(struct ph_interruption *record) {
+    if (record->frame.vector != 13 || record->frame.error) return false;
     ph_lock(&port_io_lock);
     bool handled = false;
     if (port_io_operation) {
         /* A synchronous #GP points at the faulting instruction. Read only
          * its first byte: decoding must not fault across an executable page
          * boundary on this exception stack. Prefixes remain unsupported. */
-        const uint8_t opcode = *(const volatile uint8_t *)(uintptr_t)record->frame.rip;
-        handled = ph_scalar_port_io(opcode, record->vector, record->error_code,
-            &record->frame.rax, record->frame.rdx, &record->frame.rip,
+        const uint8_t opcode = *(const volatile uint8_t *)(uintptr_t)record->frame.context.rip;
+        handled = ph_scalar_port_io(opcode, record->frame.vector, record->frame.error,
+            &record->frame.context.rax, record->frame.context.rdx, &record->frame.context.rip,
             port_io_operation, port_io_context);
     }
     ph_unlock(&port_io_lock);
     return handled;
 }
-_Static_assert(sizeof(struct pacha_native_signal_frame) == PACHA_PROCESS_SIGNAL_FRAME_SIZE,
-    "ordinary frame size");
-_Static_assert(sizeof(struct pacha_native_fault_frame) == PACHA_PROCESS_FAULT_FRAME_SIZE,
-    "fault frame size");
-
-/* Admission only: the room a fault must leave below its record. It does not
- * bound use; nested signals in the stub each take the red zone, a frame and
- * the kernel's runtime area, and a stub that still reaches the guard page
- * faults outside these limits and becomes fatal there. */
+/* 例外をファイバーへ戻す前に、Linuxの処理とレジスタ退避に必要な余白を確認する。 */
 enum { FAULT_WORK_BYTES = 64 * 1024, RED_ZONE_BYTES = 128 };
 
-extern void ph_fault_stub(void);
-
-static _Noreturn void fault_fatal(const struct pacha_native_fault_frame *native) {
-    const struct pacha_native_signal_frame *saved = &native->signal;
+static _Noreturn void fault_fatal(const struct pacha_signal_frame *native) {
+    const struct pacha_context *saved = &native->context;
 
     /* Publish the primary fault before best-effort stack inspection can
      * itself fault, and before process exit closes the service channel. */
@@ -108,12 +84,12 @@ static _Noreturn void fault_fatal(const struct pacha_native_fault_frame *native)
             }
         }
     }
-    ph_fail(__FILE__, __LINE__, native->error_code);
+    ph_fail(__FILE__, __LINE__, native->error);
 }
 
 /* On the native fault stack: no Linux, no fiber switch. */
-void ph_exception(struct pacha_native_fault_frame *native) {
-    struct pacha_native_signal_frame *saved = &native->signal;
+void ph_exception(struct pacha_signal_frame *native) {
+    struct pacha_context *saved = &native->context;
     /* Masked or not, a pending notification waits for this frame's return. */
     struct ph_fiber *fiber = ph_current_fiber();
     uintptr_t sp = saved->rsp;
@@ -125,46 +101,27 @@ void ph_exception(struct pacha_native_fault_frame *native) {
      * cannot deliver and would end the process without a report. */
     if (linux_exception_dispatch == NULL || fiber == NULL || fiber->logical_cpu < 0 ||
         sp - (uintptr_t)fiber->stack > fiber->stack_size ||
-        sp - (uintptr_t)fiber->stack < RED_ZONE_BYTES + sizeof(struct ph_fault_record) +
+        sp - (uintptr_t)fiber->stack < RED_ZONE_BYTES + sizeof(struct ph_interruption) +
             FAULT_WORK_BYTES + 64)
         fault_fatal(native);
 
-    struct ph_fault_record *record = (struct ph_fault_record *)
-        ((sp - RED_ZONE_BYTES - sizeof(*record)) & ~(uintptr_t)63);
-    record->frame = *saved;
-    record->frame.size = PACHA_PROCESS_SIGNAL_FRAME_SIZE;
-    /* The kernel checks only the range; the number has no meaning on return. */
-    record->frame.signo = PH_NOTIFICATION_SIGNAL;
-    record->vector = native->vector;
-    record->error_code = native->error_code;
-    record->address = native->address;
-    record->mask = PH_TLS_LOAD(uint64_t, notification_mask);
-
-    /* The kernel completes a fault only for the frame it delivered, so this
-     * frame is returned in place, redirected to the stub. The stub's stack
-     * starts below the record, so its signal frames never overlap it. */
-    saved->rip = (uintptr_t)ph_fault_stub;
-    saved->rsp = (uintptr_t)record;
-    saved->rdi = (uintptr_t)record;
-    /* Notifications pending during the fault are delivered right after this
-     * return, before the stub runs. Masked, they only leave a hint. Linux
-     * must see the exception first: an int3 handled after a queued
-     * text-poke IPI would no longer find its breakpoint and become fatal. */
+    /* 未処理の通知より先に例外を処理する。命令書換え中のINT3では順序が重要。 */
+    uint64_t mask = PH_TLS_LOAD(uint64_t, notification_mask);
     PH_TLS_STORE(notification_mask, (uint64_t)PH_NOTIFICATION_MASK);
+    ph_redirect_signal(native, mask);
 }
 
-/* On the fiber stack, masked, after the native fault was completed. */
-_Noreturn void ph_fault_resume(struct ph_fault_record *record) {
-    struct pacha_native_signal_frame *saved = &record->frame;
+void ph_fault_resume(struct ph_interruption *record) {
+    struct pacha_context *saved = &record->frame.context;
     const bool port_handled = port_io_fault(record);
     struct kobox_linux_exception_frame exception = {
         .size = sizeof(exception),
         .ip = saved->rip,
         .sp = saved->rsp,
         .flags = saved->rflags,
-        .fault_address = record->address,
-        .error_code = record->error_code,
-        .vector = (uint32_t)record->vector,
+        .fault_address = record->frame.address,
+        .error_code = record->frame.error,
+        .vector = (uint32_t)record->frame.vector,
         .cpu = (uint32_t)ph_current_cpu(),
         .registers = {
             saved->rax, saved->rbx, saved->rcx, saved->rdx,
@@ -177,20 +134,10 @@ _Noreturn void ph_fault_resume(struct ph_fault_record *record) {
     /* Linux may switch fibers in here; this continues on whichever thread
      * resumes it, which is why the mask came from the record. */
     if (!port_handled && linux_exception_dispatch(&exception) != KOBOX_EXCEPTION_RESUME) {
-        struct pacha_native_fault_frame native = {
-            .signal = *saved,
-            .vector = record->vector,
-            .error_code = record->error_code,
-            .address = record->address,
-        };
-        native.signal.size = PACHA_PROCESS_FAULT_FRAME_SIZE;
-        native.signal.signo = 0;
-        fault_fatal(&native);
+        fault_fatal(&record->frame);
     }
 
-    /* Linux exception-table fixups may change both the PC and result
-     * registers; the native fault frame is gone, so they go into the frame
-     * that restores the context. The kernel normalizes RFLAGS on return. */
+    /* Linuxが例外表に従って書き換えた命令位置と結果を復帰時に反映する。 */
     uint64_t *registers[] = {
         &saved->rax, &saved->rbx, &saved->rcx, &saved->rdx,
         &saved->rsi, &saved->rdi, &saved->rbp,
@@ -204,7 +151,4 @@ _Noreturn void ph_fault_resume(struct ph_fault_record *record) {
     saved->rsp = exception.sp;
     saved->rflags = exception.flags;
     PH_OK(ph_notifications_restore(record->mask));
-    pacha_syscall2(PACHA_PROCESS_SYSCALL_SIGNAL_CTL, PACHA_PROCESS_SIGNAL_CTL_RETURN,
-        (uintptr_t)saved);
-    ph_fail(__FILE__, __LINE__, 0);
 }

@@ -251,7 +251,7 @@ _Noreturn void test_exec(void)
 {
     extern const unsigned char image_end[];
     uint64_t bytes = ((uintptr_t)image_end - 0x400000 + 4095) & ~UINT64_C(4095);
-    struct pacha_new_task task = {{NONE, 0, PACHA_R_CONTROL | PACHA_R_MAP}, {0, 0}};
+    struct pacha_new_task task = {{NONE, 0, PACHA_R_CONTROL | PACHA_R_MAP}, -1, 0, {0, 0}};
     int image = invoke(PACHA_SYS_TASK, PACHA_TASK_CREATE, SELF, INPUT(task), EMPTY);
     REQUIRE(image >= 0);
     struct pacha_alloc a = {{NONE, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_MAP_EXEC}, bytes};

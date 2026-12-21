@@ -109,6 +109,13 @@ static int prepare(struct sys_context *c, const struct sys_spec *s, bool words)
     if (!s->output)
         return OK;
     uint64_t bytes = s->output;
+    if (r->rax == PACHA_SYS_WAIT && r->rdi == PACHA_WAIT_NEXT) {
+        if (!r->r9 || r->r9 % bytes)
+            return INVALID;
+        if (r->r9 / bytes > PACHA_BATCH)
+            return LIMIT;
+        bytes = r->r9;
+    }
     if (r->rax == PACHA_SYS_MEMORY && r->rdi == PACHA_MEMORY_MAP) {
         if (!c->in.list.count || c->in.list.count > PACHA_BATCH)
             return c->in.list.count ? LIMIT : INVALID;
@@ -139,6 +146,7 @@ static int64_t invoke(struct sys_context *c)
     switch (c->regs.rax) {
     case PACHA_SYS_FACTORY: case PACHA_SYS_FD:
         return sys_resources(c);
+    case PACHA_SYS_JOB: return sys_job(c);
     case PACHA_SYS_TASK: case PACHA_SYS_THREAD:
         return sys_execution(c);
     case PACHA_SYS_WAIT:
@@ -252,7 +260,7 @@ static bool local_arguments(struct sys_context *c)
         if (op != PACHA_FD_CLOSE && op != PACHA_FD_DUP)
             return true;
         /* 他のTask・Thread・Factoryの所有権や購読に作用する操作は編集側へ渡す。 */
-        if (op == PACHA_FD_CLOSE && sys_files(c)->subscriptions)
+        if (op == PACHA_FD_CLOSE && (sys_files(c)->subscriptions || sys_files(c)->watch_count))
             return false;
         return (c->target->flags & SYS_MANAGED) &&
                (c->target->type == OBJ_ENDPOINT || c->target->type == OBJ_MEMORY ||
@@ -352,8 +360,9 @@ int64_t sys_resume(struct sys_context *c)
             result = OK;
         if (c->once.table)
             wait_unbind(&c->once);
-        if (c->regs.rdi == PACHA_WAIT_NEXT)
-            wait_finish(&((struct sys_subscription *)c->target)->sub, c->thread, c->token);
+        /* 起床後に別の受信者が先に取り出した場合も元の期限で待ち直す。 */
+        if (c->regs.rdi == PACHA_WAIT_NEXT && result == OK)
+            return finish(c, subscription_call(c));
         return finish(c, result);
     }
     if (c->regs.rax == PACHA_SYS_IPC && c->regs.rdi == PACHA_IPC_CALL) {
@@ -380,7 +389,7 @@ void sys_abort(struct sys_context *c)
     if (c->once.table)
         wait_unbind(&c->once);
     if (c->regs.rax == PACHA_SYS_WAIT && c->regs.rdi == PACHA_WAIT_NEXT)
-        wait_finish(&((struct sys_subscription *)c->target)->sub, th, c->token);
+        subscription_abort(c);
     struct capability cap;
     while (ipc_discard(th, &cap))
         sys_drop(c->runtime, &cap);

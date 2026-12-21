@@ -6,76 +6,99 @@
 
 /* Linux owns all cached file state. Each exec reads through its real open file;
  * keeping pathname/image snapshots here would reintroduce stale exec images. */
-int lpr_exec_read_file_range(filed_runtime_t *rt, const lpr_exec_file_t *file,
-                             uint64_t offset, unsigned char *bytes,
+int lpr_exec_read_file_range(filed_runtime_t *rt,
+                             const lpr_exec_file_t *file,
+                             uint64_t offset,
+                             unsigned char *bytes,
                              uint64_t length)
 {
-    if (!rt || !file || !file->handle_id || (length && !bytes) ||
-        offset > file->size || length > file->size - offset ||
-        length > SIZE_MAX) return -22;
+    if (!rt || !file || !file->handle_id || (length && !bytes) || offset > file->size ||
+        length > file->size - offset || length > SIZE_MAX)
+        return -22;
     size_t done = 0;
     while (done < length) {
         size_t got = 0;
-        int status = filed_storage_exec_pread(rt, file->handle_id, offset + done,
-                                         bytes + done, (size_t)length - done, &got);
-        if (status) return status;
-        if (!got) return -8;
+        int status = filed_storage_exec_pread(
+            rt, file->handle_id, offset + done, bytes + done, (size_t)length - done, &got);
+        if (status)
+            return status;
+        if (!got)
+            return -8;
         done += got;
     }
     return 0;
 }
+
 int lpr_exec_read_file_range_for_load(filed_runtime_t *rt,
-    const lpr_exec_file_t *file, uint64_t offset, uint64_t length,
-    unsigned char **out, bool *owned)
+                                      const lpr_exec_file_t *file,
+                                      uint64_t offset,
+                                      uint64_t length,
+                                      unsigned char **out,
+                                      bool *owned)
 {
-    if (!out || !owned || length > SIZE_MAX) return -22;
+    if (!out || !owned || length > SIZE_MAX)
+        return -22;
     *out = NULL;
     *owned = true;
-    if (!length) return 0;
+    if (!length)
+        return 0;
     unsigned char *bytes = malloc((size_t)length);
-    if (!bytes) return -12;
+    if (!bytes)
+        return -12;
     int status = lpr_exec_read_file_range(rt, file, offset, bytes, length);
-    if (status) { free(bytes); return status; }
+    if (status) {
+        free(bytes);
+        return status;
+    }
     *out = bytes;
     return 0;
 }
-int lpr_exec_init_file_from_handle(filed_runtime_t *rt, uint64_t handle,
-                                  lpr_exec_file_t *out)
+
+int lpr_exec_init_file_from_handle(filed_runtime_t *rt, uint64_t handle, lpr_exec_file_t *out)
 {
-    if (!rt || !out || !handle) return -22;
+    if (!rt || !out || !handle)
+        return -22;
     filed_storage_stat_t stat;
     int status = filed_storage_exec_stat(rt, handle, &stat);
-    if (status) return status;
-    if ((stat.mode & 0170000) != 0100000) return -8;
-    *out = (lpr_exec_file_t){ .handle_id = handle, .size = stat.size };
+    if (status)
+        return status;
+    if ((stat.mode & 0170000) != 0100000)
+        return -8;
+    *out = (lpr_exec_file_t){.handle_id = handle, .size = stat.size};
     return 0;
 }
+
 int lpr_exec_read_full_file_image(filed_runtime_t *rt,
-    const lpr_exec_file_t *file, lpr_exec_image_t *out)
+                                  const lpr_exec_file_t *file,
+                                  lpr_exec_image_t *out)
 {
-    if (!file || !out || file->size < LPR_EXEC_EHDR_BYTES ||
-        file->size > SIZE_MAX) return -8;
+    if (!file || !out || file->size < LPR_EXEC_EHDR_BYTES || file->size > SIZE_MAX)
+        return -8;
     memset(out, 0, sizeof(*out));
     unsigned char *bytes = malloc((size_t)file->size);
-    if (!bytes) return -12;
+    if (!bytes)
+        return -12;
     int status = lpr_exec_read_file_range(rt, file, 0, bytes, file->size);
-    if (status) { free(bytes); return status; }
-    *out = (lpr_exec_image_t){ .bytes = bytes, .size = file->size };
+    if (status) {
+        free(bytes);
+        return status;
+    }
+    *out = (lpr_exec_image_t){.bytes = bytes, .size = file->size};
     return 0;
 }
-int lpr_exec_read_full_image(filed_runtime_t *rt, uint64_t handle,
-                             lpr_exec_image_t *out)
+
+int lpr_exec_read_full_image(filed_runtime_t *rt, uint64_t handle, lpr_exec_image_t *out)
 {
     lpr_exec_file_t file;
     int status = lpr_exec_init_file_from_handle(rt, handle, &file);
     return status ? status : lpr_exec_read_full_file_image(rt, &file, out);
 }
-static int lpr_exec_meta_read_text_section(
-    filed_runtime_t *runtime,
-    const lpr_exec_file_t *file,
-    const unsigned char *prefix,
-    uint64_t prefix_size,
-    lpr_exec_meta_t *meta)
+
+static int lpr_exec_meta_read_text_section(filed_runtime_t *runtime,
+                                           const lpr_exec_file_t *file,
+                                           const unsigned char *prefix,
+                                           uint64_t prefix_size,
+                                           lpr_exec_meta_t *meta)
 {
     if (runtime == NULL || file == NULL || prefix == NULL || meta == NULL) {
         return -22;
@@ -117,7 +140,8 @@ static int lpr_exec_meta_read_text_section(
     const unsigned char *shstr = shdrs + (uint64_t)e_shstrndx * e_shentsize;
     const uint64_t shstr_offset = lpr_exec_rd64(shstr + 24);
     const uint64_t shstr_size = lpr_exec_rd64(shstr + 32);
-    if (shstr_offset > file->size || shstr_size > file->size - shstr_offset || shstr_size > SIZE_MAX) {
+    if (shstr_offset > file->size || shstr_size > file->size - shstr_offset ||
+        shstr_size > SIZE_MAX) {
         free(shdrs);
         return -8;
     }
@@ -143,7 +167,8 @@ static int lpr_exec_meta_read_text_section(
         const uint32_t sh_name = lpr_exec_rd32(sh);
         const uint64_t sh_offset = lpr_exec_rd64(sh + 24);
         const uint64_t sh_size = lpr_exec_rd64(sh + 32);
-        if (sh_name >= shstr_size || strcmp((const char *)(const void *)(names + sh_name), ".text") != 0) {
+        if (sh_name >= shstr_size ||
+            strcmp((const char *)(const void *)(names + sh_name), ".text") != 0) {
             continue;
         }
         if (sh_offset > file->size || sh_size > file->size - sh_offset) {
@@ -161,8 +186,9 @@ static int lpr_exec_meta_read_text_section(
     return 0;
 }
 
-
-int lpr_exec_read_meta(filed_runtime_t *runtime, const lpr_exec_file_t *file, lpr_exec_meta_t *out_meta)
+int lpr_exec_read_meta(filed_runtime_t *runtime,
+                       const lpr_exec_file_t *file,
+                       lpr_exec_meta_t *out_meta)
 {
     unsigned char prefix[LPR_IMAGE_PAGE_SIZE];
     uint64_t prefix_size = 0;
@@ -185,10 +211,8 @@ int lpr_exec_read_meta(filed_runtime_t *runtime, const lpr_exec_file_t *file, lp
     if (ehdr[0] != 0x7f || ehdr[1] != 'E' || ehdr[2] != 'L' || ehdr[3] != 'F') {
         return -8;
     }
-    if (ehdr[4] != LPR_EXEC_ELF_CLASS_64 ||
-        ehdr[5] != LPR_EXEC_ELF_DATA_LSB ||
-        ehdr[6] != LPR_EXEC_ELF_VERSION_CURRENT)
-    {
+    if (ehdr[4] != LPR_EXEC_ELF_CLASS_64 || ehdr[5] != LPR_EXEC_ELF_DATA_LSB ||
+        ehdr[6] != LPR_EXEC_ELF_VERSION_CURRENT) {
         return -8;
     }
     out_meta->type = lpr_exec_rd16(ehdr + 16);
@@ -199,32 +223,26 @@ int lpr_exec_read_meta(filed_runtime_t *runtime, const lpr_exec_file_t *file, lp
     out_meta->phent = lpr_exec_rd16(ehdr + 54);
     out_meta->phnum = lpr_exec_rd16(ehdr + 56);
     if ((out_meta->type != LPR_EXEC_ELF_TYPE_EXEC && out_meta->type != LPR_EXEC_ELF_TYPE_DYN) ||
-        e_machine != LPR_EXEC_ELF_MACHINE_X86_64 ||
-        e_version != LPR_EXEC_ELF_VERSION_CURRENT ||
-        out_meta->phent < LPR_EXEC_PHDR_BYTES ||
-        out_meta->phnum == 0)
-    {
+        e_machine != LPR_EXEC_ELF_MACHINE_X86_64 || e_version != LPR_EXEC_ELF_VERSION_CURRENT ||
+        out_meta->phent < LPR_EXEC_PHDR_BYTES || out_meta->phnum == 0) {
         return -8;
     }
     if (out_meta->phoff > file->size) {
         return -8;
     }
     out_meta->phdr_bytes = (uint64_t)out_meta->phent * (uint64_t)out_meta->phnum;
-    if (out_meta->phdr_bytes > file->size - out_meta->phoff ||
-        out_meta->phdr_bytes > SIZE_MAX)
-    {
+    if (out_meta->phdr_bytes > file->size - out_meta->phoff || out_meta->phdr_bytes > SIZE_MAX) {
         return -8;
     }
     out_meta->phdrs = malloc((size_t)out_meta->phdr_bytes);
     if (out_meta->phdrs == NULL) {
         return -12;
     }
-    if (out_meta->phoff <= prefix_size &&
-        out_meta->phdr_bytes <= prefix_size - out_meta->phoff)
-    {
+    if (out_meta->phoff <= prefix_size && out_meta->phdr_bytes <= prefix_size - out_meta->phoff) {
         memcpy(out_meta->phdrs, prefix + out_meta->phoff, (size_t)out_meta->phdr_bytes);
     } else {
-        status = lpr_exec_read_file_range(runtime, file, out_meta->phoff, out_meta->phdrs, out_meta->phdr_bytes);
+        status = lpr_exec_read_file_range(
+            runtime, file, out_meta->phoff, out_meta->phdrs, out_meta->phdr_bytes);
         if (status != 0) {
             lpr_exec_free_meta(out_meta);
             return status;
@@ -242,12 +260,9 @@ int lpr_exec_read_meta(filed_runtime_t *runtime, const lpr_exec_file_t *file, lp
         }
         const uint64_t p_offset = lpr_exec_rd64(ph + 8);
         const uint64_t p_filesz = lpr_exec_rd64(ph + 32);
-        if (out_meta->interp_path[0] != '\0' ||
-            p_filesz == 0 ||
-            p_filesz >= sizeof(out_meta->interp_path) ||
-            p_offset > file->size ||
-            p_filesz > file->size - p_offset)
-        {
+        if (out_meta->interp_path[0] != '\0' || p_filesz == 0 ||
+            p_filesz >= sizeof(out_meta->interp_path) || p_offset > file->size ||
+            p_filesz > file->size - p_offset) {
             lpr_exec_free_meta(out_meta);
             return -8;
         }
@@ -258,7 +273,8 @@ int lpr_exec_read_meta(filed_runtime_t *runtime, const lpr_exec_file_t *file, lp
             }
             memcpy(out_meta->interp_path, prefix + p_offset, (size_t)p_filesz);
         } else {
-            status = lpr_exec_read_file_range(runtime, file, p_offset, (unsigned char *)out_meta->interp_path, p_filesz);
+            status = lpr_exec_read_file_range(
+                runtime, file, p_offset, (unsigned char *)out_meta->interp_path, p_filesz);
             if (status != 0) {
                 lpr_exec_free_meta(out_meta);
                 return status;
@@ -281,22 +297,27 @@ void lpr_exec_free_meta(lpr_exec_meta_t *meta)
     memset(meta, 0, sizeof(*meta));
 }
 
-
-int lpr_exec_open_file_at(filed_runtime_t *rt, uint64_t directory,
-                         const char *path, lpr_exec_file_t *out)
+int lpr_exec_open_file_at(filed_runtime_t *rt,
+                          uint64_t directory,
+                          const char *path,
+                          lpr_exec_file_t *out)
 {
-    if (!rt || !path || !out) return -22;
+    if (!rt || !path || !out)
+        return -22;
     uint64_t handle = 0;
-    int status=filed_storage_exec_open(rt,directory,path,&handle);
-    if (!status) status = lpr_exec_init_file_from_handle(rt, handle, out);
-    if (status && handle) (void)filed_storage_exec_close(rt, handle);
+    int status = filed_storage_exec_open(rt, directory, path, &handle);
+    if (!status)
+        status = lpr_exec_init_file_from_handle(rt, handle, out);
+    if (status && handle)
+        (void)filed_storage_exec_close(rt, handle);
     return status;
 }
-int lpr_exec_open_absolute_file(filed_runtime_t *rt, const char *path,
-                                lpr_exec_file_t *out)
+
+int lpr_exec_open_absolute_file(filed_runtime_t *rt, const char *path, lpr_exec_file_t *out)
 {
     return lpr_exec_open_file_at(rt, 0, path, out);
 }
+
 void lpr_exec_close_file(filed_runtime_t *rt, lpr_exec_file_t *file)
 {
     if (rt && file && file->handle_id) {
@@ -304,12 +325,13 @@ void lpr_exec_close_file(filed_runtime_t *rt, lpr_exec_file_t *file)
         memset(file, 0, sizeof(*file));
     }
 }
-int lpr_exec_read_absolute_image(filed_runtime_t *rt, const char *path,
-                                lpr_exec_image_t *out)
+
+int lpr_exec_read_absolute_image(filed_runtime_t *rt, const char *path, lpr_exec_image_t *out)
 {
     lpr_exec_file_t file;
     int status = lpr_exec_open_absolute_file(rt, path, &file);
-    if (status) return status;
+    if (status)
+        return status;
     status = lpr_exec_read_full_file_image(rt, &file, out);
     lpr_exec_close_file(rt, &file);
     return status;
