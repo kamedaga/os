@@ -25,7 +25,9 @@ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static struct file_direct lane;
 static int connected, registered;
 static uint64_t sequence;
-static unsigned char input[FILE_WINDOW], output[FILE_WINDOW];
+/* 属性値は一括で送る。通常の読み書きでは従来の窓だけを予約する。 */
+enum { ATTRIBUTE_WINDOW = 72 * 1024 };
+static unsigned char input[ATTRIBUTE_WINDOW], output[ATTRIBUTE_WINDOW];
 
 void __pacha_files_disconnect(void)
 {
@@ -63,7 +65,9 @@ static int submit(kb2_fs_request_t *q, const void *payload, size_t bytes, kb2_fs
     if (kb2_fs_request_encode(input, sizeof input, total, q)) return -EINVAL;
     if (bytes) memcpy(input + KB2_FILESYSTEM_REQUEST_SIZE, payload, bytes);
     size_t used;
-    int rc = file_direct_call(&lane, input, total, output, sizeof output, &used);
+    size_t room = q->length > FILE_WINDOW - KB2_FILESYSTEM_RESPONSE_SIZE && q->opcode == KB2_FILESYSTEM_OP_STATX
+                      ? sizeof output : FILE_WINDOW;
+    int rc = file_direct_call(&lane, input, total, output, room, &used);
     if (rc) return rc;
     if (kb2_fs_response_decode(output, used, reply) || !kb2_fs_response_matches(reply, q))
         return -EPROTO;
@@ -80,7 +84,7 @@ long __pacha_exchange(kb2_fs_request_t q, const void *payload, size_t bytes, voi
     if (!rc) {
         rc = reply.result;
         /* statx と statfs は成功値 0 と固定長の構造体を返す。 */
-        int record = q.opcode == KB2_FILESYSTEM_OP_STATX || q.opcode == KB2_FILESYSTEM_OP_STATFS;
+        int record = (q.opcode == KB2_FILESYSTEM_OP_STATX && !q.mode) || q.opcode == KB2_FILESYSTEM_OP_STATFS;
         if (reply.data_length > capacity ||
             (dst && rc >= 0 && (record ? capacity : (size_t)rc) != reply.data_length))
             rc = -EPROTO;

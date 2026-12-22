@@ -7,11 +7,28 @@ sys.path.insert(0, str(here.parent / "root"))
 import build as native
 
 
+def link_supervisor(target):
+    src = here / "src"
+    modules = [
+        src / "jobs.c",
+        src / "terminal.c",
+        src / "policy.c",
+        src / "credentials.c",
+        src / "capabilities.c",
+        src / "exec.c",
+        src / "fifo.c",
+        src / "unix.c",
+        src / "sysv_shm.c",
+        here.parent / "filed/src/client.c",
+    ]
+    native.link(src / "session.c", target, modules)
+
+
 def supervisor(target):
     target.parent.mkdir(parents=True, exist_ok=True)
     with native.lock():
         native.prepare()
-        native.link(here / "src/session.c", target, [here / "src/jobs.c", here / "src/credentials.c", here / "src/fifo.c", here / "src/unix.c", here / "src/sysv_shm.c"])
+        link_supervisor(target)
 
 
 if __name__ == "__main__":

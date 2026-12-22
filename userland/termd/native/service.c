@@ -139,8 +139,12 @@ static int dispatch(uint64_t cookie)
     int a = -1, b = -1;
     if (box.delivery.reply >= 0 && m->size == sizeof req) {
         memcpy(&req, m->data, sizeof req);
-        if (m->count == 1 && t && !master && req.operation == TERM_BIND)
+        if (m->count == 1 && t && !master && req.operation == TERM_BIND) {
             reply.result = bind_supervisor(t, &box, &req);
+            if (!reply.result) {
+                memcpy(reply.data, TERM_SLAVE_CONTEXT, sizeof TERM_SLAVE_CONTEXT);
+            }
+        }
         if (!m->count && !t && req.operation == TERM_OPEN) reply.result = allocate(&a, &b);
         if (!m->count && t && (req.operation == TERM_READ || req.operation == TERM_WRITE ||
                   req.operation == TERM_IOCTL || req.operation == TERM_POLL)) {

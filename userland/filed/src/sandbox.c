@@ -1,4 +1,5 @@
-#include "../include/filed/wire.h"
+#include <stdbool.h>
+#include "../include/filed/derive.h"
 #include <pacha/capsule.h>
 #include "../../sessiond/include/policy.h"
 #include "../../../kobox2/linux-sandbox/kobox/boot/fs_layout.h"
@@ -6,15 +7,23 @@
 #include <stdio.h>
 #include <string.h>
 
-static int issue(int port, struct pacha_message *msg)
+static int issue(int port, struct pacha_message *msg, uint64_t *registered)
 {
     struct ipc_inbox box = IPC_INBOX_INIT;
     struct file_response reply = {.result = -EIO};
     struct pacha_receive limit = {sizeof reply, 1, PACHA_FOREVER};
     if (!ipc_call(port, msg, limit, &box) && box.delivery.message.size == sizeof reply)
         memcpy(&reply, box.delivery.message.data, sizeof reply);
-    int fd = reply.result < 0 ? (int)reply.result :
-             box.delivery.message.count == 1 ? ipc_detach(&box, 0) : -EIO;
+    int fd = -EIO;
+    if (reply.result < 0) {
+        fd = reply.result;
+    } else if (box.delivery.message.count == 1) {
+        fd = ipc_detach(&box, 0);
+        if (registered) {
+            *registered = reply.client;
+        }
+    }
+
     ipc_release(&box);
     return fd;
 }
@@ -35,7 +44,7 @@ static int create_view(void)
         struct pacha_message msg;
         ipc_message(&msg, &request, sizeof request);
         ipc_attach(&msg, fd, PACHA_R_READ | PACHA_R_TRANSFER);
-        result = issue(POLICY_INPUT, &msg);
+        result = issue(POLICY_INPUT, &msg, NULL);
     }
     pacha_sys_fd_close(fd);
     return result;
@@ -45,15 +54,30 @@ static int create_view(void)
 static void derive(int issuer, struct ipc_inbox *in)
 {
     struct pacha_message *msg = &in->delivery.message;
-    unsigned op;
-    memcpy(&op, msg->data, sizeof op);
-    int fd = -EPERM;
-    if ((!msg->count && msg->size == sizeof(struct file_identity) &&
-         (op == FILE_DERIVE || op == FILE_DERIVE_READONLY)) ||
-        (msg->count == 1 && msg->size == sizeof(struct file_request) &&
-         op == FILE_NAMESPACE && msg->rights[0] == (PACHA_R_READ | PACHA_R_TRANSFER)))
-        fd = issue(issuer, msg);
-    struct file_response result = {.result = fd < 0 ? fd : 0};
+    unsigned op = 0;
+    if (msg->size >= sizeof op) {
+        memcpy(&op, msg->data, sizeof op);
+    }
+
+    int fd = -1;
+    struct file_response result = {.result = -EPERM};
+
+    if (op == FILE_REVOKE && msg->size == sizeof(struct file_request) && !msg->count) {
+        struct file_request request;
+        memcpy(&request, msg->data, sizeof request);
+        result.result = file_revoke(issuer, request.directory);
+    } else if (msg->count == 1 && msg->rights[0] == FILE_ID_READ) {
+        bool identity = msg->size == sizeof(struct file_identity) &&
+                        (op == FILE_DERIVE || op == FILE_DERIVE_READONLY ||
+                         op == FILE_DERIVE_EXEC);
+        bool mount = op == FILE_NAMESPACE && msg->size == sizeof(struct file_request);
+
+        if (identity || mount) {
+            fd = issue(issuer, msg, &result.client);
+            result.result = fd < 0 ? fd : 0;
+        }
+    }
+
     struct pacha_message reply;
     ipc_message(&reply, &result, sizeof result);
     if (fd >= 0) ipc_attach(&reply, fd, PACHA_R_CALL | PACHA_R_TRANSFER);

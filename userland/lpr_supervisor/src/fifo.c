@@ -24,15 +24,21 @@ struct fifo_ref {
 
 static void prune(struct fifo_table *table, struct named_pipe *pipe)
 {
-    if (pipe->readers || pipe->writers) return;
+    if (pipe->readers || pipe->writers) {
+        return;
+    }
     if (pipe->ends.first >= 0) {
         pacha_sys_fd_close(pipe->ends.first);
         pacha_sys_fd_close(pipe->ends.second);
         pipe->ends = (struct pacha_pair){-1, -1};
     }
-    if (*pipe->name) return;
+    if (*pipe->name) {
+        return;
+    }
     struct named_pipe **link = &table->names;
-    while (*link != pipe) link = &(*link)->next;
+    while (*link != pipe) {
+        link = &(*link)->next;
+    }
     *link = pipe->next;
     free(pipe);
 }
@@ -42,20 +48,32 @@ static void add_ref(struct fifo_table *table, struct fifo_ref *ref)
     ref->next = table->refs;
     table->refs = ref;
     struct named_pipe *pipe = ref->pipe;
-    if (ref->access != O_WRONLY) ++pipe->readers;
-    if (ref->access != O_RDONLY) ++pipe->writers;
+    if (ref->access != O_WRONLY) {
+        ++pipe->readers;
+    }
+    if (ref->access != O_RDONLY) {
+        ++pipe->writers;
+    }
     /* 相手が open 直後に close しても、成立した待ち合わせを取り消さない。 */
-    if (pipe->readers && pipe->writers)
-        for (struct fifo_ref *r = table->refs; r; r = r->next)
-            if (r->pipe == pipe) r->connected = true;
+    if (pipe->readers && pipe->writers) {
+        for (struct fifo_ref *r = table->refs; r; r = r->next) {
+            if (r->pipe == pipe) {
+                r->connected = true;
+            }
+        }
+    }
 }
 
 static void remove_ref(struct fifo_table *table, struct fifo_ref **link)
 {
     struct fifo_ref *r = *link;
     *link = r->next;
-    if (r->access != O_WRONLY) --r->pipe->readers;
-    if (r->access != O_RDONLY) --r->pipe->writers;
+    if (r->access != O_WRONLY) {
+        --r->pipe->readers;
+    }
+    if (r->access != O_RDONLY) {
+        --r->pipe->writers;
+    }
     prune(table, r->pipe);
     free(r);
 }
@@ -64,15 +82,20 @@ void fifo_exit(struct fifo_table *table, int pid)
 {
     struct fifo_ref **link = &table->refs;
     while (*link) {
-        if ((*link)->pid == pid) remove_ref(table, link);
-        else link = &(*link)->next;
+        if ((*link)->pid == pid) {
+            remove_ref(table, link);
+        } else {
+            link = &(*link)->next;
+        }
     }
 }
 
 int fifo_inherit(struct fifo_table *table, int parent, int child)
 {
     for (struct fifo_ref *r = table->refs; r; r = r->next) {
-        if (r->pid != parent) continue;
+        if (r->pid != parent) {
+            continue;
+        }
         struct fifo_ref *copy = malloc(sizeof *copy);
         if (!copy) {
             fifo_exit(table, child);
@@ -89,69 +112,109 @@ static int open_pipe(struct fifo_table *table, struct named_pipe *pipe, int pid,
                      struct pacha_message *response)
 {
     int access = flags & O_ACCMODE;
-    if (access > O_RDWR) return -EINVAL;
-    if ((flags & O_CREAT) && (flags & O_EXCL)) return -EEXIST;
-    if (access == O_WRONLY && (flags & O_NONBLOCK) && !pipe->readers) return -ENXIO;
-    if (table->last_id == INT32_MAX) return -EMFILE;
-    struct fifo_ref *r = calloc(1, sizeof *r);
-    if (!r) return -ENOMEM;
-    unsigned read = PACHA_R_READ | PACHA_R_WAIT, write = PACHA_R_WRITE | PACHA_R_WAIT;
-    if (pipe->ends.first < 0) {
-        struct pacha_pair_create req = {
-            {{-1, 0, read | PACHA_R_TRANSFER}, PACHA_IO_BYTES}, write | PACHA_R_TRANSFER
-        };
-        if (pacha_sys_io_pipe(req, &pipe->ends)) { free(r); return -ENOMEM; }
+    if (access > O_RDWR) {
+        return -EINVAL;
     }
-    if (access != O_WRONLY) ipc_attach(response, pipe->ends.first, read);
-    if (access != O_RDONLY) ipc_attach(response, pipe->ends.second, write);
+    if ((flags & O_CREAT) && (flags & O_EXCL)) {
+        return -EEXIST;
+    }
+    if (access == O_WRONLY && (flags & O_NONBLOCK) && !pipe->readers) {
+        return -ENXIO;
+    }
+    if (table->last_id == INT32_MAX) {
+        return -EMFILE;
+    }
+    struct fifo_ref *r = calloc(1, sizeof *r);
+    if (!r) {
+        return -ENOMEM;
+    }
+    unsigned read = PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER | PACHA_R_INSPECT;
+    unsigned write = PACHA_R_WRITE | PACHA_R_WAIT | PACHA_R_TRANSFER | PACHA_R_INSPECT;
+    if (pipe->ends.first < 0) {
+        struct pacha_pair_create req = {{{-1, 0, read | PACHA_R_TRANSFER}, PACHA_IO_BYTES},
+                                        write | PACHA_R_TRANSFER};
+        if (pacha_sys_io_pipe(req, &pipe->ends)) {
+            free(r);
+            return -ENOMEM;
+        }
+    }
+    if (access != O_WRONLY) {
+        ipc_attach(response, pipe->ends.first, read);
+    }
+    if (access != O_RDONLY) {
+        ipc_attach(response, pipe->ends.second, write);
+    }
     *r = (struct fifo_ref){.pid = pid, .id = ++table->last_id, .pipe = pipe, .access = access};
     add_ref(table, r);
     return r->id;
 }
 
 int fifo_request(struct fifo_table *table, int pid, const struct file_credentials *ids,
-                 const struct lprs_path *msg,
-                 struct pacha_message *response, struct lprs_response *reply)
+                 unsigned mask, const struct lprs_path *msg, struct pacha_message *response,
+                 struct lprs_response *reply)
 {
     struct lprs_request req = msg->request;
     if (req.op == LPRS_FIFO_STATE || req.op == LPRS_FIFO_CLOSE) {
         struct fifo_ref **link = &table->refs;
-        while (*link && ((*link)->pid != pid || (*link)->id != req.target)) link = &(*link)->next;
-        if (!*link) return -EBADF;
-        if (req.op == LPRS_FIFO_CLOSE) { remove_ref(table, link); return 0; }
+        while (*link && ((*link)->pid != pid || (*link)->id != req.target)) {
+            link = &(*link)->next;
+        }
+        if (!*link) {
+            return -EBADF;
+        }
+        if (req.op == LPRS_FIFO_CLOSE) {
+            remove_ref(table, link);
+            return 0;
+        }
         struct fifo_ref *r = *link;
         return (r->connected ? FIFO_CONNECTED : 0) | (r->pipe->readers ? FIFO_READERS : 0) |
                (r->pipe->writers ? FIFO_WRITERS : 0);
     }
-    if (!msg->path[0] || !memchr(msg->path, 0, sizeof msg->path)) return -EINVAL;
+    if (!msg->path[0] || !memchr(msg->path, 0, sizeof msg->path)) {
+        return -EINVAL;
+    }
     struct named_pipe *p = table->names;
-    while (p && strcmp(p->name, msg->path)) p = p->next;
+    while (p && strcmp(p->name, msg->path)) {
+        p = p->next;
+    }
     if (req.op == LPRS_FIFO_CREATE) {
-        if (p) return -EEXIST;
+        if (p) {
+            return -EEXIST;
+        }
         p = calloc(1, sizeof *p);
-        if (!p) return -ENOMEM;
+        if (!p) {
+            return -ENOMEM;
+        }
         strcpy(p->name, msg->path);
         p->ends = (struct pacha_pair){-1, -1};
-        p->mode = req.value & 0777 & ~ids->mask;
+        p->mode = req.value & 0777 & ~mask;
         p->uid = ids->user.fs;
         p->gid = ids->group.fs;
         p->next = table->names;
         table->names = p;
         return 0;
     }
-    if (!p) return -ENOENT;
+    if (!p) {
+        return -ENOENT;
+    }
     if (req.op == LPRS_FIFO_STAT) {
         reply->uid = p->uid;
         reply->gid = p->gid;
         return p->mode;
     }
     if (req.op == LPRS_FIFO_UNLINK) {
-        if (ids->user.fs && ids->user.fs != p->uid) return -EPERM;
+        if (!may_use_capability(ids, LC_FOWNER) && ids->user.fs != p->uid) {
+            return -EPERM;
+        }
         *p->name = 0;
         prune(table, p);
         return 0;
     }
-    if (!can_open(ids, p->uid, p->gid, p->mode, req.value)) return -EACCES;
-    if (req.op == LPRS_FIFO_OPEN) return open_pipe(table, p, pid, req.value, response);
+    if (!can_open(ids, p->uid, p->gid, p->mode, req.value)) {
+        return -EACCES;
+    }
+    if (req.op == LPRS_FIFO_OPEN) {
+        return open_pipe(table, p, pid, req.value, response);
+    }
     return -EINVAL;
 }

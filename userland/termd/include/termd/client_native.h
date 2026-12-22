@@ -37,9 +37,9 @@ static inline int term_open(int port, int pair[2])
 }
 
 /* 端末番号は渡さない。どちら側を操作できるかは呼出端で決まる。 */
-static inline int term_io(int fd, unsigned op, void *data, size_t size)
+static inline int term_io_via(int fd, unsigned tag, unsigned op, void *data, size_t size)
 {
-    struct term_request req = {.operation = op};
+    struct term_request req = {.operation = tag | op};
     struct term_reply reply;
     if (!size) return 0;
     req.size = size < sizeof req.data ? size : sizeof req.data;
@@ -50,9 +50,14 @@ static inline int term_io(int fd, unsigned op, void *data, size_t size)
     return n;
 }
 
-static inline int term_ioctl(int fd, unsigned command, void *data)
+static inline int term_io(int fd, unsigned op, void *data, size_t size)
 {
-    struct term_request req = {.operation = TERM_IOCTL, .command = command};
+    return term_io_via(fd, 0, op, data, size);
+}
+
+static inline int term_ioctl_via(int fd, unsigned tag, unsigned command, void *data)
+{
+    struct term_request req = {.operation = tag | TERM_IOCTL, .command = command};
     struct term_reply reply;
     switch (command) {
     case TCGETS: case TCSETS: case TCSETSW: case TCSETSF:
@@ -68,4 +73,9 @@ static inline int term_ioctl(int fd, unsigned command, void *data)
     int rc = term_exchange(fd, &req, &reply, NULL);
     if (!rc && get) memcpy(data, reply.data, req.size);
     return rc;
+}
+
+static inline int term_ioctl(int fd, unsigned command, void *data)
+{
+    return term_ioctl_via(fd, 0, command, data);
 }

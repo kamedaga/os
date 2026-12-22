@@ -26,6 +26,7 @@ struct profile {
 };
 
 extern const struct profile profiles[];
+extern const unsigned desktop_entry;
 extern const unsigned profile_count;
 extern const unsigned char supervisor_image[];
 extern const size_t supervisor_bytes;

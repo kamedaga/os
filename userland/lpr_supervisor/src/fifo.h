@@ -7,7 +7,7 @@ struct fifo_table {
     int last_id;
 };
 
-int fifo_request(struct fifo_table *, int pid, const struct file_credentials *,
+int fifo_request(struct fifo_table *, int pid, const struct file_credentials *, unsigned mask,
                  const struct lprs_path *, struct pacha_message *, struct lprs_response *);
 int fifo_inherit(struct fifo_table *, int parent, int child);
 void fifo_exit(struct fifo_table *, int pid);

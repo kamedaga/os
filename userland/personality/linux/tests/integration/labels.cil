@@ -1,0 +1,57 @@
+; テスト用の二つの受信者はいずれも private_t の内容を読めない。
+; inspector_t だけは workload_t が開いたファイル記述の利用を許す。
+(type reader_t)
+(type inspector_t)
+(typeattributeset clients (reader_t inspector_t))
+(type private_t)
+(roletype object_r private_t)
+(allow private_t file_t (filesystem (associate)))
+(allow workload_t private_t (file (read write create getattr setattr append map open link unlink rename ioctl lock)))
+(allow workload_t self (process (setfscreate)))
+(allow reader_t private_t (file (getattr)))
+(allow inspector_t private_t (file (getattr)))
+(allow inspector_t workload_t (fd (use)))
+
+; 名前による型遷移を試験する。サービス側の実装には試験用パスを持たせない。
+(typetransition workload_t file_t file "marked" private_t)
+
+; FD の受信で append と write が別の権限であることを確かめる。
+(type auditor_t)
+(typeattributeset clients (auditor_t))
+(allow auditor_t workload_t (fd (use)))
+(allow auditor_t private_t (file (getattr read append)))
+
+; 同じ ELF を通常の型と遷移用の型で実行する。
+(type entry_t)
+(roletype object_r entry_t)
+(allow entry_t file_t (filesystem (associate)))
+(allow workload_t entry_t (file (getattr read open execute execute_no_trans map)))
+(allow reader_t entry_t (file (entrypoint getattr read open execute map)))
+(allow reader_t file_t (file (entrypoint)))
+(typetransition workload_t entry_t process reader_t)
+(allow workload_t self (process (setexec setcurrent setkeycreate setsockcreate)))
+(allow workload_t self (key (create)))
+(allow workload_t reader_t (process (transition dyntransition)))
+(allow workload_t reader_t (unix_stream_socket (create)))
+(allow workload_t reader_t (unix_dgram_socket (create)))
+
+; transition の許可だけでは entrypoint がない型に遷移できない。
+(type denied_entry_t)
+(roletype object_r denied_entry_t)
+(allow denied_entry_t file_t (filesystem (associate)))
+(allow workload_t denied_entry_t (file (getattr read open execute execute_no_trans map)))
+
+; devpts に関連付けられる型だけを端末に設定できる。
+(type user_pty_t)
+(type unbound_pty_t)
+(roletype object_r user_pty_t)
+(roletype object_r unbound_pty_t)
+(allow user_pty_t devpts_t (filesystem (associate)))
+(allow workload_t pty_t (chr_file (relabelfrom relabelto)))
+(allow workload_t user_pty_t (chr_file (getattr relabelfrom relabelto)))
+(allow workload_t unbound_pty_t (chr_file (relabelto)))
+
+(type held_pty_t)
+(roletype object_r held_pty_t)
+(allow held_pty_t devpts_t (filesystem (associate)))
+(allow workload_t held_pty_t (chr_file (read write getattr relabelfrom relabelto)))

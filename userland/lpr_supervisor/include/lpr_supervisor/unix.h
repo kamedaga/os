@@ -7,11 +7,18 @@
 enum unix_op {
     U_WINDOW, U_NEW, U_PAIR, U_CLOSE, U_BIND, U_CONNECT, U_LISTEN, U_ACCEPT,
     U_NAME, U_PEER, U_SHUT, U_EVENTS, U_INFO, U_PASSCRED, U_SEND, U_RECV,
-    U_PUSH, U_POP, U_DISCARD, U_STAT, U_UNLINK
+    U_PUSH, U_POP, U_DISCARD, U_STAT, U_UNLINK, U_PEERSEC,
+    U_OPEN_DESCRIPTION, U_CLOSE_DESCRIPTION
 };
 enum { UNIX_BYTES = 65536, UNIX_WINDOW = UNIX_BYTES + 4096, UNIX_RIGHTS = 253 };
 enum unix_kind { UX_FILE, UX_READ, UX_WRITE, UX_EVENT, UX_MEMORY, UX_SOCKET, UX_TIMER,
                  UX_SIGNAL, UX_NULL, UX_ZERO, UX_FULL, UX_RANDOM, UX_URANDOM };
+static inline int unix_tracks_description(int kind)
+{
+    return kind == UX_READ || kind == UX_WRITE || kind == UX_MEMORY ||
+           kind == UX_EVENT || kind == UX_TIMER || kind == UX_SIGNAL;
+}
+
 static inline unsigned unix_cap_count(int kind)
 {
     return kind == UX_SOCKET || kind >= UX_SIGNAL ? 1 : 2;

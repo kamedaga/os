@@ -109,15 +109,17 @@ static int dispatch(const struct session_request *req, struct session **out,
 {
     if (req->operation == SESSION_DESKTOP) {
         if (local_info() || msg->count != 2 || msg->rights[0] != (PACHA_R_CALL | PACHA_R_TRANSFER) ||
-            msg->rights[1] != (PACHA_R_CALL | PACHA_R_TRANSFER) ||
+            msg->rights[1] != CAP_SEND_GRANT ||
             !profiles[0].desktop) return PACHA_DENIED;
-        return create(&profiles[0], out, msg->fd[0], FILES_GRANT, 1, msg->fd[1]);
+        return create(&profiles[desktop_entry], out, msg->fd[0], FILES_GRANT, 1, msg->fd[1]);
     }
     if (req->operation == SESSION_ENTER) {
         struct session *s = *find(req->id);
         if (!s || !s->deployment || !msg->count || msg->count > 2) return PACHA_DENIED;
-        for (unsigned i = 0; i < msg->count; ++i)
-            if (msg->rights[i] != (PACHA_R_CALL | PACHA_R_TRANSFER)) return PACHA_DENIED;
+        if (msg->rights[msg->count - 1] != CAP_SEND_GRANT) return PACHA_DENIED;
+        if (msg->count == 2 && msg->rights[0] != (PACHA_R_CALL | PACHA_R_TRANSFER)) {
+            return PACHA_DENIED;
+        }
         *out = s;
         s->control = msg->fd[msg->count - 1];
         int rc = deployment_enter(s, msg->count == 2 ? (int)msg->fd[0] : -1);
@@ -132,6 +134,8 @@ static int dispatch(const struct session_request *req, struct session **out,
         for (unsigned i = 0; i < profile_count; ++i) {
             const struct profile *p = &profiles[i];
             if (strcmp(req->profile, p->name)) continue;
+            /* Desktop 専用の初期プログラムは、名前指定で起動させない。 */
+            if (desktop_entry && i == desktop_entry) return PACHA_DENIED;
             if (!!p->service.image != (req->operation == SESSION_PREPARE)) return PACHA_INVALID;
             if (p->service.image) return create(p, out, 0, PACHA_NO_FD, 0, -1);
             return start(req, msg, p, out);

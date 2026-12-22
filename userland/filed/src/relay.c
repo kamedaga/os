@@ -6,10 +6,12 @@
 
 int filed_file_close(filed_runtime_t *rt, struct filed_file *file)
 {
-    if (file->lane)
+    if (file->lane) {
         return filed_detach(rt, file);
-    if (!file->opened)
+    }
+    if (!file->opened) {
         return 0;
+    }
     file->opened = false;
     return file->executable ? filed_storage_exec_close(rt, file->handle)
                             : filed_storage_close(rt, file->handle);
@@ -18,28 +20,39 @@ int filed_file_close(filed_runtime_t *rt, struct filed_file *file)
 static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_request q)
 {
     char path[FILE_PATH_MAX];
-    if (!q.length || q.length > sizeof path)
+    if (!q.length || q.length > sizeof path) {
         return -ENAMETOOLONG;
+    }
     /* 呼出元が書き換えられる窓から一度だけ取り込み、検査と送信に同じ値を使う。 */
     memcpy(path, file->window, q.length);
-    if ((path[0] != '/' && (!q.directory || q.op == FILE_EXEC)) || path[q.length - 1] ||
-        memchr(path, 0, q.length - 1))
+    if ((path[0] != '/' && !q.directory) || path[q.length - 1] ||
+        memchr(path, 0, q.length - 1)) {
         return -EINVAL;
+    }
 
     int rc;
     if (q.op == FILE_EXEC) {
-        if (rt->actor)
+        /* 実行専用の利用端は Supervisor が保有する。 */
+        if (rt->actor && !rt->actor->exec_reader) {
             return -EPERM;
-        rc = filed_storage_exec_open(rt, 0, path, &file->handle);
+        }
+
+        rc = filed_storage_exec_at(rt, q.directory, path, q.flags, &file->handle);
     } else {
-        if (!rt->actor)
+        if (!rt->actor) {
             return -EPERM;
+        }
         kb2_fs_request_t open = {.opcode = KB2_FILESYSTEM_OP_OPENAT2, .flags = q.flags};
         rc = authorize(rt, &open);
-        if (rc)
+        if (rc) {
             return rc;
+        }
         unsigned mode = q.flags & O_CREAT ? q.mode & 07777 : 0;
-        rc = filed_storage_open(rt, q.directory, path, q.flags, mode, rt->actor->creation_mask, &file->handle);
+        unsigned mask = q.use_mask ? q.creation_mask : rt->actor->creation_mask;
+        if (mask > 0777) {
+            return -EINVAL;
+        }
+        rc = filed_storage_open(rt, q.directory, path, q.flags, mode, mask, &file->handle);
     }
     if (!rc) {
         file->opened = true;
@@ -55,8 +68,9 @@ static int stat_file(filed_runtime_t *rt, struct filed_file *file, struct file_i
     filed_storage_stat_t st;
     int rc = file->executable ? filed_storage_exec_stat(rt, file->handle, &st)
                               : filed_storage_stat(rt, file->handle, &st);
-    if (rc)
+    if (rc) {
         return rc;
+    }
     *info = (struct file_info){.inode = st.inode,
                                .size = st.size,
                                .blocks = st.blocks,
@@ -68,19 +82,37 @@ static int stat_file(filed_runtime_t *rt, struct filed_file *file, struct file_i
     return 0;
 }
 
-int64_t filed_file_request(filed_runtime_t *rt,
-                           struct filed_file *file,
-                           struct file_request q,
+int64_t filed_file_request(filed_runtime_t *rt, struct filed_file *file, struct file_request q,
                            struct file_info *info)
 {
-    if (q.length > (file->executable && q.op == FILE_PREAD ? file->window_size : FILE_WINDOW))
+    if (q.length > (file->executable && q.op == FILE_PREAD ? file->window_size : FILE_WINDOW)) {
         return -EINVAL;
-    if (q.op == FILE_EXCHANGE)
+    }
+    if (q.op == FILE_EXCHANGE) {
         return filed_exchange(rt, file, q.length);
-    if (q.op == FILE_OPEN || q.op == FILE_EXEC)
+    }
+    if (q.op == FILE_OPEN || q.op == FILE_EXEC) {
         return file->opened ? -EBADF : open_file(rt, file, q);
-    if (!file->opened)
+    }
+    if (!file->opened) {
         return -EBADF;
+    }
+    if (q.op == FILE_FS_TYPE) {
+        long type = filed_storage_type(rt, file->handle);
+        if (type < 0) {
+            return type;
+        }
+        memcpy(file->window, &type, sizeof type);
+        return 0;
+    }
+    if (q.op == FILE_EXEC_ATTRIBUTES) {
+        if (!file->executable || !rt->actor || !rt->actor->exec_reader) {
+            return -EPERM;
+        }
+
+        return filed_storage_exec_attributes(rt, file->handle, file->window);
+    }
+
     kb2_fs_request_t r = {.handle = file->handle};
     size_t input = 0, output = 0;
     switch (q.op) {
@@ -110,28 +142,34 @@ int64_t filed_file_request(filed_runtime_t *rt,
     default:
         return -EINVAL;
     }
-    if (file->executable && q.op != FILE_STAT && q.op != FILE_PREAD)
+    if (file->executable && q.op != FILE_STAT && q.op != FILE_PREAD) {
         return -EPERM;
+    }
     int rc = authorize(rt, &r);
-    if (rc)
+    if (rc) {
         return rc;
-    if (q.op == FILE_STAT)
+    }
+    if (q.op == FILE_STAT) {
         return stat_file(rt, file, info);
+    }
     if (q.op == FILE_PREAD) {
         size_t got = 0;
-        if (q.offset < 0)
+        if (q.offset < 0) {
             return -EINVAL;
-        rc =
-            file->executable
-                ? filed_storage_exec_pread(rt, file->handle, q.offset, file->window, q.length, &got)
-                : filed_storage_pread(rt, file->handle, q.offset, file->window, q.length, &got);
+        }
+        rc = file->executable ? filed_storage_exec_pread(rt, file->handle, q.offset,
+                                                         file->window, q.length, &got)
+                              : filed_storage_pread(rt, file->handle, q.offset, file->window,
+                                                    q.length, &got);
         return rc ? rc : (int64_t)got;
     }
     kb2_fs_response_t response;
     rc = filed_storage_request(rt, &r, file->window, input, &response, file->window, output);
-    if (rc)
+    if (rc) {
         return rc;
-    if (q.op == FILE_READ && response.data_length != (uint64_t)response.result)
+    }
+    if (q.op == FILE_READ && response.data_length != (uint64_t)response.result) {
         return -EPROTO;
+    }
     return response.result;
 }

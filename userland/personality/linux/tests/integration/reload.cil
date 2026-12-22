@@ -1,0 +1,2 @@
+; リロードの前後で inspector_t の読み取り許可だけを変える。
+(allow inspector_t private_t (file (read open)))

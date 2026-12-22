@@ -26,9 +26,9 @@ PachaOS が目指すのは、**利用者が隔離する範囲を決め、環境�
                    FileD などの別 Task
 ```
 
-[Supervisor](lpr-supervisor.md) が Workload に静的リンクした LPR を起動する。[ローダー](../userland/personality/linux/native/image.c) は FileD から Linux ELF と `PT_INTERP` の動的リンカーを読み、引数、環境変数、補助ベクタを Linux 用スタックに置く。
+[Supervisor](lpr-supervisor.md) が Workload に静的リンクした LPR を起動する。[ローダー](../userland/personality/linux/src/image.c) は FileD から Linux ELF と `PT_INTERP` の動的リンカーを読み、引数、環境変数、補助ベクタを Linux 用スタックに置く。
 
-x86_64 の新 ABI では先頭ページを空けておく。[命令デコーダ](../userland/personality/linux/decoder/patch_scan.c) が確認した `syscall` を同じ長さの `UD2` に書き換え、[書換え位置](../userland/personality/linux/native/traps.c) を記録する。カーネルから例外を受けた [LPR の入口](../userland/personality/linux/native/entry.c) は、その位置で起きた不正命令例外だけを Linux の呼び出しとして処理する。復帰時には例外フレームから Linux のレジスタと TLS を復元する。
+x86_64 の新 ABI では先頭ページを空けておく。[命令デコーダ](../userland/personality/linux/decoder/patch_scan.c) が確認した `syscall` を同じ長さの `UD2` に書き換え、[書換え位置](../userland/personality/linux/src/traps.c) を記録する。カーネルから例外を受けた [LPR の入口](../userland/personality/linux/src/entry.c) は、その位置で起きた不正命令例外だけを Linux の呼び出しとして処理する。復帰時には例外フレームから Linux のレジスタと TLS を復元する。
 
 | アプリの要求 | どこで何をするか |
 |---|---|
@@ -37,7 +37,7 @@ x86_64 の新 ABI では先頭ページを空けておく。[命令デコーダ]
 | 通常ファイルの `read(fd, …)` | LPR が FD の種類と参照先を調べ、ファイルを扱うサーバーに読み取りを依頼する |
 | `waitpid()` | 親の LPR が子 Task の終了を購読し、結果を Linux の待機ステータスに変換する |
 
-**LPR と lpr_supervisor は別の場所で動く。** [LPR](../userland/personality/linux/native/) はアプリと同じ Task にあり、[lpr_supervisor](lpr-supervisor.md) はセッションごとに起動する独立した Task である。Supervisor は PID を発行し、登録された子の終了を監視する。PID 1 が終了すると、登録中に親が消えた子も含めて Workload Job 全体を終了できる。
+**LPR と lpr_supervisor は別の場所で動く。** [LPR](../userland/personality/linux/src/) はアプリと同じ Task にあり、[lpr_supervisor](lpr-supervisor.md) はセッションごとに起動する独立した Task である。Supervisor は PID を発行し、登録された子の終了を監視する。PID 1 が終了すると、登録中に親が消えた子も含めて Workload Job 全体を終了できる。
 
 ## 一つのファイルに三種類の識別子がある理由
 
@@ -45,7 +45,7 @@ Linux アプリが `open()` で 3 を受け取り、`dup(3)` で 8 を得たと�
 
 | 層 | 識別するもの | 寿命と権限 |
 |---|---|---|
-| [LPR の論理 FD 表](../userland/personality/linux/native/files.c) | Linux アプリが使う 3 や 8 | 番号ごとに記述子フラグを持つ。複製した番号は同じオープンファイル記述（OFD）を参照し、読み取り位置などを共有する |
+| [LPR の論理 FD 表](../userland/personality/linux/src/files.c) | Linux アプリが使う 3 や 8 | 番号ごとに記述子フラグを持つ。複製した番号は同じオープンファイル記述（OFD）を参照し、読み取り位置などを共有する |
 | [ネイティブ FD](kernel/fd.md) | Task が保持するカーネルオブジェクトへの参照 | CALL、READ、MAP など、参照ごとに許された操作が決まる。別 Task に渡すと受信側の表に番号が割り当てられる |
 | [FileD のハンドル](filed.md) | サーバーが登録クライアントに結び付けて管理する開いたファイル | サーバーが要求に使われた端点と登録状態を照合し、最後の利用者が離れたときに裏側の資源を解放する |
 
@@ -98,17 +98,17 @@ root が保持する Sessions Job
 予算は [Factory](kernel/factory.md) で分ける。セッション内のアプリは Workload Factory を共有し、Supervisor は別の Factory を使う。アプリが予算を使い切っても、終了処理に使う Supervisor の予算が残る。
 
 <a id="linux-authority"></a>
-## Linux の権限と Capsule（実装中）
+## Linux の権限と Capsule
 
-たとえば、SSH サーバーはログインを許可する前に利用者の公開鍵を読む。まだ利用者のシェルは存在しない。この時点でファイルを開くのは、SSH サーバーか、鍵の照合を任されたプロセスである。
+[対話ログイン](sessiond.md#linux-login)では、認証を行う `login` が FileD を通して `/etc/shadow` を読む。認証後も親の `login` は残り、子のシェルが異なる資格情報とドメインで動く。
 
-| 担当 | 公開鍵を読む例 |
+| 担当 | アカウント情報を読む例 |
 |---|---|
-| [Capsule と FileD](filed.md#linux-credentials) | 渡された利用端から、対象のホームディレクトリが見えるか。端点に必要な操作権があるか |
-| [lpr_supervisor](lpr-supervisor.md#linux-credentials) | 利用端の発行時に、鍵を読むスレッドのファイルシステム用 UID・GID、補助グループ、Linux capability、SELinux コンテキストを登録する |
+| [Capsule と FileD](filed.md#linux-credentials) | 渡された利用端から、対象の `/etc` が見えるか。端点に必要な操作権があるか |
+| [lpr_supervisor](lpr-supervisor.md#linux-credentials) | 利用端の発行時に、認証を行うスレッドのファイルシステム用 UID・GID、補助グループ、Linux capability、SELinux コンテキストを登録する |
 | [kobox2 の Linux VFS](kobox2-design.md#selinux) | その資格情報でディレクトリをたどり、ファイルを開けるか。SELinux が呼出元のドメインから対象の型へのアクセスを許すか |
 
-Linux の `CAP_DAC_READ_SEARCH` を使えるプロセスは、所有者やモードによる読み取りとディレクトリ検索の制限を越えられる。それでも、公開されていないホームディレクトリにそのパスから到達することはできず、SELinux の検査も受ける。PachaOS の Capability は FD を通して渡す。Linux の capability は、その FD で依頼できる処理のうち Linux が許可する範囲に作用する。
+Linux の `CAP_DAC_READ_SEARCH` を使えるプロセスは、所有者やモードによる読み取りとディレクトリ検索の制限を越えられる。それでも、公開されていないディレクトリにそのパスから到達することはできず、SELinux の検査も受ける。PachaOS の Capability は FD を通して渡す。Linux の capability は、その FD で依頼できる処理のうち Linux が許可する範囲に作用する。
 
 [ログイン](sessiond.md#linux-login)の前後で同じ FileD とマウントを使い続けても、シェルの `execve` 後にはシェルの資格情報とドメインでファイルを開く。別の経路で既に開いたファイルを受け取るときは、[FD の受信時](lpr-supervisor.md#scm-receive)に受信者を検査する。
 
@@ -168,7 +168,7 @@ flowchart LR
 |---|---|
 | Job の所属継承・一括終了・終了通知、Factory の予算共有・分割、IPC による FD 転送 | 実装済み |
 | [sessiond](sessiond.md) によるセッションごとの Supervisor 起動、[root](root-service.md) による FileD 利用端の委譲 | 実装済み |
-| 同じ BusyBox を別々の Supervisor 配下で起動し、各シェルに独立した入力を渡す | [統合試験](../userland/personality/linux/native/tests/boot.py)で実装済み |
+| 同じ BusyBox を別々の Supervisor 配下で起動し、各シェルに独立した入力を渡す | [統合試験](../userland/personality/linux/tests/integration/boot.py)で実装済み |
 | 利用者が任意のシェルを起点に環境を作り、Job・Factory・接続先を選ぶ操作 | 未実装 |
 | 同種のサービスを複数起動し、環境ごとに共有・切替する共通の仕組みと上記の Tor 構成 | 未実装 |
 | 各サーバーが Job の終了に連動して接続を失効させ、資源を回収する共通の仕組み | 未実装 |

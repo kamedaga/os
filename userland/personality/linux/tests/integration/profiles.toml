@@ -1,0 +1,48 @@
+[profile.shell]
+init = "../../../../../.artifacts/phase3-root/lpr-test.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 4096
+ready_timeout_ms = 6000
+
+[profile.admin]
+uid = 0
+gid = 0
+init = "../../../../../.artifacts/phase3-root/lpr-test.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 4096
+ready_timeout_ms = 6000
+
+[profile.limited]
+uid = 1201
+gid = 1201
+# 起動時は GID の変更だけを有効にし、UID の変更は capset で有効化する。
+cap_bounding = 0xc0
+cap_permitted = 0xc0
+cap_effective = 0x40
+init = "../../../../../.artifacts/phase3-root/lpr-test.elf"
+program = "/bin/credentials"
+args = ["limited"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 4096
+ready_timeout_ms = 6000
+
+[profile.reader]
+context = "system_u:system_r:reader_t"
+init = "../../../../../.artifacts/phase3-root/lpr-test.elf"
+program = "/bin/labels"
+args = ["reader"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 4096
+ready_timeout_ms = 6000

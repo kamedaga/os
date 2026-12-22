@@ -1,6 +1,8 @@
 #include "../include/lpr_supervisor/session.h"
 #include <pacha/capsule.h>
-#include "../../sessiond/include/plan.h"
+#include "policy.h"
+#include "terminal.h"
+#include "../../termd/include/termd/delegate.h"
 #include <pachaos/start.h>
 #include <pacha/channel.h>
 #include <string.h>
@@ -8,8 +10,7 @@
 #include <stdio.h>
 #include "jobs.h"
 #include "session_credentials.h"
-
-enum notification { INIT_READY = 1, INIT_EXIT, WORKLOAD_EXIT };
+#include "../../filed/include/filed/wire.h"
 
 struct supervisor {
     struct capsule_service init;
@@ -35,6 +36,11 @@ static int start_init(struct supervisor *s)
     /* 同じWorkloadでサービスが先に動作していてもPID空間は独立する。 */
     if (job.state != PACHA_JOB_ACTIVE) return PACHA_BUSY;
 
+    /* 初期の管理端が多い Desktop でも、資格情報と FileD 利用端を
+     * 保持したまま PID 1、準備通知、端末の監視を組み立てられるようにする。 */
+    error = file_reserve_fds(10);
+    if (error) return error;
+
     s->events = pacha_sys_wait_bind((struct pacha_create){
         PACHA_NO_FD, 0, PACHA_R_CONTROL | PACHA_R_WAIT
     });
@@ -56,39 +62,63 @@ static int start_init(struct supervisor *s)
         .inherit_affinity = 1, .placement = &placement,
         .self_rights = PACHA_R_SPAWN | PACHA_R_EXEC | PACHA_R_INSPECT | PACHA_R_SIGNAL,
     };
-    unsigned input = PACHA_R_READ | (header->program[0] ? PACHA_R_WAIT : 0);
-    if (header->terminal) input = PACHA_R_CALL;
-    for (unsigned fd = 0; fd < 3 && !error; ++fd)
-        error = capsule_grant(&spec, fd, fd, fd ? PACHA_R_WRITE : input);
+    error = grant_stdio(&spec, header->terminal, header->program[0] != 0);
+
     struct pacha_pair pair = {-1, -1};
     int files = -1;
+    struct credentials *ids = NULL;
     if (!error && header->program[0]) {
+        ids = initial_credentials(header);
+        if (!ids) {
+            return PACHA_NO_MEMORY;
+        }
+        const char *context = ids->ids->security.context;
+        error = policy_init(context);
+        if (!error && header->terminal) {
+            error = policy_check(context, TERM_SLAVE_CONTEXT, "chr_file", "open");
+        }
         spec.blobs = args;
         spec.blob_count = header->program_size ? 2 : 1;
     }
     if (!error && header->program[0] && !header->program_size) {
         spec.file_port = LPRS_FILES;
-        struct file_credentials ids = initial_credentials(header);
-        files = file_connection(&ids);
+        files = file_connection(ids);
         error = files < 0 ? files : capsule_grant(&spec, files, spec.file_port, PACHA_R_CALL);
     }
     if (!error && header->program[0]) {
         error = ipc_pair(8, LPRS_CLIENT | PACHA_R_TRANSFER, LPRS_PORT_RIGHTS, &pair);
-        if (!error) error = capsule_grant(&spec, pair.first, LPRS_PROCESS, LPRS_CLIENT);
+        if (!error) {
+            error = capsule_grant(&spec, pair.first, LPRS_PROCESS, LPRS_CLIENT);
+        }
     }
-    if (!error && header->control) error = capsule_grant(&spec, CAP_CONTROL, CAP_CONTROL, PACHA_R_CALL);
-    if (!error) error = capsule_service_start(&s->init, &spec, NULL, NULL, 0);
-    if (files >= 0) pacha_sys_fd_close(files);
-    if (pair.first >= 0) pacha_sys_fd_close(pair.first);
-    if (!error && header->program[0])
-        error = jobs_start(&s->jobs, s->events, s->init.child.task, pair.second, header->terminal);
-    if (header->terminal) pacha_sys_fd_close(0);
+    if (!error) {
+        error = capsule_service_start(&s->init, &spec, NULL, NULL, 0);
+    }
+    if (files >= 0) {
+        pacha_sys_fd_close(files);
+    }
+    if (pair.first >= 0) {
+        pacha_sys_fd_close(pair.first);
+    }
+    if (!error && header->program[0]) {
+        error = jobs_start(&s->jobs, s->events, s->init.child.task, pair.second,
+                           header->terminal, files >= 0, ids);
+        s->jobs.control = header->control;
+    }
+    release_credentials(ids);
+
     if (error) return error;
 
     /* EXITEDは持続条件。監視の登録前に終了していても取りこぼさない。 */
     error = watch(s->events, s->init.child.task, PACHA_EXITED, INIT_EXIT);
     if (!error) error = watch(s->events, s->init.ready, PACHA_READABLE, INIT_READY);
     if (error) return error;
+    /* 特権 exec のときも起動元が渡した LPR だけを使用する。 */
+    if (header->program[0] && !header->program_size) {
+        s->jobs.init_task = &s->init.child.task;
+        return 0;
+    }
+
     struct pacha_range image = {LPRS_IMAGE, (spec.size + 4095) & ~UINT64_C(4095)};
     error = pacha_sys_memory_unmap(PACHA_LIBC_SELF, image);
     if (error) return error;

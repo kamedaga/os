@@ -62,7 +62,7 @@ static int caller_in_group(const lprs_shm_caller_t *caller, uint32_t group)
 static int caller_access(const lprs_shm_caller_t *caller, const lprs_shm_stat_t *stat,
     unsigned access)
 {
-    if (!caller->uid) return 1;
+    if (caller->ipc_owner) return 1;
     unsigned shift = 0;
     if (caller->uid == stat->uid || caller->uid == stat->cuid)
         shift = 6;
@@ -73,7 +73,7 @@ static int caller_access(const lprs_shm_caller_t *caller, const lprs_shm_stat_t 
 
 static int caller_owns(const lprs_shm_caller_t *caller, const lprs_shm_stat_t *stat)
 {
-    return !caller->uid || caller->uid == stat->uid || caller->uid == stat->cuid;
+    return caller->admin || caller->uid == stat->uid || caller->uid == stat->cuid;
 }
 
 static void retire_if_unused(lprs_shm_segment_t *segment)
@@ -198,7 +198,7 @@ static int request_shm(const lprs_shm_caller_t *caller, const struct shm_query *
         return 0;
     case LPRS_SHM_SET:
         if (!caller_owns(caller, &segment->stat)) return -EPERM;
-        if (caller->uid && ((request->uid != segment->stat.uid && request->uid != caller->uid) ||
+        if (!caller->admin && ((request->uid != segment->stat.uid && request->uid != caller->uid) ||
             (request->gid != segment->stat.gid && !caller_in_group(caller, request->gid)))) return -EPERM;
         segment->stat.uid = request->uid;
         segment->stat.gid = request->gid;

@@ -150,7 +150,7 @@ def parse(path):
     require(sum(s.get("storage", False) for s in services.values()) <= 1,
             "storage: duplicate owner")
     for key, item in services.items():
-        has_files = False
+        file_ports = set()
         if "loader" in item:
             require(item["loader"] in ports, f"{key}: unknown loader endpoint")
         for edge in item.get("uses", []):
@@ -164,10 +164,13 @@ def parse(path):
                         f"{key}: unexpected endpoint delegation")
             if "file_rights" in edge:
                 require(port.get("file_manager"), f"{key}: file_rights requires FileD")
-                rights(edge["file_rights"], {"GETDENTS", "RENAME", "REMOVE", "IDENTITY", "SETATTR"}, key)
+                rights(edge["file_rights"], {"GETDENTS", "RENAME", "REMOVE", "IDENTITY", "SETATTR", "SELINUX", "POLICY"}, key)
+                if "POLICY" in edge["file_rights"]:
+                    require(edge["file_rights"] == ["POLICY"], f"{key}: POLICY requires a separate port")
             if port.get("file_manager"):
-                require(not has_files, f"{key}: multiple default FileD endpoints")
-                has_files = True
+                role = "policy" if "POLICY" in edge.get("file_rights", []) else "default"
+                require(role not in file_ports, f"{key}: multiple {role} FileD endpoints")
+                file_ports.add(role)
                 require(set(edge["rights"]) in ({"CALL"}, {"CALL", "TRANSFER"}),
                         f"{key}: file clients require CALL and optional TRANSFER")
         require(deps[key] <= services.keys(), f"{key}: unknown dependencies {deps[key] - services.keys()}")

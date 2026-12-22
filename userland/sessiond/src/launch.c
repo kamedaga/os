@@ -81,19 +81,35 @@ int launch(int set, struct session *s, int input, int files, int terminal)
         .self_rights = PACHA_R_SPAWN | PACHA_R_INSPECT,
         .blobs = blobs, .blob_count = s->packed ? 3 : 2,
     };
-    for (int fd = 0; fd < 3; ++fd) {
-        uint64_t rights = fd ? PACHA_R_WRITE : PACHA_R_READ;
-        if (!fd && init.program[0]) rights = terminal ? PACHA_R_CALL : PACHA_R_READ | PACHA_R_WAIT;
-        int error = capsule_grant(&spec, fd ? fd : input, fd, rights | PACHA_R_TRANSFER);
-        if (error) return error;
+    unsigned rights = PACHA_R_READ | PACHA_R_TRANSFER;
+    if (init.program[0]) {
+        rights = terminal ? PACHA_R_CALL : PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER;
     }
-    int error = capsule_grant(&spec, s->workload.placement.job, LPRS_JOB, LPRS_JOB_RIGHTS);
-    if (!error) error = capsule_grant(&spec, s->workload.placement.factory, LPRS_FACTORY, PACHA_R_USE);
-    if (!error && init.control) error = capsule_grant(&spec, s->control, CAP_CONTROL, PACHA_R_CALL | PACHA_R_TRANSFER);
-    if (!error && files >= 0)
+    int error = capsule_grant(&spec, input, 0, rights);
+    for (int fd = 1; !error && fd < 3; ++fd) {
+        error = capsule_grant(&spec, fd, fd, PACHA_R_WRITE | PACHA_R_TRANSFER);
+    }
+    if (!error) {
+        error = capsule_grant(&spec, s->workload.placement.job, LPRS_JOB, LPRS_JOB_RIGHTS);
+    }
+    if (!error) {
+        error = capsule_grant(&spec, s->workload.placement.factory, LPRS_FACTORY, PACHA_R_USE);
+    }
+    if (!error && init.program[0]) {
+        error = capsule_grant(&spec, POLICY_GRANT, LPRS_POLICY, PACHA_R_CALL);
+    }
+    if (!error && init.control) {
+        error = capsule_grant(&spec, s->control, CAP_CONTROL, PACHA_R_SEND);
+    }
+    if (!error && files >= 0) {
         error = capsule_grant(&spec, files, LPRS_FILES, PACHA_R_CALL | PACHA_R_TRANSFER);
-    if (!error) error = capsule_service_start(&s->supervisor, &spec, NULL, NULL, 0);
-    if (!error) error = watch_service(set, s, &s->supervisor, READY, SUPERVISOR_EXIT);
+    }
+    if (!error) {
+        error = capsule_service_start(&s->supervisor, &spec, NULL, NULL, 0);
+    }
+    if (!error) {
+        error = watch_service(set, s, &s->supervisor, READY, SUPERVISOR_EXIT);
+    }
     return error;
 }
 

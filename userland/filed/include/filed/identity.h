@@ -27,6 +27,10 @@ struct filed_client {
     pacha_fd_t fd;
     uint32_t rights;
     unsigned creation_mask;
+    int policy_reader;
+    int exec_reader;
+    uint64_t issuer;
+    int inactive;
     int32_t pid;
     int retiring, revoked, releasing;
     size_t open_files;

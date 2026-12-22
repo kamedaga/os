@@ -18,3 +18,6 @@ struct file_direct {
 int file_direct_open(int port, struct file_direct *);
 int file_direct_close(struct file_direct *);
 int file_direct_call(struct file_direct *, const void *, size_t, void *, size_t, size_t *);
+
+/* 一つの write で受け付けるファイル用。キューに収まらない入力を分割しない。 */
+long file_write_once(int port, uint64_t handle, const void *data, size_t length);

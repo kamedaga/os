@@ -7,7 +7,15 @@
 /* 接続ごとに独立した窓を渡す。通常のファイル操作には端点、汎用要求にはkobox2の形式を使う。 */
 enum { FILE_WINDOW = 16384, FILE_IMAGE_WINDOW = 256 * 1024, FILE_PATH_MAX = 4096 };
 
-enum { FILE_ALLOW_GETDENTS = 1, FILE_ALLOW_REMOVE = 2, FILE_ALLOW_RENAME = 4, FILE_ALLOW_IDENTITY = 8, FILE_ALLOW_SETATTR = 16 };
+enum {
+    FILE_ALLOW_GETDENTS = 1,
+    FILE_ALLOW_REMOVE = 2,
+    FILE_ALLOW_RENAME = 4,
+    FILE_ALLOW_IDENTITY = 8,
+    FILE_ALLOW_SETATTR = 16,
+    FILE_ALLOW_SELINUX = 32,
+    FILE_ALLOW_POLICY = 64,
+};
 
 enum file_op {
     FILE_REGISTER,
@@ -28,13 +36,44 @@ enum file_op {
     FILE_DERIVE,
     FILE_SYNC,
     FILE_DERIVE_READONLY,
-    FILE_NAMESPACE
+    FILE_NAMESPACE,
+    FILE_DERIVE_EXEC,
+    FILE_EXEC_ATTRIBUTES,
+    FILE_REVOKE,
+    FILE_OFFER,
+    FILE_REBIND,
+    FILE_INHERIT,
+    FILE_DERIVE_SELINUX,
+    FILE_FS_TYPE,
+    FILE_POLICY_QUERY,
+    FILE_DELEGATE,
+    FILE_ACCEPT,
+};
+
+/* ポリシー照会端ではファイル名やオープンフラグを受け取らない。 */
+enum file_policy_node {
+    POLICY_STATUS, POLICY_CLASS, POLICY_PERMISSION, POLICY_ACCESS, POLICY_CONTEXT,
+};
+
+struct file_policy_query {
+    char kind[48];
+    char permission[48];
+    char question[2 * FILE_CONTEXT_BYTES + 16];
 };
 
 struct file_request {
     uint32_t op, length;
-    int64_t offset;
-    uint64_t directory;
+    union {
+        struct file_ticket ticket;
+        struct {
+            union {
+                int64_t offset;
+                /* OPEN では呼出元が共有する現在の umask を指定できる。 */
+                struct { uint32_t creation_mask, use_mask; };
+            };
+            uint64_t directory;
+        };
+    };
     uint32_t flags, mode;
 };
 
@@ -95,4 +134,25 @@ static inline int file_reserve_fds(unsigned needed)
     if (capacity < t.capacity + needed)
         capacity = t.capacity + needed;
     return pacha_sys_fd_table((struct pacha_value){capacity}, &t);
+}
+
+static inline const void *file_readonly_window(int fd, size_t bytes)
+{
+    struct pacha_mapping map = {
+        .source = fd,
+        .address = 0x60000000,
+        .bytes = bytes,
+        .protection = PACHA_VM_READ,
+        .ceiling = PACHA_VM_READ,
+        .placement = PACHA_HINT,
+    };
+
+    struct pacha_list mappings = {(uintptr_t)&map, 1};
+    struct pacha_value address;
+    int error = pacha_sys_memory_map(PACHA_LIBC_SELF, mappings, &address, 1);
+    if (error) {
+        return NULL;
+    }
+
+    return (const void *)address.value;
 }

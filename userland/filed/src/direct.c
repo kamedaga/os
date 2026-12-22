@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "../include/filed/direct.h"
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int notify(void *context, uint32_t id)
@@ -23,6 +24,10 @@ static int wait_used(void *context, uint32_t id)
 int file_direct_open(int port, struct file_direct *d)
 {
     *d = (struct file_direct){.bell = PACHA_NO_FD};
+    /* セッションの端点と ATTACH のメモリ・通知端を同時に保持する。 */
+    if (file_reserve_fds(3)) {
+        return -EMFILE;
+    }
     int rc = file_session(port, &d->session);
     if (rc)
         return rc;
@@ -68,4 +73,64 @@ int file_direct_close(struct file_direct *d)
     d->bell = PACHA_NO_FD;
     int closed = ph_storage_queue_close(&d->queue);
     return rc ? rc : closed;
+}
+
+static long write_request(struct file_direct *lane, uint64_t handle, const void *data, size_t length)
+{
+    size_t bytes = KB2_FILESYSTEM_REQUEST_SIZE + length;
+    kb2_fs_request_t request = {
+        .opcode = KB2_FILESYSTEM_OP_WRITE,
+        .client = lane->binding.client,
+        .credential_generation = lane->binding.credential,
+        .generation = lane->binding.config.generation,
+        .sequence = 1,
+        .handle = handle,
+        .length = length,
+        .data = {.offset = KB2_FILESYSTEM_REQUEST_SIZE, .length = length},
+    };
+    unsigned char *input = malloc(bytes);
+    if (!input) {
+        return -ENOMEM;
+    }
+
+    unsigned char output[KB2_FILESYSTEM_RESPONSE_SIZE];
+    size_t used;
+    int error = kb2_fs_request_encode(input, KB2_FILESYSTEM_REQUEST_SIZE, bytes, &request);
+    if (!error) {
+        memcpy(input + KB2_FILESYSTEM_REQUEST_SIZE, data, length);
+        error = file_direct_call(lane, input, bytes, output, sizeof output, &used);
+    }
+    free(input);
+    if (error) {
+        return error;
+    }
+
+    kb2_fs_response_t reply;
+    if (kb2_fs_response_decode(output, used, &reply) ||
+        !kb2_fs_response_matches(&reply, &request) || reply.data_length ||
+        reply.result > (int64_t)length) {
+        return -EPROTO;
+    }
+    return reply.result;
+}
+
+long file_write_once(int port, uint64_t handle, const void *data, size_t length)
+{
+    if (!length) {
+        return 0;
+    }
+    if (!data || length > UINT32_MAX - KB2_FILESYSTEM_REQUEST_SIZE) {
+        return -EINVAL;
+    }
+
+    struct file_direct lane;
+    int error = file_direct_open(port, &lane);
+    if (error) {
+        return error;
+    }
+
+    /* 書き込み後の切断失敗を再試行可能な書き込みエラーに変換しない。 */
+    long written = write_request(&lane, handle, data, length);
+    file_direct_close(&lane);
+    return written;
 }

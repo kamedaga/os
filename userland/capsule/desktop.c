@@ -24,7 +24,7 @@ static int enter(int manager, int port, uint64_t id, int control)
     struct pacha_message msg;
     ipc_message(&msg, &request, sizeof request);
     if (port >= 0) ipc_attach(&msg, pair[1], PACHA_R_CALL | PACHA_R_TRANSFER);
-    ipc_attach(&msg, control, PACHA_R_CALL | PACHA_R_TRANSFER);
+    ipc_attach(&msg, control, CAP_SEND_GRANT);
     struct ipc_inbox box = IPC_INBOX_INIT;
     struct session_response reply;
     struct pacha_receive limit = {sizeof reply, 0, PACHA_FOREVER};
@@ -78,7 +78,7 @@ static int foreground(int manager, const struct pacha_message *msg, uint64_t id)
     int job = msg->fd[msg->count - 1];
     /* 前景ごとに専用の入口を作り、転送先を子の管理端に固定する。 */
     struct pacha_pair channel;
-    int rc = ipc_pair(4, PACHA_R_CALL | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT, &channel);
+    int rc = ipc_pair(4, CAP_SEND_GRANT, PACHA_R_RECV | PACHA_R_WAIT, &channel);
     if (!rc) {
         int master = enter(manager, port, id, channel.first);
         pacha_sys_fd_close(channel.first);
@@ -112,8 +112,13 @@ static int command(int fd, int manager)
     if (rc) return rc;
     struct cap_answer answer = {.status = -EPERM};
     struct pacha_message request = client.delivery.message;
-    if (client.delivery.reply >= 0 && request.size == sizeof(struct cap_command) &&
-        request.count == 1 && request.rights[0] == CAP_BUFFER_GRANT) {
+    if (request.count != 2 || request.rights[1] != PACHA_R_WRITE) {
+        ipc_release(&client);
+        return 0;
+    }
+    int completion = request.fd[1];
+    if (request.size == sizeof(struct cap_command) && request.rights[0] == CAP_BUFFER_GRANT) {
+        request.count = 1;
         request.rights[0] = CAP_BUFFER_RIGHTS;
         limit = (struct pacha_receive){sizeof answer, 3, PACHA_FOREVER};
         rc = ipc_call(manager, &request, limit, &result);
@@ -124,9 +129,9 @@ static int command(int fd, int manager)
         } else answer.status = -EIO;
     }
     ipc_release(&result);
-    struct pacha_message reply;
-    ipc_message(&reply, &answer, sizeof answer);
-    ipc_reply(&client, &reply);
+    struct pacha_range range = {(uintptr_t)&answer, sizeof answer};
+    struct pacha_list bytes = {(uintptr_t)&range, 1};
+    pacha_sys_io_write(completion, bytes);
     ipc_release(&client);
     return 0;
 }
@@ -166,7 +171,7 @@ static int interact(int master, int commands, int manager)
 int main(void)
 {
     struct pacha_pair channel;
-    if (ipc_pair(4, PACHA_R_CALL | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT, &channel))
+    if (ipc_pair(4, CAP_SEND_GRANT, PACHA_R_RECV | PACHA_R_WAIT, &channel))
         return 1;
     int master = enter(SESSIONS, PTMX, 0, channel.first);
     pacha_sys_fd_close(channel.first);
@@ -174,7 +179,7 @@ int main(void)
         fprintf(stderr, "Desktop launch failed (%d)\n", master);
         return 1;
     }
-    fprintf(stderr, "Desktop shell ready. Ctrl+] then q to stop.\n");
+    fprintf(stderr, "Desktop terminal ready. Ctrl+] then q to stop.\n");
     if (reserve_channels()) return 1;
     interact(master, channel.second, SESSIONS);
     pacha_sys_fd_close(master);

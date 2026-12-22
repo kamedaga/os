@@ -1,0 +1,26 @@
+[profile.shell]
+desktop = true
+desktop_entry = "login"
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 8192
+ready_timeout_ms = 6000
+
+[profile.login]
+uid = 0
+gid = 0
+context = "system_u:system_r:login_t"
+# 端末の所有者とモード、補助グループ、実行時の UID と GID を設定する。
+# setsid 後に既存の PTY を TIOCSCTTY で引き継ぐため CAP_SYS_ADMIN も必要。
+cap_bounding = 0x2000c9
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/login"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 8192
+ready_timeout_ms = 6000

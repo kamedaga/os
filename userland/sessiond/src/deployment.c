@@ -133,7 +133,12 @@ static int launch_node(struct session *s, unsigned i)
             if (source == TERMINAL && input < 0) input = d->terminal;
             if (source == FILES) {
                 unsigned u = d->profile.init.uid, g = d->profile.init.gid;
-                struct file_credentials ids = {.user = {u,u,u,u}, .group = {g,g,g,g}, .mask = 0022};
+                struct file_credentials ids = {
+                    .user = {u, u, u, u},
+                    .group = {g, g, g, g},
+                    .mask = 0022,
+                    .security = d->profile.init.security,
+                };
                 if (connection < 0) connection = file_derive(input < 0 ? d->files : input, &ids);
                 input = connection;
             }
@@ -351,11 +356,21 @@ static int build(struct deployment *d, size_t bytes, struct ipc_inbox *box)
     if (here && ((p->files && !here->files) || (p->terminal && !here->terminal))) return -EPERM;
     if (!p->files) d->files = -1;
     if (!p->terminal) d->terminal = -1;
+    if (p->guest_fd) {
+        if (p->op == CAP_CREATE || !p->files) {
+            return -EOPNOTSUPP;
+        }
+        if (p->guest_fd < 3 || (!p->ticket.first && !p->ticket.second)) {
+            return -EINVAL;
+        }
+    }
     int rc = configure(d, bytes);
     if (rc) return rc;
     d->profile = profiles[0];
     if (!d->profile.desktop) return -EPERM;
     struct profile *profile = &d->profile;
+    profile->init.guest_fd = p->guest_fd;
+    profile->init.ticket = p->ticket;
     profile->name = p->name;
     memcpy(profile->init.program, p->program, sizeof p->program);
     memcpy(profile->init.arguments, p->arguments, sizeof p->arguments);

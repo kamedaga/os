@@ -81,6 +81,21 @@ class Profiles(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 self.profile(body)
 
+    def test_policy_endpoint(self):
+        config = (
+            'storage=true\nself=["SPAWN"]\n'
+            'provides=[{name="files",file_manager=true,fd=7,rights=["RECV","WAIT"],capacity=8}]\n'
+            '[service.manager]\nimage="test.c"\n'
+            'uses=[{from="a.files",fd=9,rights=["CALL"],file_rights=["IDENTITY"]},'
+            '{from="a.files",fd=12,rights=["CALL","TRANSFER"],file_rights=["POLICY"]}]'
+        )
+        self.profile(config)
+        for invalid in (config.replace('"POLICY"', '"POLICY","SELINUX"'),
+                        config.replace('"POLICY"', '"POLICY","IDENTITY"'),
+                        config.replace('"IDENTITY"', '"POLICY"')):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.profile(invalid)
+
     def test_invalid(self):
         for body in ('after=["a"]', 'after=["absent"]', 'cpu=true', 'self=["MAP"]',
                      'other=1', 'restart={attempts=1}', 'ready_timeout_ms=0',

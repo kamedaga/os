@@ -1,5 +1,35 @@
 #include "vm_internal.h"
 
+/* 親の CPU が退去し、VM の編集権を保持している間だけ呼ぶ。
+ * futex などが書込み用に固定した私有ページは親の物理番地を変えられない。
+ * 子にだけ独立した実体を用意し、失敗時の解放は通常の表の巻戻しに任せる。 */
+static int clone_leaf(struct address_space *child, struct vm_entry *to,
+                      const struct vm_entry *from)
+{
+    if (from->map->mmio)
+        return DENIED;
+
+    struct vm_entry entry = *from;
+    if (entry.page && entry.map->private && entry.page->writers) {
+        /* 共有 Memory に属する実体は別空間や装置から変更され得る。 */
+        if (!(entry.value & DETACHED))
+            return BUSY;
+        struct buddy *ram = child->pool->ram;
+        int error = page_new(ram, child->owner, &entry.page);
+        if (error)
+            return error;
+        page_copy(frame_data(ram, entry.page), frame_data(ram, from->page), PAGE_SIZE);
+    } else if (entry.page) {
+        int error = page_ref(entry.page);
+        if (error)
+            return error;
+    }
+
+    ++entry.map->refs;
+    *to = entry;
+    return OK;
+}
+
 static int clone_table(struct address_space *child, struct vm_table *dest,
                        struct vm_table *src, unsigned level)
 {
@@ -15,18 +45,9 @@ static int clone_table(struct address_space *child, struct vm_table *dest,
             if (error)
                 return error;
         } else if (from->map) {
-            /* 複製先への装置の移譲には明示的なFD転送を要求する。 */
-            if (from->map->mmio)
-                return DENIED;
-            if (from->page) {
-                if (from->map->private && from->page->writers)
-                    return BUSY;
-                int error = page_ref(from->page);
-                if (error)
-                    return error;
-            }
-            *to = *from;
-            ++to->map->refs;
+            int error = clone_leaf(child, to, from);
+            if (error)
+                return error;
         }
     }
     return OK;
@@ -38,7 +59,7 @@ static void mark_cow(struct vm_table *table, unsigned level)
         struct vm_entry *e = vm_at(table, i);
         if (e->value & BRANCH)
             mark_cow(e->child, level - 1);
-        else if (e->page && e->map->private)
+        else if (e->page && e->map->private && !e->page->writers)
             e->value |= COW;
     }
 }

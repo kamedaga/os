@@ -1,6 +1,7 @@
 """許可した初期プログラムと予算を組み込み、独立したsessiondをリンクする。"""
 import argparse
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tomllib
@@ -11,6 +12,20 @@ import build as native
 from compile import name, number, require, table, validate_elf
 
 
+def storage_context(value, field):
+    # 型名の存在と代行権限は、ポリシーを保持する kobox2 が確認する。
+    require(isinstance(value, str), f"{field}: expected a string")
+    if not value:
+        return ""
+
+    require(len(value.encode()) < 256, f"{field}: context too long")
+    parts = value.split(":", 3)
+    require(len(parts) >= 3 and all(parts), f"{field}: expected user:role:type")
+    require(value.isprintable() and not any(c.isspace() for c in value),
+            f"{field}: invalid SELinux context")
+    return value
+
+
 def parse(path):
     config = tomllib.loads(path.read_text())
     table(config, {"profile"}, "catalog")
@@ -19,7 +34,9 @@ def parse(path):
     fields = ("supervisor_bytes", "supervisor_pages", "workload_bytes", "workload_pages")
     for key, item in profiles.items():
         require(len(name(key, "profile")) < 48, f"{key}: profile name too long")
-        table(item, {"desktop", "service", "init", "program", "args", "uid", "gid", "ready_timeout_ms", "stop_timeout_ms", *fields}, key)
+        table(item, {"desktop", "desktop_entry", "service", "init", "program", "args", "uid", "gid",
+                     "cap_bounding", "cap_permitted", "cap_effective", "context", "fscreate",
+                     "ready_timeout_ms", "stop_timeout_ms", *fields}, key)
         for field in fields:
             number(item.get(field), key + "." + field, 1)
         for field in ("ready_timeout_ms", "stop_timeout_ms"):
@@ -35,6 +52,19 @@ def parse(path):
         require(isinstance(desktop, bool) and (not desktop or
                 (key == next(iter(profiles)) and program and "service" not in item)),
                 f"{key}: desktop requires a primary Linux profile with external services")
+        # 初期の権限は起動側が決める。利用者から受け取る実行引数には含めない。
+        valid = (1 << 41) - 1
+        bounding = number(item.get("cap_bounding", valid), key + ".cap_bounding", 0, valid)
+        permitted = number(item.get("cap_permitted", 0 if item["uid"] else bounding),
+                           key + ".cap_permitted", 0, valid)
+        effective = number(item.get("cap_effective", permitted), key + ".cap_effective", 0, valid)
+        require(not (permitted & ~bounding or effective & ~permitted),
+                f"{key}: expected effective <= permitted <= bounding capability sets")
+        item.update(cap_bounding=bounding, cap_permitted=permitted, cap_effective=effective)
+
+        for field in ("context", "fscreate"):
+            item[field] = storage_context(item.get(field, ""), f"{key}.{field}")
+
         args = item.get("args", [])
         require(isinstance(args, list) and (not args or program) and
                 all(isinstance(a, str) and a and "\0" not in a for a in args),
@@ -55,6 +85,16 @@ def parse(path):
             number(svc.get("port"), key + ".service.port", 5, 255)
             number(svc.get("capacity"), key + ".service.capacity", 1)
             require(svc.get("self", []) in ([], ["SPAWN"]), f"{key}: invalid self rights")
+    # Desktop の最初のプログラムだけに必要な資格情報を、Capsule の既定値と分ける。
+    for key, profile in profiles.items():
+        if "desktop_entry" not in profile:
+            continue
+        entry = profile["desktop_entry"]
+        require(profile.get("desktop") and isinstance(entry, str) and entry in profiles,
+                f"{key}: unknown desktop entry")
+        target = profiles[entry]
+        require(entry != key and target.get("program") and "service" not in target,
+                f"{key}: expected a separate Linux desktop entry")
     return profiles
 
 
@@ -62,8 +102,9 @@ def link(profiles, target):
     out = native.out / "sessiond"
     out.mkdir(exist_ok=True)
     supervisor = out / "supervisor.elf"
-    src = here.parent / "lpr_supervisor/src"
-    native.link(src / "session.c", supervisor, [src / "jobs.c", src / "credentials.c", src / "fifo.c", src / "unix.c", src / "sysv_shm.c"])
+    builder = runpy.run_path(here.parent / "lpr_supervisor/build.py")
+    builder["link_supervisor"](supervisor)
+
     assembly = [".section .rodata"]
     declarations = ['#include "manager.h"']
 
@@ -104,13 +145,22 @@ def link(profiles, target):
                        f'{svc["port"]}, {svc["capacity"]}, {rights}}}, ')
         symbol, size = binary_for(p["init"])
         program = "".join(f"\\{b:03o}" for b in p.get("program", "").encode())
+        context = "".join(f"\\{b:03o}" for b in p["context"].encode())
+        fscreate = "".join(f"\\{b:03o}" for b in p["fscreate"].encode())
         arguments = "".join(f"\\{b:03o}" for b in p["args"])
         rows.append(f'    {{ .desktop = {int(p.get("desktop", False))}, {service}.name = "{key}", .image = {symbol}, '
-                    f'.init = {{{size}, {p["uid"]}, {p["gid"]}, 0, 0, 0, 0, "{program}", "{arguments}"}}, '
+                    f'.init = {{.image_bytes = {size}, .uid = {p["uid"]}, .gid = {p["gid"]}, '
+                    f'.security = {{.context = "{context}", .fscreate = "{fscreate}"}}, '
+                    f'.bounding = {p["cap_bounding"]}ULL, .permitted = {p["cap_permitted"]}ULL, '
+                    f'.effective = {p["cap_effective"]}ULL, .program = "{program}", .arguments = "{arguments}"}}, '
                     f'.supervisor = {{{p["supervisor_bytes"]}, {p["supervisor_pages"]}}}, '
                     f'.workload = {{{p["workload_bytes"]}, {p["workload_pages"]}}}, '
                     f'.timeout_ns = {p["ready_timeout_ms"] * 1000000}, '
                     f'.stop_ns = {p["stop_timeout_ms"] * 1000000} }},')
+    primary = next(iter(profiles))
+    entry = profiles[primary].get("desktop_entry", primary)
+    index = list(profiles).index(entry)
+    declarations.append(f"const unsigned desktop_entry = {index};")
     declarations.extend([f"const unsigned profile_count = {len(rows)};",
                          "const struct profile profiles[] = {", *rows, "};"])
     def assemble(local):

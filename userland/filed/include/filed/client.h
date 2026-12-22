@@ -8,7 +8,10 @@ struct open_file {
     uint64_t handle;
 };
 
+int file_rebind(struct open_file *, int port);
 int file_dup(struct open_file *, struct open_file *);
+int file_accept(int, struct file_ticket, struct ipc_inbox *, uint64_t *);
+int file_inherit(int, struct file_ticket, struct ipc_inbox *, uint64_t *);
 int file_export(struct open_file *, struct ipc_inbox *, uint64_t *handle);
 int file_send(struct open_file *, int endpoint);
 int file_import(struct ipc_inbox *, struct open_file *);
@@ -16,6 +19,8 @@ int file_session(int port, struct open_file *);
 int file_register_with(int manager, uint32_t subject, unsigned rights, uint64_t *id);
 int file_register_id(int manager, uint32_t subject, uint64_t *id);
 int file_register(int manager, uint32_t subject);
+int file_openat_mask(int port, uint64_t directory, const char *path, int flags, unsigned mode,
+                     unsigned mask, struct open_file *);
 int file_openat(int port, uint64_t directory, const char *path, int flags, unsigned mode,
                 int executable, struct open_file *);
 int file_open(

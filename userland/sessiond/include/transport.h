@@ -4,6 +4,9 @@
 #include <pachaos/start.h>
 #include <string.h>
 
+/* 管理要求を送る端点と、一回の完了通知を返す端点。 */
+#define CAP_RESULT_GRANT (PACHA_R_WRITE | PACHA_R_TRANSFER)
+#define CAP_SEND_GRANT (PACHA_R_SEND | PACHA_R_TRANSFER)
 #define CAP_BUFFER_RIGHTS (PACHA_R_READ | PACHA_R_WRITE)
 #define CAP_BUFFER_GRANT (CAP_BUFFER_RIGHTS | PACHA_R_TRANSFER)
 

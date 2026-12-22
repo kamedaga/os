@@ -62,6 +62,10 @@ int local_start(struct local_manager *local, struct session *s, int files, int t
     if (!rc) rc = capsule_grant(&spec, image_fd, IMAGE_FD, PACHA_R_READ | PACHA_R_TRANSFER);
     for (int fd = 1; !rc && fd <= 2; ++fd)
         rc = capsule_grant(&spec, fd, fd, PACHA_R_WRITE | PACHA_R_TRANSFER);
+    /* 子のファイル構成にかかわらず、監督側の照会経路を維持する。 */
+    if (!rc) {
+        rc = capsule_grant(&spec, POLICY_GRANT, POLICY_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
+    }
     if (!rc && info.files) rc = capsule_grant(&spec, files, FILES_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
     if (!rc && info.terminal) rc = capsule_grant(&spec, terminal, PTMX_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
     struct capsule_port ports[] = {

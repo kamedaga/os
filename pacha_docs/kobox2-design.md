@@ -19,7 +19,7 @@
 storage_boot は単発の管理要求で root.elf を読み出し、要求ごとにキューを解放する。FileD では通常の読み書きのためにデータ用のキューも開き、管理用の端点と分ける。FileD のクライアントは、登録した主体と資格情報に結びついたハンドルを使う。
 
 <a id="selinux"></a>
-## ストレージの SELinux ポリシー（実装中）
+## ストレージの SELinux ポリシー
 
 一つのストレージ用 Linux が一つのポリシーと、コンテキストを security ID（SID）に対応付ける表を持つ。この Linux に接続する全ての FileD は同じポリシーを使う。マウント名前空間を分けると見えるパスが変わる。同じ inode を二つの Capsule に bind mount しても、ディスク上の `security.selinux` は共通である。
 
@@ -29,14 +29,25 @@ storage_boot は単発の管理要求で root.elf を読み出し、要求ごと
 
 [ストレージの構成](../kobox2/linux-sandbox/kobox/manifest/profiles/storage.config)では [SELinux の依存項目](../kobox2/linux-sandbox/security/selinux/Kconfig)に合わせて `SECURITY`、`SECURITY_NETWORK`、`AUDIT`、`NET`、`INET` と `SECURITY_SELINUX` を有効にし、起動する LSM に `selinux` を含める。ext4 は `EXT4_FS_SECURITY` を使ってセキュリティ属性を扱う。
 
-1. storage_boot は起動用の資格情報で指定された rootfs を開く。SELinux を使う構成では、その rootfs に対応するバイナリポリシーを読み込み、起動用とサービス用のコンテキストを解決してから Linux の利用端を発行する。FileD に所有者を切り替えても、マウントと読み込んだポリシーは残る。
-2. 既存のラベルは VFS が取得する。新しいファイルは作成主体、親ディレクトリ、種類、名前とポリシーの規則からラベルを決める。`fscreate` の指定がある場合はそのラベルでの作成可否を検査する。ラベルのない対象はファイルシステムとポリシーの既定の扱いに従う。
-3. enforcing では拒否した操作を実行しない。permissive では SELinux の拒否を監査に残し、FileD の操作権、マウント属性、Linux の所有者・モードの検査は維持する。ポリシーの読込み失敗で enforcing を解除しない。必要な初期コンテキストを解決できない環境は起動に失敗する。
+[マウント処理](../kobox2/linux-sandbox/kobox/boot/fs_mount.c)がディスクの UUID を照合した後、[初期化処理](../kobox2/linux-sandbox/kobox/boot/fs_selinux.c)が rootfs の `/etc/selinux/kobox/` から `enforce` とバイナリの `policy` を読み込む。FileD が所有者を引き継ぐ時点では、マウントとポリシーの両方が有効になっている。
 
-ポリシーのロードと enforcing の変更はストレージ全体に作用する。管理操作には管理端と SELinux の管理権限が要る。利用端からの [selinuxfs の照会](lpr-supervisor.md#selinux-context)は発行先の主体で受ける。ポリシーを更新したときは照会結果の世代を変え、古い許可を新しい要求に使わない。
+| 起動時の設定 | VFS での扱い |
+|---|---|
+| `1` と改行（既定） | enforcing。SELinux が拒否した操作は実行しない |
+| `0` と改行 | permissive。SELinux の拒否を監査に記録する。FileD の操作権、マウント属性、Linux の所有者・モードによる制限は引き続き適用する |
+
+[標準ポリシー](../userland/filed/policy/storage.cil)では Linux の起動主体を `kernel_t`、ネイティブサービスの既定の主体を `service_t`、Linux プロセスの既定の主体を `workload_t` とする。起動主体を利用端へ発行することはできない。全てのマウント名前空間でモードを共有する。稼働中の変更はその場で反映され、再起動時は rootfs 上の設定から始まる。
+
+[イメージ作成時](build.md#linux-セッションの起動試験)に `/etc` に `etc_t`、`/etc/selinux` とその下の `kobox`、`policy`、`enforce` に `policy_t` を設定する。enforcing では利用端から設定を書き換えたり、親ディレクトリごと入れ替えたりできない。初期化処理はモード、ポリシー、既定の主体、これらのラベルのいずれかが不正なら利用端を発行する前に停止する。
+
+既存の inode のラベルは VFS が取得する。標準ポリシーではラベルのない通常のファイルに `file_t` を使う。新しいファイルの型は作成主体、親ディレクトリ、種類、名前から決まる。`fscreate` を指定すると、主体の `process:setfscreate` と作成先での `create`、`filesystem:associate` が必要になる。
+
+監査ログの `scontext` は要求に使った主体、`tcontext` は対象、`tclass` は対象の種類を表す。`pid` と `comm` は kobox2 内で要求を実行した Linux ワーカーのものなので、LPR 側のプロセス番号とは異なる。
 
 <a id="vfs-credentials"></a>
 ### VFS が使う資格情報
+
+ストレージの ext4 は `CONFIG_EXT4_FS_SECURITY=y` で構築する。[実行ファイルの照会](../kobox2/linux-sandbox/kobox/boot/fs_exec.c)では、実行用ハンドルが保持するファイルとマウントの ID マッピングを使う。所有者とモードを読み、set-ID が有効なマウントでは `get_vfs_caps_from_disk` で file capability を取り出す。結果を受け取った [Supervisor](lpr-supervisor.md#exec-credentials) が実行後の資格情報を計算する。
 
 [FileD の登録](filed.md#linux-credentials)ごとに [fs_service.c](../kobox2/linux-sandbox/kobox/boot/fs_service.c) が Linux の `struct cred` を組み立てる。ワーカーが最後に処理した要求や、起動時に持っていた権限を次のクライアントへ引き継がせない。
 
@@ -65,9 +76,35 @@ storage_boot は単発の管理要求で root.elf を読み出し、要求ごと
 
 たとえば `O_RDWR` の通常ファイルには読取りと書込みの両方が要る。片方しか許されなければ転送を拒否する。受信者の都合で読取り専用に変えると、送信者と同じ記述を共有する `SCM_RIGHTS` の意味が変わる。
 
+<a id="selinuxfs"></a>
+### selinuxfs とポリシーの更新
+
+[ストレージ用 Linux](../kobox2/linux-sandbox/kobox/boot/fs_mount.c) は `/sys/fs/selinux` に [Linux の selinuxfs](../kobox2/linux-sandbox/security/selinux/selinuxfs.c) をマウントする。起動時のポリシーもこのファイルシステムの `load` に渡す。ファイル名から操作を選ぶのは Linux 側で、FileD の通常の RPC と Direct Queue のどちらも登録した資格情報を使う。
+
+| ファイル | 操作 |
+|---|---|
+| `enforce`、`policyvers`、`mls` | 現在の強制モード、対応するポリシー形式、MLS の状態を読む |
+| `class/<種類>/index`、`class/<種類>/perms/<権限>` | ポリシー上のクラス番号と権限番号を読む |
+| `context`、`access`、`create`、`relabel`、`member` | 問い合わせを書いた FD から応答を読む。別々に開いた記述の応答は互いに独立する |
+| `status` | モード、更新シーケンス、ポリシーの世代を読む |
+| `load` | バイナリポリシー全体を一度の write で渡す。管理端と `security:load_policy` が必要 |
+| `enforce` への書き込み | 管理端と `security:setenforce` で強制モードを切り替える |
+
+[管理操作の検査](../kobox2/linux-sandbox/kobox/boot/fs_selinux.c)は、更新要求を直列化し、書き込む利用端が持つ [FileD の管理権](filed.md#selinux-admin) と現在のポリシーの許可を確認する。permissive でもこの両方が必要になる。管理権がなければ `EPERM`、ポリシーの管理許可がなければ `EACCES` が返る。更新前には通常のファイル操作と同じくパスの可視性や DAC の検査も受ける。
+
+Linux がポリシーの読み込みに成功すると、`status` の `policyload` が進み、アクセス判定のキャッシュが更新される。開いたままの FD でも、次の読み書きは新しいポリシーで検査される。読み込みに失敗した場合、元のポリシーと世代が有効なまま残る。利用者が `access` から得た応答は照会時点のもので、操作の許可として再利用できない。
+
+### 実行ファイルとドメイン
+
+[実行用の属性照会](../kobox2/linux-sandbox/kobox/boot/fs_exec.c)は書込みを止めた inode の所有者、モード、ファイル capability、マウントの `nosuid` と SELinux のラベルを一緒に扱う。主体は実行用ハンドルに対応する資格情報から取得する。Supervisor が渡すのは `no_new_privs` と次の exec に指定されたコンテキストである。
+
+[遷移の検査](../kobox2/linux-sandbox/kobox/boot/fs_selinux.c)では、ポリシーの更新と排他して遷移先を選び、AVC で実行の許可を確認する。`no_new_privs` や `nosuid` が有効なときは、旧ドメインの権限に包含される遷移、またはポリシーが該当する `process2` の遷移を明示的に許可した場合に限る。結果はコンテキスト文字列で [Supervisor](lpr-supervisor.md#exec-credentials) に返す。
+
 ### ストレージの外にある対象
 
-Linux プロセスへのシグナル、Supervisor 内の UNIX ソケット、[termd の PTY](termd.md) はこの VFS を通らない。対象を管理するサーバーが、登録した送信元と対象のコンテキスト、オブジェクトクラス、操作を使ってポリシーに照会する。呼出元が申告した SID で照会先の主体を選ばせない。別の Linux インスタンスとの間でラベルを渡すときはコンテキストを渡し、数値の SID は各インスタンスで解決する。
+[Supervisor](lpr-supervisor.md#selinux-context) が管理するシグナル、UNIX ソケットや匿名の記述は、操作を受け取ったサーバーが主体と対象を選び、同じポリシーに照会する。通常ファイルをソケットで渡す場合は [FileD が受信者の利用端で検査する](filed.md#linux-receive)。別の Linux インスタンスとの間では数値の SID を共有しない。
+
+[termd の PTY](termd.md#login-label) は専用の Linux で動く。slave を一つの Supervisor に結び付け、Supervisor が保持する端末ラベルと呼出スレッドのコンテキストを [FileD の照会端](filed.md#policy-query)で検査する。許可された入出力と ioctl が termd の Linux に届く。端末ラベルの変更はこの結び付きに対する操作で、コンソール用 Linux の devpts inode に書き込む処理は行わない。
 
 ## キューと共有アドレス
 

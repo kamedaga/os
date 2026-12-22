@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "policy.h"
 #include "unix.h"
 #include "session_credentials.h"
 #include <fcntl.h>
@@ -10,6 +11,17 @@
 
 struct address { unsigned length; unsigned char bytes[108]; };
 struct owner { int pid; unsigned uid, gid; };
+/* 開いたときの主体は送信者・受信者とは独立に記録する。
+ * 同じ記述を複数回受け取ると、最後に閉じるまで同じラベルを参照する。 */
+struct origin {
+    struct origin *next;
+    uint64_t ofd;
+    int kind;
+    unsigned refs;
+    char opener[FILE_CONTEXT_BYTES];
+    char object[FILE_CONTEXT_BYTES];
+};
+
 struct local_socket;
 
 /* 送信準備中、受信キュー、受取待ちのいずれか一か所だけが FD を所有する。 */
@@ -17,6 +29,7 @@ struct right {
     struct right *next;
     struct local_socket *socket;
     unsigned refs;
+    struct origin origin;
     int kind, fd[2];
     uint64_t rights[2], handle, ofd;
 };
@@ -33,6 +46,9 @@ struct local_socket {
     int id, type, peer, backlog, waiting;
     bool listening, shut_read, shut_write, passcred, marked;
     struct address name, remote;
+    char opener[FILE_CONTEXT_BYTES];
+    char label[FILE_CONTEXT_BYTES];
+    char peer_label[FILE_CONTEXT_BYTES];
     struct owner creator, partner;
     struct packet *head, *tail;
     size_t bytes, packets;
@@ -51,6 +67,7 @@ struct reference {
 struct client {
     struct client *next;
     int pid;
+    struct origin *origins;
     struct reference *refs;
     struct unix_window *window;
     struct right *sending, *received;
@@ -158,6 +175,73 @@ static struct client *client(struct unix_table *t, int pid, bool create)
     return c;
 }
 
+static struct origin *find_origin(struct client *c, uint64_t ofd)
+{
+    for (struct origin *entry = c->origins; entry; entry = entry->next) {
+        if (entry->ofd == ofd) {
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static int retain_origin(struct client *c, const struct origin *source)
+{
+    struct origin *entry = find_origin(c, source->ofd);
+    if (entry) {
+        if (entry->kind != source->kind || strcmp(entry->opener, source->opener) ||
+            strcmp(entry->object, source->object)) {
+            return -ESTALE;
+        }
+        ++entry->refs;
+        return 0;
+    }
+    entry = malloc(sizeof *entry);
+    if (!entry) {
+        return -ENOMEM;
+    }
+    *entry = *source;
+    entry->refs = 1;
+    entry->next = c->origins;
+    c->origins = entry;
+    return 0;
+}
+
+static void release_origin(struct client *c, uint64_t ofd)
+{
+    for (struct origin **link = &c->origins; *link; link = &(*link)->next) {
+        struct origin *entry = *link;
+        if (entry->ofd != ofd) {
+            continue;
+        }
+        if (!--entry->refs) {
+            *link = entry->next;
+            free(entry);
+        }
+        return;
+    }
+}
+
+static int open_origin(struct client *c, const struct file_credentials *ids,
+                       struct unix_request q)
+{
+    if (!unix_tracks_description(q.arg) || (q.ofd >> 32) != (unsigned)c->pid ||
+        find_origin(c, q.ofd)) {
+        return -EINVAL;
+    }
+    struct origin entry = {.ofd = q.ofd, .kind = q.arg};
+    strcpy(entry.opener, ids->security.context);
+    const char *object = entry.opener;
+    if (q.arg == UX_MEMORY) {
+        object = ids->security.fscreate;
+        if (!*object) {
+            object = "system_u:object_r:file_t";
+        }
+    }
+    strcpy(entry.object, object);
+    return retain_origin(c, &entry);
+}
+
 static int acquire(struct client *c, struct local_socket *s)
 {
     struct reference *r = malloc(sizeof *r);
@@ -182,9 +266,15 @@ static struct local_socket *owned(struct client *c, int id, bool remove)
 int unix_inherit(struct unix_table *t, int parent, int child)
 {
     struct client *p = t ? client(t, parent, false) : NULL;
-    if (!p || !p->refs) return 0;
+    if (!p || (!p->refs && !p->origins)) return 0;
     struct client *c = client(t, child, true);
     if (!c) return -ENOMEM;
+    for (struct origin *entry = p->origins; entry; entry = entry->next) {
+        if (retain_origin(c, entry)) {
+            return -ENOMEM;
+        }
+        c->origins->refs = entry->refs;
+    }
     for (struct reference *r = p->refs; r; r = r->next)
         if (acquire(c, r->socket) < 0) return -ENOMEM;
     return 0;
@@ -198,6 +288,11 @@ int unix_exit(struct unix_table *t, int pid)
     if (!*link) return 0;
     struct client *c = *link;
     *link = c->next;
+    while (c->origins) {
+        struct origin *entry = c->origins;
+        c->origins = entry->next;
+        free(entry);
+    }
     unix_unmap(c->window);
     while (c->refs) owned(c, c->refs->socket->id, true);
     drop_rights(c->sending);
@@ -215,13 +310,15 @@ static struct local_socket *lookup(struct unix_table *t, int id)
     return NULL;
 }
 
-static struct local_socket *create(struct unix_table *t, int type, struct owner who)
+static struct local_socket *create(struct unix_table *t, int type, struct owner who,
+                                   const char *label)
 {
     if (t->serial == INT32_MAX) return NULL;
     struct local_socket *s = calloc(1, sizeof *s);
     if (s) {
         s->id = ++t->serial;
         s->type = type;
+        strcpy(s->label, label);
         s->creator = who;
         s->next = t->sockets;
         t->sockets = s;
@@ -233,6 +330,7 @@ static void connect_to(struct local_socket *s, struct local_socket *peer, struct
 {
     s->peer = peer->id;
     s->remote = peer->name;
+    strcpy(s->peer_label, peer->label);
     s->partner = who;
 }
 
@@ -259,7 +357,7 @@ static int path_operation(struct unix_table *t, struct address *name,
         *gid = b->owner.gid;
         return b->mode;
     }
-    if (ids->user.fs && ids->user.fs != b->owner.uid) return -EPERM;
+    if (!may_use_capability(ids, LC_FOWNER) && ids->user.fs != b->owner.uid) return -EPERM;
     *link = b->next;
     free(b);
     return 0;
@@ -298,8 +396,13 @@ static int connect_socket(struct unix_table *t, struct local_socket *s,
     if (s->listening) return -EINVAL;
     if (!dest->listening || dest->shut_read) return -ECONNREFUSED;
     if (dest->waiting >= dest->backlog) return -EAGAIN;
-    struct local_socket *child = create(t, s->type, dest->creator);
+    int error = policy_check(s->label, dest->label, "unix_stream_socket", "connectto");
+    if (error) {
+        return error;
+    }
+    struct local_socket *child = create(t, s->type, dest->creator, dest->label);
     if (!child) return -ENOMEM;
+    strcpy(child->opener, dest->opener);
     child->name = dest->name;
     child->passcred = dest->passcred;
     connect_to(child, s, who);
@@ -355,7 +458,8 @@ static unsigned count_rights(struct right *r)
 }
 
 /* 複数の FD を小さな IPC に分けて預かり、本文を投入した時点で一括公開する。 */
-static int push(struct client *c, struct unix_request q, struct ipc_inbox *box)
+static int push(struct client *c, struct unix_request q, struct ipc_inbox *box,
+                const char *sender)
 {
     struct pacha_message *m = &box->delivery.message;
     if (q.arg < UX_FILE || q.arg > UX_URANDOM || count_rights(c->sending) >= UNIX_RIGHTS)
@@ -369,6 +473,17 @@ static int push(struct client *c, struct unix_request q, struct ipc_inbox *box)
     if (!r) return -ENOMEM;
     r->refs = 1;
     r->socket = socket;
+    if (unix_tracks_description(q.arg)) {
+        struct origin *entry = find_origin(c, q.ofd);
+        if (!entry || entry->kind != q.arg) {
+            free(r);
+            return -EBADF;
+        }
+        r->origin = *entry;
+        r->origin.next = NULL;
+    } else {
+        strcpy(r->origin.opener, socket ? socket->opener : sender);
+    }
     r->kind = q.arg;
     r->handle = q.handle;
     r->ofd = q.ofd;
@@ -469,11 +584,52 @@ static int receive_packet(struct unix_table *t, struct client *c, struct local_s
     return copied;
 }
 
-static int dispatch(struct unix_table *t, struct client *c, const struct file_credentials *ids,
+/* FILE は受信側の FileD 接続が検査する。pipe は端ごとに方向が
+ * 固定され、memfd は O_RDWR のため両方の許可を必要とする。 */
+static int check_receiver(const char *receiver, const struct right *r)
+{
+    if (r->kind == UX_FILE) {
+        return 0;
+    }
+    if (strcmp(receiver, r->origin.opener)) {
+        int error = policy_check(receiver, r->origin.opener, "fd", "use");
+        if (error) {
+            return error;
+        }
+    }
+    const char *object = r->origin.object;
+    switch (r->kind) {
+    case UX_READ:
+        return policy_check(receiver, object, "fifo_file", "read");
+    case UX_WRITE:
+        return policy_check(receiver, object, "fifo_file", "write");
+    case UX_MEMORY: {
+        int error = policy_check(receiver, object, "file", "read");
+        return error ? error : policy_check(receiver, object, "file", "write");
+    }
+    case UX_SOCKET: {
+        const char *kind = r->socket->type == SOCK_DGRAM ?
+                           "unix_dgram_socket" : "unix_stream_socket";
+        int error = policy_check(receiver, r->socket->label, kind, "read");
+        return error ? error : policy_check(receiver, r->socket->label, kind, "write");
+    }
+    default:
+        return 0;
+    }
+}
+
+static int dispatch(struct unix_table *t, struct client *c, const struct file_credentials *ids, unsigned mask,
                     struct unix_request q, struct unix_result *out, struct ipc_inbox *box)
 {
     struct owner who = {c->pid, ids->user.effective, ids->group.effective};
     if (q.op != LPRS_UNIX || q.addrlen > 108 || q.length > UNIX_BYTES) return -EINVAL;
+    if (q.cmd == U_OPEN_DESCRIPTION) {
+        return open_origin(c, ids, q);
+    }
+    if (q.cmd == U_CLOSE_DESCRIPTION) {
+        release_origin(c, q.ofd);
+        return 0;
+    }
     if (q.cmd == U_WINDOW) {
         int rw = PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER;
         struct pacha_alloc alloc = {{LPRS_FACTORY, 0, rw}, UNIX_WINDOW};
@@ -494,22 +650,33 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
     if (q.cmd == U_NEW || q.cmd == U_PAIR) {
         if (q.arg != SOCK_STREAM && q.arg != SOCK_SEQPACKET && q.arg != SOCK_DGRAM)
             return -ESOCKTNOSUPPORT;
-        struct local_socket *a = create(t, q.arg, who);
+        const char *label = ids->labels.sockcreate;
+        if (!*label) {
+            label = ids->security.context;
+        }
+        const char *kind = q.arg == SOCK_DGRAM ? "unix_dgram_socket" : "unix_stream_socket";
+        int error = policy_check(ids->security.context, label, kind, "create");
+        if (error) {
+            return error;
+        }
+        struct local_socket *a = create(t, q.arg, who, label);
         if (!a || acquire(c, a) < 0) { collect(t); return -ENOMEM; }
+        strcpy(a->opener, ids->security.context);
         if (q.cmd == U_PAIR) {
-            struct local_socket *b = create(t, q.arg, who);
+            struct local_socket *b = create(t, q.arg, who, label);
             if (!b || acquire(c, b) < 0) {
                 owned(c, a->id, true);
                 collect(t);
                 return -ENOMEM;
             }
+            strcpy(b->opener, ids->security.context);
             connect_to(a, b, who);
             connect_to(b, a, who);
             out->other = b->id;
         }
         return a->id;
     }
-    if (q.cmd == U_PUSH) return push(c, q, box);
+    if (q.cmd == U_PUSH) return push(c, q, box, ids->security.context);
     if (q.cmd == U_DISCARD) {
         drop_rights(c->received);
         drop_rights(c->sending);
@@ -520,6 +687,16 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
     if (q.cmd == U_POP) {
         struct right *r = c->received;
         if (!r) return -ENOENT;
+        int error = check_receiver(ids->security.context, r);
+        if (error) {
+            return error;
+        }
+        if (r->origin.ofd) {
+            error = retain_origin(c, &r->origin);
+            if (error) {
+                return error;
+            }
+        }
         if (r->socket) {
             out->other = acquire(c, r->socket);
             if (out->other < 0) return out->other;
@@ -543,7 +720,7 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
         if (b) return -EADDRINUSE;
         b = calloc(1, sizeof *b);
         if (!b) return -ENOMEM;
-        *b = (struct binding){.name = name, .owner = who, .mode = 0777 & ~ids->mask, .id = s->id};
+        *b = (struct binding){.name = name, .owner = who, .mode = 0777 & ~mask, .id = s->id};
         *link = b;
         s->name = name;
         return 0;
@@ -559,6 +736,7 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
         if (q.cmd == U_CONNECT && !link && s->type == SOCK_DGRAM) {
             s->peer = 0;
             s->remote.length = 0;
+            s->peer_label[0] = 0;
             return 0;
         }
         if (link && !b) return name.bytes[0] ? -ENOENT : -ECONNREFUSED;
@@ -568,10 +746,17 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
             return b ? connect_socket(t, s, lookup(t, b->id), who) : -EINVAL;
         if (b && s->type != SOCK_DGRAM) return -EISCONN;
         if (!b && !s->peer && s->type == SOCK_DGRAM) return -ENOTCONN;
+        struct local_socket *dest = lookup(t, b ? b->id : s->peer);
+        if (dest && s->type == SOCK_DGRAM) {
+            int error = policy_check(s->label, dest->label, "unix_dgram_socket", "sendto");
+            if (error) {
+                return error;
+            }
+        }
         /* SO_PEERCRED は接続時の実効 ID、SCM_CREDENTIALS は送信時の実 ID。 */
         who.uid = ids->user.real;
         who.gid = ids->group.real;
-        return send_packet(c, s, lookup(t, b ? b->id : s->peer), who, q.length);
+        return send_packet(c, s, dest, who, q.length);
     case U_RECV:
         if (c->received) return -EBUSY;
         return receive_packet(t, c, s, q, out);
@@ -579,6 +764,13 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
     case U_PEER: return s->peer ? output_address(c, out, s->remote) : -ENOTCONN;
     case U_EVENTS: return events(t, s);
     case U_PASSCRED: s->passcred = !!q.arg; return 0;
+    case U_PEERSEC:
+        if (!s->peer_label[0] || s->type == SOCK_DGRAM) {
+            return -ENOPROTOOPT;
+        }
+        out->length = strlen(s->peer_label);
+        memcpy(c->window->data, s->peer_label, out->length);
+        return 0;
     case U_INFO:
         out->type = s->type;
         out->listening = s->listening;
@@ -601,7 +793,7 @@ static int dispatch(struct unix_table *t, struct client *c, const struct file_cr
     }
 }
 
-bool unix_request(struct unix_table **table, int pid, const struct file_credentials *ids,
+bool unix_request(struct unix_table **table, int pid, const struct file_credentials *ids, unsigned mask,
                   struct ipc_inbox *box)
 {
     struct unix_request q;
@@ -609,7 +801,7 @@ bool unix_request(struct unix_table **table, int pid, const struct file_credenti
     if (!*table) *table = calloc(1, sizeof **table);
     struct client *c = *table ? client(*table, pid, true) : NULL;
     struct unix_result out = {0};
-    int rc = c ? dispatch(*table, c, ids, q, &out, box) : -ENOMEM;
+    int rc = c ? dispatch(*table, c, ids, mask, q, &out, box) : -ENOMEM;
     out.result = q.cmd == U_WINDOW && rc >= 0 ? 0 : rc;
     struct pacha_message reply;
     ipc_message(&reply, &out, sizeof out);
@@ -625,6 +817,9 @@ bool unix_request(struct unix_table **table, int pid, const struct file_credenti
     if (q.cmd == U_WINDOW) pacha_sys_fd_close(rc);
     if (q.cmd == U_POP) {
         struct right *r = c->received;
+        if (error && r->origin.ofd) {
+            release_origin(c, r->origin.ofd);
+        }
         if (error && r->socket) owned(c, r->socket->id, true);
         c->received = r->next;
         drop_right(r);

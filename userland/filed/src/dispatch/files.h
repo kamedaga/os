@@ -11,6 +11,7 @@ struct filed_file {
     bool opened, executable, readable, writable;
 };
 
+int filed_policy_query(filed_runtime_t *, unsigned char *, unsigned);
 int filed_attach(filed_runtime_t *, struct filed_file *, struct ipc_inbox *);
 int filed_detach(filed_runtime_t *, struct filed_file *);
 int filed_shared(filed_runtime_t *, struct filed_file *, struct file_request, struct ipc_inbox *);

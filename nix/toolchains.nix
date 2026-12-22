@@ -89,6 +89,7 @@ in
     coqVstTools
     dosfstools
     e2fsprogs
+    libsepol
     xfsprogs
     btrfs-progs
     util-linux

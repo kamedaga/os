@@ -17,26 +17,46 @@ struct descriptor {
     struct open_file file;
     pthread_mutex_t window;
     size_t refs;
-    int closing, bound;
+    int closing;
+    uint64_t owner;
 };
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct descriptor **files;
 static size_t capacity;
 static unsigned creation_mask = 0022;
 
-/* LPR がシステムコールの排他を保持して呼ぶ。旧接続を残さず、開いて
- * いるファイルだけは以降、ファイル専用の端点を使う。 */
-void __pacha_files_rebind(int port, unsigned mask)
+/* LPR のシステムコール排他区間内で切り替える。FD 番号は再利用されるため、
+ * Direct Queue に送れるハンドルかどうかは接続ごとの通し番号で判定する。 */
+static uint64_t current_owner = 1;
+static int use_shared_mask;
+
+void __pacha_files_select(int port, uint64_t owner, unsigned mask)
 {
     extern void __pacha_files_disconnect(void);
-    __pacha_files_disconnect();
-    pthread_mutex_lock(&table_lock);
-    for (size_t i = 0; i < capacity; ++i)
-        if (files[i]) files[i]->bound = 1;
-    pacha_sys_fd_close(__pacha_files_port);
-    __pacha_files_port = port;
+    if (current_owner != owner) {
+        __pacha_files_disconnect();
+        __pacha_files_port = port;
+        current_owner = owner;
+    }
     creation_mask = mask;
-    pthread_mutex_unlock(&table_lock);
+    use_shared_mask = 1;
+}
+
+/* 読み書きと dirfd の解決は、呼出スレッドの資格情報で行う。
+ * 未使用の FD にはコストをかけず、次の操作時に同じ struct file を移す。 */
+static int bind_current(struct descriptor *descriptor)
+{
+    if (!use_shared_mask || descriptor->owner == current_owner) {
+        return 0;
+    }
+
+    int error = file_rebind(&descriptor->file, __pacha_files_port);
+    if (error) {
+        return error;
+    }
+
+    descriptor->owner = current_owner;
+    return 0;
 }
 
 static long descriptor_io(struct open_file *file, kb2_fs_request_t q, const void *payload,
@@ -44,7 +64,7 @@ static long descriptor_io(struct open_file *file, kb2_fs_request_t q, const void
 {
     /* file は descriptor の先頭メンバー。呼出側が窓の排他を保持する。 */
     struct descriptor *d = (void *)file;
-    if (!d->bound) return __pacha_exchange(q, payload, bytes, output, capacity);
+    if (d->owner == current_owner) return __pacha_exchange(q, payload, bytes, output, capacity);
     q.generation = q.sequence = 1;
     kb2_fs_response_t reply;
     int rc = file_exchange(file, &q, payload, bytes, &reply);
@@ -95,12 +115,12 @@ static int release(struct descriptor *d)
     return rc;
 }
 
-static long remember(struct open_file f, int bound)
+static long remember(struct open_file f, uint64_t owner)
 {
     struct descriptor *d = calloc(1, sizeof *d);
     if (!d) goto failed;
     d->file = f;
-    d->bound = bound;
+    d->owner = owner;
     d->refs = 1;
     pthread_mutex_init(&d->window, NULL);
     pthread_mutex_lock(&table_lock);
@@ -132,7 +152,16 @@ static int open_path(int dir, const char *path, unsigned flags, unsigned mode,
 {
     if (!path) return -EFAULT;
     if (!*path) return -ENOENT;
-    if (*path == '/') return file_open(__pacha_files_port, path, flags, mode, 0, out);
+    /* open と openat は O_PATH と無関係なフラグを無視する。
+     * FileD の先にある openat2 にそのまま渡すと EINVAL になる。 */
+    if (flags & O_PATH) {
+        flags &= O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
+        mode = 0;
+    }
+
+    /* 既定 ACL のあるディレクトリでは Linux が umask の適用を決める。 */
+    unsigned mask = use_shared_mask ? creation_mask : UINT32_MAX;
+    if (*path == '/') return file_openat_mask(__pacha_files_port, 0, path, flags, mode, mask, out);
 
     /* 作業ディレクトリの初期値はルート。相対openatは親のハンドルを渡す。 */
     if (dir == AT_FDCWD) {
@@ -141,13 +170,21 @@ static int open_path(int dir, const char *path, unsigned flags, unsigned mode,
         char name[FILE_PATH_MAX];
         name[0] = '/';
         memcpy(name + 1, path, len + 1);
-        return file_open(__pacha_files_port, name, flags, mode, 0, out);
+        return file_openat_mask(__pacha_files_port, 0, name, flags, mode, mask, out);
     }
     struct descriptor *parent = acquire(dir, 0, NULL);
     if (!parent) return -EBADF;
     /* 転送元のハンドル番号を、受信者のディレクトリ番号として解釈しない。 */
-    int rc = parent->bound ? -EACCES :
-        file_openat(__pacha_files_port, parent->file.handle, path, flags, mode, 0, out);
+    int rc = bind_current(parent);
+    if (!rc && parent->owner != current_owner) {
+        rc = -EACCES;
+    }
+
+    if (!rc) {
+        rc = file_openat_mask(__pacha_files_port, parent->file.handle, path,
+                              flags, mode, mask, out);
+    }
+
     release(parent);
     return rc;
 }
@@ -184,7 +221,15 @@ static int encode_path(struct path_args *args, kb2_fs_request_t *q, unsigned ind
     if (relative && dir != AT_FDCWD) {
         struct descriptor *d = args->parent[index] = acquire(dir, 0, NULL);
         if (!d) return -EBADF;
-        if (d->bound) return -EACCES;
+        int error = bind_current(d);
+        if (error) {
+            return error;
+        }
+
+        if (d->owner != current_owner) {
+            return -EACCES;
+        }
+
         if (index && q->opcode != KB2_FILESYSTEM_OP_SYMLINKAT) q->second_handle = d->file.handle;
         else q->handle = d->file.handle;
     }
@@ -305,7 +350,7 @@ static long operate(struct descriptor *d, long n, long a, long b, long c, long f
     case SYS_dup: {
         struct open_file copy;
         int rc = file_dup(file, &copy);
-        return rc ? rc : remember(copy, d->bound);
+        return rc ? rc : remember(copy, d->owner);
     }
     case SYS_read: return transfer(file, KB2_FILESYSTEM_OP_READ, (void *)b, c, 0);
     case SYS_write: return transfer(file, KB2_FILESYSTEM_OP_WRITE, (void *)b, c, 0);
@@ -371,7 +416,7 @@ int __pachaos_files(long n, long a, long b, long c, long d, long e, long f, long
     case SYS_open:
     case SYS_openat: {
         int rc = open_path(a, (void *)b, c, d, &file);
-        *value = rc ? rc : remember(file, 0);
+        *value = rc ? rc : remember(file, current_owner);
         return 1;
     }
     case SYS_stat:
@@ -480,7 +525,10 @@ int __pachaos_files(long n, long a, long b, long c, long d, long e, long f, long
         *value = release(desc);
     } else {
         pthread_mutex_lock(&desc->window);
-        *value = operate(desc, n, a, b, c, d, f);
+        *value = bind_current(desc);
+        if (!*value) {
+            *value = operate(desc, n, a, b, c, d, f);
+        }
         pthread_mutex_unlock(&desc->window);
         release(desc);
     }
@@ -500,11 +548,50 @@ void __pacha_files_detach(int fd)
     free(d);
 }
 
+/* 呼出しの間だけ現在の登録でハンドルを固定する。 */
+int __pacha_file_handle(int fd, uint64_t *handle)
+{
+    struct descriptor *file = acquire(fd, 0, NULL);
+    if (!file) {
+        return -EBADF;
+    }
+
+    int error = bind_current(file);
+    if (!error) {
+        *handle = file->file.handle;
+    }
+
+    release(file);
+    return error;
+}
+
+int __pacha_files_offer(int fd, struct file_ticket *ticket)
+{
+    struct descriptor *d = acquire(fd, 0, NULL);
+    if (!d) {
+        return -EBADF;
+    }
+
+    pthread_mutex_lock(&d->window);
+    struct file_request request = {.op = FILE_OFFER};
+    int error = file_call(&d->file, request, NULL);
+    if (!error) {
+        memcpy(ticket, d->file.window, sizeof *ticket);
+    }
+
+    pthread_mutex_unlock(&d->window);
+    release(d);
+    return error;
+}
+
 int __pacha_files_export(int fd, struct ipc_inbox *box, uint64_t *handle)
 {
     struct descriptor *d = acquire(fd, 0, NULL);
     if (!d) return -EBADF;
-    int rc = file_export(&d->file, box, handle);
+    int rc = bind_current(d);
+    if (!rc) {
+        rc = file_export(&d->file, box, handle);
+    }
     release(d);
     return rc;
 }
@@ -526,5 +613,5 @@ int __pacha_files_import(struct ipc_inbox *box, uint64_t handle, int peek)
         if (rc) return rc;
         file = copy;
     }
-    return remember(file, 1);
+    return remember(file, 0);
 }

@@ -82,11 +82,39 @@ uses = [{ from = "filed.files", fd = 9, rights = ["CALL"], file_rights = ["GETDE
 
 FileDの管理端は `provides` で `file_manager = true`、FD 7、RECV・WAITを指定する。
 rootはこの端点を保持し、`uses` ごとにFileDへクライアント登録を依頼する。
-サービスには専用の CALL 端を渡す。最初の登録と、root がサービスを読み込むための専用操作 `FILE_EXEC` は管理端に限る。受付端の切断後も、そのクライアントの最後のファイルを閉じるまで資格情報を保持する。
+サービスには専用の CALL 端を渡す。管理端から最初の登録を作る。root は管理端から、Supervisor は `IDENTITY` で発行した実行専用端から `FILE_EXEC` を使う。受付端の切断後も、そのクライアントの最後のファイルを閉じるまで資格情報を保持する。
 
-`file_rights` に `IDENTITY` を指定された発行元は、UID/GID、補助グループ、umask を指定して新しい受付端を作れる。発行元には UID 0 を指定する権限もあるため、信頼するサービスだけに委譲する。`FILE_DERIVE` で作る利用端はファイル操作権だけを引き継ぐ。`FILE_NAMESPACE` で作る発行端は新しいルート内でさらに資格情報と名前空間を発行できる。既存ファイルの専用端点で受け付ける操作は、そのハンドルに対する読み書き、シーク、属性照会などに限定する。
+`file_rights` に `IDENTITY` を指定された発行元は、UID/GID、補助グループ、Linux capability、umask を指定して新しい受付端を作れる。発行元には UID 0 を指定する権限もあるため、信頼するサービスだけに委譲する。`FILE_DERIVE` で作る利用端はファイル操作権だけを引き継ぐ。`FILE_NAMESPACE` で作る発行端は新しいルート内でさらに資格情報と名前空間を発行できる。既存ファイルの専用端点で受け付ける操作は、そのハンドルに対する読み書き、シーク、属性照会などに限定する。
+
+[発行要求](../userland/filed/include/filed/derive.h)は補助グループの件数と読み取り専用の Memory を渡す。[FileD](../userland/filed/src/subscription.c) は登録時に資格情報をコピーして、実・実効・保存・ファイルシステム用の UID/GID、補助グループ、Permitted・Effective・Inheritable・Ambient と `securebits` を kobox2 に渡す。Linux スレッドが共有する `umask` はファイルの作成要求ごとに指定する。
 
 FileD は受付端と個々のファイル端点を一つの [Subscription](kernel/subscription.md) に登録する。一度の取得上限は 16 件で、同時に開けるファイル数は FD 表と利用可能な予算で決まる。
+
+<a id="selinux-admin"></a>
+<a id="policy-query"></a>
+### SELinux の照会端
+
+root は `file_rights = ["POLICY"]` を指定して [Supervisor 用の照会端](../userland/filed/src/policy.c)を発行する。通常の利用端と並べて一つだけ渡せる。`POLICY` は他の操作権と組み合わせられず、libc の既定のファイル接続にもならない。
+
+`FILE_CONNECT` で照会ごとの入出力に使う窓を用意する。この窓で受け付ける操作は `FILE_POLICY_QUERY` と `FILE_CLOSE`。通常ファイルの open、Direct Queue、資格情報の発行、ポリシーの更新はできない。
+
+| 照会 | 入力 | 結果 |
+|---|---|---|
+| `POLICY_STATUS` | なし | 強制モードとポリシーの更新情報 |
+| `POLICY_CONTEXT` | コンテキスト | Linux が検証した正式名 |
+| `POLICY_CLASS` | クラス名 | クラス番号 |
+| `POLICY_PERMISSION` | クラス名と権限名 | ビット位置 |
+| `POLICY_ACCESS` | 主体、対象、クラス番号 | 許可ビットと監査情報、世代、フラグ |
+
+FileD は要求を一度コピーし、クラス名と権限名が各一要素に収まることを検査する。照会先は root から発行された登録で見える `selinuxfs` に固定し、開いたファイルの種別も確認する。質問と応答に同じファイル記述を使い、一問ごとに閉じる。
+
+### SELinux の管理端
+
+root が `file_rights` に `IDENTITY` と `SELINUX` を指定した発行元は、[file_derive_selinux](../userland/filed/include/filed/derive.h) で管理権を持つ利用端を作れる。標準ポリシーでは UID 0、主体 `system_u:system_r:policy_admin_t` で [selinuxfs](kobox2-design.md#selinuxfs) の `load` と `enforce` を更新できる。照会には管理権を必要としない。
+
+通常の `file_derive`、実行専用端、子の名前空間には `SELINUX` を引き継がせない。管理端で開いた `enforce` の FD を受け取っても、受信側の登録に管理権がなければ書き込めない。
+
+ポリシーのように分割できない入力には [file_write_once](../userland/filed/src/direct.c) を使う。開いたときの利用端とハンドルを指定すると、Direct Queue の一つの要求で送る。要求と応答の合計がキューの領域に収まる必要がある。
 
 ## 要求を追う
 
@@ -122,7 +150,7 @@ FileD は受付端と個々のファイル端点を一つの [Subscription](kern
   `file_direct_close` は kobox2 の RELEASED を待ってから共有領域を外す。
 
 <a id="linux-credentials"></a>
-## Linux プロセスのファイル操作（実装中）
+## Linux プロセスのファイル操作
 
 たとえばログインプログラムが UID 0 でログを開き、利用者の UID に切り替えた後も、その FD は同じファイルを指す。一方、同じパスを開き直すときは利用者の資格情報で検索する。FileD は、開いたファイルに残る情報と、今回の操作を依頼した主体を分けて保持する。
 
@@ -132,24 +160,36 @@ FileD は受付端と個々のファイル端点を一つの [Subscription](kern
 | Linux の利用端 | 登録元、主体、資格情報の世代、[kobox2 の資格情報](kobox2-design.md#vfs-credentials)への参照 | 同じ登録を使う要求が完了するまで |
 | 開いたファイル | Linux の `struct file`、開いたときの資格情報と SID、アクセスモード、位置 | 複製、転送中の参照、写像を含む最後の参照まで |
 
+[利用端の発行](../userland/filed/src/subscription.c)では、`IDENTITY` を持つ発行元が UID・GID、補助グループ、Linux capability とともに SELinux の主体と作成用のコンテキストを渡す。文字列はそれぞれ終端を含めて 256 バイト以内とする。kobox2 が[ストレージのポリシー](kobox2-design.md#selinux)で SID に変換し、解決できない登録は拒否する。発行された利用端から別のコンテキストを申告しても、要求の主体は変わらない。
+
 ### 資格情報を変更する
 
-1. [Supervisor](lpr-supervisor.md#linux-credentials) は `IDENTITY` を持つ発行端で、変更を許可したスレッドの UID・GID、補助グループ、Linux capability、SELinux コンテキストを登録する。補助グループは発行時に全件を取り込み、利用端の各要求には添付しない。
-2. FileD は発行元のルートと操作権を維持し、新しい資格情報で使う受付端とハンドルの対応を準備する。開いているファイルは同じ記述を参照する。再びパスを解決すると、既に削除されたファイルや差し替えられたファイルで意味が変わる。
-3. 新しい登録に切り替えると、旧世代の受付端、ファイル端点、Direct Queue からの新規要求を拒否する。切替前に受理した要求は確保済みの資格情報で完了する。別のスレッドや fork した子が独立して持つ登録は維持する。準備が失敗した場合、元の登録を使い続ける。
+1. [Supervisor](lpr-supervisor.md#linux-credentials) は発行端から新しい資格情報を登録する。登録に失敗したら元の利用端を使い続ける。
+2. fork した子や別スレッドを含め、旧登録を使う最後の参照が消えると、発行元が `FILE_REVOKE` で新規要求を止め、Direct Queue を切断する。旧ファイル端点には閉じる操作と引換券の発行だけが残る。
+3. [native libc](../musl/pachaos/syscall/files.c) は既存 FD の初回操作で旧端点から一度だけ使える引換券を取得し、新しい利用端に渡す。FileD は発行元と操作権の一致を確認して同じ `struct file` を移す。パスを引き直さないため、削除済みのファイルも位置を保つ。
 
-通常の RPC は受付端から、[Direct Queue](../userland/filed/src/dispatch/lane.c) は接続時の登録から主体を求める。両経路ともハンドルの所属と資格情報の世代を照合する。利用端から別のクライアント、以前の世代、任意の UID や SID を指定する要求は拒否する。通常の読み書きは開いたときのアクセスモードを使い、SELinux が使用時に要求する検査は現在の呼出元について行う。
+通常の RPC は受付端から、[Direct Queue](../userland/filed/src/dispatch/lane.c) は接続時の登録から主体を求める。両経路ともハンドルの所属と資格情報の世代を照合する。利用端から別のクライアント、以前の世代、任意の UID や SID を指定する要求は拒否する。通常の読み書きは開いたときのアクセスモードを使い、SELinuxが使用時に要求する検査は現在の呼出元について行う。
 
 `access` は実 UID・GID、`faccessat2` の `AT_EACCESS` は実効 UID・GID で照会する。この照会専用の資格情報を他の要求と共有しない。`openat` や `renameat` にはファイルシステム用 UID・GID と補助グループを適用する。
 
 <a id="linux-exec"></a>
 ### 実行ファイルと拡張属性
 
-Linux の `execve` では、Supervisor が対象の利用端に対応するマウントで[実行用にファイルを開く](../kobox2/linux-sandbox/kobox/boot/fs_exec.c)。実行権、`noexec`、`nosuid`、所有者、モード、`security.capability` と SELinux のラベルを同じ参照で調べる。`noexec` なら実行を拒否する。`nosuid` は [exec 時の資格情報の計算](lpr-supervisor.md#exec-credentials)に渡す。
+Supervisor は `FILE_DERIVE_EXEC` で呼出元の資格情報を指定し、[実行用にファイルを開く](../kobox2/linux-sandbox/kobox/boot/fs_exec.c)。kobox2 は実行権と `noexec` を検査する。`FILE_EXEC_ATTRIBUTES` はそのファイルの所有者、モード、サイズ、`nosuid` と `security.capability` を返す。[権限の計算](lpr-supervisor.md#exec-credentials)は Supervisor が行う。
 
-ELF の `PT_INTERP` やスクリプトのインタプリタも実行先のルートで開く。ロードが終わるまで検査済みの内容の変更を防ぎ、ラベルやポリシーの変更で判定が古くなった場合は確定前に判定し直す。FileD のない Capsule に CLI が持ち込む ELF には、ファイルの所有者、set-ID、file capability、遷移先を証明する参照がない。持ち込んだ内容から追加の権限は得られない。
+Task を交換するときは Supervisor が ELF の `PT_INTERP` を読み、同じルートで動的リンカーを開く。継承する FD は `FILE_INHERIT` で新しい利用端に複製し、旧 Task と共有しない通信窓を渡す。FileD のない Capsule に持ち込んだ ELF からは追加の権限を得られない。
 
-`getxattr`、`listxattr`、`setxattr`、`removexattr` とその `l`、`f` 形式は、パスの末尾のリンクをたどるか、既存ハンドルを使うかを区別する。`security.capability` の設定には Linux の `CAP_SETFCAP`、`security.selinux` の変更にはラベルの付け替えの検査がある。どちらも FileD の属性変更権と書き込み可能なマウントを要する。
+[拡張属性](../userland/personality/linux/src/xattr.c)はパス、末尾のリンク自体、開いた FD を指定して操作する。取得と列挙には STAT、設定と削除には SETATTR が必要になる。長さの照会はバッファサイズ 0 で行う。設定時はバイナリ値をそのまま渡し、空の値と属性の削除を区別する。
+
+[kobox2 の VFS ポート](../kobox2/linux-sandbox/kobox/boot/fs_port.c)は呼出元の資格情報と対象マウントの ID マッピングを使う。FD で指定した対象は unlink 後も操作できる。`security.capability` の設定には `CAP_SETFCAP` が必要で、実行時にその属性を適用できるかはマウントの `nosuid` や呼出元の `no_new_privs` にも依存する。
+
+### Capsule 間で開いたファイルを渡す
+
+[`capsule run` と `capsule exec`](sessiond.md#capsule-control) で明示した通常ファイルには、[専用の引換券](../userland/filed/src/subscription.c)を使う。送信側は委譲用に複製した端点で `FILE_DELEGATE` を呼ぶ。受信側は PID 1 の利用端で `FILE_ACCEPT` を呼ぶ。FileD は操作権が一致する登録間で、発行元が異なる場合にも [kobox2 の受信検査](kobox2-design.md#file-receive)を行う。
+
+受信側は開いてあるファイルの位置とアクセスモードを共有する。受信側の名前空間にファイルのパスや親ディレクトリは加わらない。書き込み用に開いた FD を渡すと、そのファイルへの書き込みも委譲する。読み取りだけを許す場合は読み取り専用で開いて渡す。
+
+引換券は受信検査に失敗した場合も消費する。送信側が委譲用の端点を閉じれば未使用の券も失効する。資格情報の更新や exec のための `FILE_OFFER` と相互に交換できず、通常の継承には発行元の一致が引き続き必要になる。
 
 <a id="linux-receive"></a>
 ### SCM_RIGHTS でファイルを受け取る
@@ -207,6 +247,6 @@ root が利用者を停止して管理用の呼出端を閉じると、FileD は
 
 ## 試験
 
-[対話イメージの起動手順](build.md#busybox-を手元の端末から操作する) に従ってビルドし、[端末統合試験](../userland/personality/linux/native/tests/terminal_test.py) を実行する。[mounts.c](../userland/personality/linux/native/tests/mounts.c) は、同一ファイルに対する公開先別の権限、相対パスと絶対リンク、共有写像、fork 後の参照を検査する。端末側では別環境との共有と分離、再作成、二重 sandbox、起動失敗時の回収も確認する。
+[対話イメージの起動手順](build.md#busybox-を手元の端末から操作する) に従ってビルドし、[端末統合試験](../userland/personality/linux/tests/integration/terminal_test.py) を実行する。[mounts.c](../userland/personality/linux/tests/integration/mounts.c) は、同一ファイルに対する公開先別の権限、相対パスと絶対リンク、共有写像、fork 後の参照を検査する。端末側では別環境との共有と分離、再作成、二重 sandbox、起動失敗時の回収も確認する。
 
 [FileD 単体のビルドと試験手順](../userland/filed/README.md)

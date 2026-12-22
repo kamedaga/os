@@ -3,19 +3,17 @@
 [termd](../userland/termd/native/service.c) は独立した Task で kobox2 のコンソール用 Linux を起動する。ひとつのインスタンスで複数の PTY を扱う。各 PTY は Linux の devpts 上にあり、行編集、エコー、入出力キュー、端末設定、画面サイズは Linux が管理する。
 
 ```text
-PCI UART ── mux ┬─ master A ──┐             ┌── slave A ── LPR A ── shell A
-                └─ master B ──┤   termd     ├── slave B ── LPR B ── shell B
-                              │   kobox2    │
-                              │  Linux PTY  │
-                              └─────────────┘
+                         ┌─ master A ─┐          ┌─ slave A ─ Supervisor A ─ shell A
+PCI UART ── Desktop ─────┤            ├─ termd ──┤
+                         └─ master B ─┘          └─ slave B ─ Supervisor B ─ shell B
 ```
 
 ## 端末とセッションの寿命
 
-1. [起動側](../userland/personality/linux/native/tests/mux.c) が ptmx ポートに OPEN を送る。termd は Linux で ptmx を開き、TIOCSPTLCK でロックを解除して TIOCGPTPEER で対になる slave を開く。
-2. 返信は master の CALL と slave の CALL・TRANSFER を含む。各端点の相手は固定される。要求には操作対象の Linux FD やセッション ID を含めない。
-3. 起動側は master を保持する。[sessiond](sessiond.md) の CREATE に terminal=1 を指定し、slave と FileD 利用端を渡す。受渡し後に起動側の slave を閉じる。Supervisor は PID 1 に slave の CALL だけを渡し、端末シグナルの通知先を登録してから自分の slave を閉じる。
-4. [LPR](../userland/personality/linux/native/terminal.c) は Linux の標準入出力と /dev/tty をこの端点に接続する。fork した子は同じ端点を継承する。シェルを切り替えてもセッションの Job、Factory、端末設定は変わらない。
+1. [Desktop](../userland/capsule/desktop.c) が ptmx ポートに OPEN を送る。termd は Linux で ptmx を開き、TIOCSPTLCK でロックを解除して TIOCGPTPEER で対になる slave を開く。
+2. 返信は master の CALL と slave の CALL・TRANSFER を含む。端点の相手は固定される。要求には操作対象の Linux FD やセッション ID を含めない。
+3. Desktop は master を保持し、slave を [sessiond](sessiond.md#capsule-control) に渡す。Supervisor は slave の CALL を受け取り、BIND で端末シグナルの通知先と初期ラベルを確認する。
+4. [LPR](../userland/personality/linux/src/terminal.c) は Linux の標準入出力と `/dev/tty` の操作を呼出スレッドの要求端から Supervisor に送る。fork した子も同じ端末を使う。シェルを切り替えてもセッションの Job、Factory、端末設定は変わらない。
 5. 各端点の最後の参照が消えると termd が対応する Linux FD を閉じる。両端が閉じたら管理情報を解放する。セッション全体を終了する操作は sessiond の STOP が受け持つ。
 
 ## 現在の対応範囲
@@ -33,15 +31,27 @@ Ctrl+Z → master A → Linux n_tty → 中継 A → SEND A → Supervisor A →
 
 特殊文字の解釈には Linux の termios が適用される。Ctrl+C と Ctrl+Z に対応する文字や ISIG の有効状態を mux が判定する必要はない。通知のビット 0 が入出力状態の変化を、それ以外のビットが対応するシグナル番号を示す。[Supervisor](lpr-supervisor.md) は受信時点の前景グループを自身の PID 空間で引き、対象を決める。同じビットへの複数の通知は受信までに一つにまとまる。読み取り可否は起床後に PTY へ問い合わせる。
 
-起動時の slave は Linux の標準入出力として継承される。setsid に成功した子はその FD を保持するが、元の制御端末の /dev/tty や前景グループ操作は使えなくなる。任意の devpts パスを開く操作や新しい制御端末の取得は未対応。
+### 制御端末の引き継ぎ
+
+一つの Supervisor は委譲された slave 一つを `/dev/pts/0` として公開する。別の Supervisor で同じ番号が見えても、それぞれに渡された端点を参照する。`/proc/self/fd/0` のリンク先もこの名前を使い、glibc の `ttyname` で照合できる。所有者、グループ、モードは Supervisor が slave ごとに記録する。開いている FD は `fchown` や `fchmod` の後も有効で、新たに slave を開くときは変更後の属性と呼出元の資格情報を照合する。
+
+`/dev/tty` は呼出元の制御端末を指す。`setsid` に成功した子は標準入出力の FD を保持するが、制御端末のない状態で始まる。新しいセッションリーダーは `TIOCSCTTY` で slave を取得できる。別のセッションが保持している場合、引数 1 と Linux の `CAP_SYS_ADMIN` が必要になる。以降の端末シグナルは新しい SID の前景グループに届く。セッションリーダーの終了時には前景グループに SIGHUP を送り、SID と前景グループを解放する。
 
 <a id="login-label"></a>
-## ログイン中の制御端末（実装中）
+## 制御端末のラベル
 
-一つの端末をログインプログラムと利用者のシェルが順に使う場合、[PAM のセッション処理](sessiond.md#linux-login)で slave の SELinux ラベルを変更できる。端末の参照は同じまま、変更後はシェルのドメインからその端末を使えるかが検査される。
+[Supervisor](../userland/lpr_supervisor/src/terminal.c) は BIND した slave ごとに一つのラベルを持つ。初期値は `system_u:object_r:pty_t`。操作のたびに、呼出スレッドの現在のドメインからこのラベルへの `chr_file` 権限を [FileD の照会端](filed.md#policy-query)で検査する。termd の sandbox を通じて作った端末にも同じ規則を適用する。
 
-1. LPR は制御端末を指すパスや FD に対する `security.selinux` の操作を、対応する slave の端点へ送る。termd はその端点から PTY を特定し、[Supervisor](lpr-supervisor.md#selinux-context) が登録した呼出元のコンテキストを使う。
-2. ラベルの変更には元の型に対する `relabelfrom`、新しい型に対する `relabelto` と、ファイルシステムへの関連付けの許可が要る。[ストレージと端末の kobox2](kobox2-design.md#selinux) が別々に持つ SID の数値は共有しない。
-3. ログイン管理プロセスは PAM セッションを閉じるときに同じ slave の元のラベルを復元する。既に破棄された PTY の番号が再利用されても、古い端点から新しい PTY には届かない。
+| 操作 | 権限 |
+|---|---|
+| 起動時の端末接続、`/dev/tty` と `/dev/pts/0` の open | `open` |
+| 読み出し、書き込み | `read`、`write` |
+| 端末の設定、前景グループや SID の操作 | `ioctl` |
+| 状態、属性、入出力の準備状態の照会 | `getattr` |
+| 所有者・グループ・モードの変更 | `setattr` |
+
+[`security.selinux` の操作](../userland/personality/linux/src/tty_label.c)では、`/dev/tty` は現在の制御端末を、`/dev/pts/0` と FD は制御端末を引き継いだ後も同じ slave を指す。ラベルの変更には、元のラベルへの `relabelfrom`、新しいラベルへの `relabelto`、新しいラベルから `devpts_t` への `filesystem:associate` が必要になる。検査中にポリシーが変わると `EAGAIN` を返し、元のラベルを保つ。
+
+変更は既に開いた FD にも及ぶ。ログイン管理プロセスが利用者のセッションを閉じる際は、保存しておいた元のラベルを同じ手順で復元できる。対象の Supervisor が終了するとラベルも破棄される。別の PTY が同じ端末番号を使っても、そのラベルは引き継がない。
 
 [起動と操作方法](build.md#busybox-を手元の端末から操作する)

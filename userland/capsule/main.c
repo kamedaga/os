@@ -39,6 +39,16 @@ static void command(int argc, char **argv)
     }
 }
 
+static void pass_fd(const char *number)
+{
+    char *end;
+    long fd = strtol(number, &end, 10);
+    if (*end || fd < 3 || fd > INT32_MAX || plan->guest_fd || plan->op == CAP_CREATE) {
+        fail("expected one open file descriptor >= 3 for run or exec");
+    }
+    plan->guest_fd = fd;
+}
+
 static void parse(int argc, char **argv)
 {
     static const char *ops[] = {NULL, "run", "create", "exec", "list", "tree", "inspect", "stop", "destroy"};
@@ -61,6 +71,9 @@ static void parse(int argc, char **argv)
     strcpy(plan->program, "/bin/sh");
     strcpy(plan->arguments, "-i");
     if (plan->op == CAP_EXEC) {
+        if (i < argc && !strncmp(argv[i], "--fd=", 5)) {
+            pass_fd(argv[i++] + 5);
+        }
         if (i == argc) fail("missing target");
         copy_name(plan->parent, argv[i++]);
     } else {
@@ -68,6 +81,7 @@ static void parse(int argc, char **argv)
         for (; i < argc; ++i) {
             char *arg = argv[i];
             if (!strcmp(arg, "-c") && i + 1 < argc && !file) file = argv[++i];
+            else if (!strncmp(arg, "--fd=", 5)) pass_fd(arg + 5);
             else if (!strncmp(arg, "--parent=", 9)) parent = arg + 9;
             else if (!strncmp(arg, "--filed=", 8)) files = arg + 8;
             else if (!strncmp(arg, "--termd=", 8)) terminal = arg + 8;
@@ -130,10 +144,10 @@ int main(int argc, char **argv)
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         puts("capsule run [options] [/program args...]\n"
              "capsule create [options] NAME\n"
-             "capsule exec NAME [/program args...]\n"
+             "capsule exec [--fd=N] NAME [/program args...]\n"
              "capsule list | tree [-v] | inspect NAME | stop NAME | destroy NAME\n"
              "Options: -c FILE.yaml --parent=NAME --filed=direct|none --termd=direct|none\n"
-             "         --NAME=/path/to/service.elf\n"
+             "         --NAME=/path/to/service.elf --fd=N (run only)\n"
              "Use YAML for sandbox policies and service inputs.");
         return 0;
     }

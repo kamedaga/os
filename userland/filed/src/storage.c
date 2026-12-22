@@ -2,6 +2,7 @@
 #include "filed/storage.h"
 #include "filed/runtime.h"
 #include "filed/storage_owner.h"
+#include "../../../kobox2/linux-sandbox/kobox/boot/fs_exec_attributes.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdio.h>
@@ -190,7 +191,7 @@ int filed_storage_close(filed_runtime_t *rt, uint64_t handle)
 }
 
 /* キャッシュ可否はファイル名で推測せず、ハンドルを所有するVFSに問い合わせる。 */
-int filed_storage_memory_backed(filed_runtime_t *rt, uint64_t handle)
+long filed_storage_type(filed_runtime_t *rt, uint64_t handle)
 {
     uint8_t bytes[KB2_FILESYSTEM_STATFS_SIZE];
     kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_STATFS, .handle = handle};
@@ -200,7 +201,13 @@ int filed_storage_memory_backed(filed_runtime_t *rt, uint64_t handle)
         return status;
     if (response.data_length != sizeof(bytes))
         return -EPROTO;
-    return rd(bytes + KB2_FILESYSTEM_STATFS_TYPE_OFFSET, 8) == UINT64_C(0x01021994);
+    return rd(bytes + KB2_FILESYSTEM_STATFS_TYPE_OFFSET, 8);
+}
+
+int filed_storage_memory_backed(filed_runtime_t *rt, uint64_t handle)
+{
+    long type = filed_storage_type(rt, handle);
+    return type < 0 ? type : type == 0x01021994;
 }
 
 int filed_storage_executable_mapping(filed_runtime_t *rt, uint64_t handle)
@@ -405,10 +412,17 @@ int filed_storage_exec_open(filed_runtime_t *rt,
                             const char *path,
                             uint64_t *handle)
 {
+    return filed_storage_exec_at(rt, directory, path, 0, handle);
+}
+
+int filed_storage_exec_at(filed_runtime_t *rt, uint64_t directory, const char *path,
+                          unsigned flags, uint64_t *handle)
+{
     if (!path || !handle)
         return -EINVAL;
     size_t length = strlen(path) + 1;
     kb2_fs_request_t r = {.opcode = KB2_FILESYSTEM_OP_EXEC_OPEN,
+                          .flags = flags,
                           .handle = directory,
                           .path = {KB2_FILESYSTEM_REQUEST_SIZE, length}};
     kb2_fs_response_t response;
@@ -416,6 +430,32 @@ int filed_storage_exec_open(filed_runtime_t *rt,
     if (!status)
         *handle = response.handle;
     return status;
+}
+
+
+/* 実行用のハンドルに対してだけ、通常の statx より詳しい属性を要求する。 */
+int filed_storage_exec_attributes(filed_runtime_t *rt, uint64_t handle, void *out)
+{
+    size_t bytes = sizeof(struct fs_exec_attributes);
+    size_t input = sizeof(struct fs_exec_request);
+    kb2_fs_request_t request = {
+        .opcode = KB2_FILESYSTEM_OP_STATX,
+        .handle = handle,
+        .length = bytes,
+        .data = {KB2_FILESYSTEM_REQUEST_SIZE, input},
+    };
+
+    kb2_fs_response_t response;
+    int error = storage_request(rt, &request, out, input, &response, out, bytes, 1, 0, 0);
+    if (error) {
+        return error;
+    }
+
+    if (response.data_length != bytes) {
+        return -EPROTO;
+    }
+
+    return 0;
 }
 
 int filed_storage_exec_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_t *out)

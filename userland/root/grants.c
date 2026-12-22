@@ -74,7 +74,9 @@ static int prepare(unsigned id, struct capsule_spec *spec, int *registrations)
         int fd = instances[link->provider].clients[link->port];
         /* 管理端を子に渡さず、今回の起動専用の資格情報を持つ呼出端に置き換える。 */
         if (services[link->provider].ports[link->port].file_manager) {
-            spec->file_port = link->fd;
+            if (link->file_rights != FILE_ALLOW_POLICY) {
+                spec->file_port = link->fd;
+            }
             fd = file_register_with(fd, id + 1, link->file_rights, NULL);
             if (fd < 0) return fd;
             registrations[i] = fd;

@@ -24,7 +24,7 @@ def link(target, entry=None, *, filed=False):
     if filed:
         service = here.parent / "filed"
         sources += [service / "src" / name for name in (
-            "runtime.c", "storage.c", "volume.c", "storage_discovery.c", "relay.c", "subscription.c", "dispatch/identity.c", "dispatch/exchange.c",
+            "runtime.c", "storage.c", "volume.c", "storage_discovery.c", "relay.c", "policy.c", "subscription.c", "dispatch/identity.c", "dispatch/exchange.c",
             "snapshot_cache.c", "dispatch/snapshot.c", "dispatch/lane.c", "dispatch/shared.c")]
         native.link(service / "src/main.c", target, sources,
                     includes=[*includes, service / "include", here.parent / "storage/include"],

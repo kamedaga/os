@@ -1,4 +1,5 @@
 #pragma once
+#include "../../filed/include/filed/credentials.h"
 #include <stdint.h>
 #include "../../../kobox2/linux-sandbox/kobox/boot/fs_layout.h"
 
@@ -16,6 +17,9 @@ struct cap_image {
 };
 struct cap_plan {
     uint32_t op, files, terminal, ptys, verbose;
+    /* CLI が指定するのは Linux の FD 番号。委譲票は LPR が用意する。 */
+    uint32_t guest_fd;
+    struct file_ticket ticket;
     uint32_t program_offset, program_size, loader_size;
     uint64_t pages, bytes;
     char name[CAP_NAME], parent[CAP_NAME], program[256], arguments[1024];

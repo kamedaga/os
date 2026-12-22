@@ -126,6 +126,8 @@ loader = "filed.files"
 uses = [{ from = "filed.files", fd = 5, rights = ["CALL"] }]
 ```
 
-作成したセッションに同じ利用端を渡す管理サービスは、`uses` に `rights = ["CALL", "TRANSFER"]` を指定する。[配線例](../userland/personality/linux/native/tests/boot.toml) の manager は root が登録した利用端を sessiond へ送り、Supervisor が PID 1 へ CALL だけを渡す。FileD の管理端は root が保持する。
+[Linux の起動構成](../userland/personality/linux/tests/integration/interactive.toml) では、root は sessiond に FileD の接続を二つ渡す。FD 9 は `IDENTITY` を持ち、Supervisor がスレッドの資格情報を登録して利用端を発行する。FD 12 は [SELinux の照会専用端](filed.md#policy-query)で、`file_rights = ["POLICY"]` を指定する。どちらも `rights = ["CALL", "TRANSFER"]` を使う。root は `POLICY` の接続を libc の既定の FileD 端に設定しない。
+
+[管理プログラムから Linux を起動する構成](../userland/personality/linux/tests/integration/boot.toml) では、manager が `IDENTITY` を持つ発行端を起動時に指定する。照会専用端は root が sessiond に直接渡す。FileD の管理端は root が保持する。
 
 [FileD の登録・ファイル操作と写像](filed.md) ・ [サービス間 IPC](userland-service-abi.md)
