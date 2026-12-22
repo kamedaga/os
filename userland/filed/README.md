@@ -22,3 +22,6 @@ KOBOX_STORAGE_PACKAGE=/path/to/package python3 userland/kobox2_adapter/tests/lau
 dup、私有・共有写像、40 ファイルの同時利用を検査する。
 [receiver.c](../storage_boot/tests/receiver.c) は FileD への受付端を持たず、
 別 Task から受け取った複製を元の FD が閉じられた後で読み取る。
+
+[native.c](../storage_boot/tests/native.c) は FD 9 の自動接続、pthread と TLS、相対 openat、
+共有写像の書き戻し、名前変更と列挙、stdio、時計、乱数を実機と同じストレージ経路で検査する。

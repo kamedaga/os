@@ -1,4 +1,5 @@
 #include "entry_internal.h"
+#include "parallel.h"
 
 enum { OBJ_NONE = 0, OBJ_ANY = 254, OBJ_STREAM = 255, PACHA_R_NONE = 0,
        PACHA_SIZE_none = 0, PACHA_SIZE_bytes = 1 };
@@ -141,6 +142,39 @@ static int prepare(struct sys_context *c, const struct sys_spec *s, bool words)
     return user_pin(sys_space(c), r->r8, bytes, true, &c->output);
 }
 
+static int system_usage(struct sys_context *c)
+{
+    struct scheduler *s = c->runtime->scheduler;
+    uint64_t index = c->in.value.value;
+    if (index >= s->count)
+        return INVALID;
+    /* 割当ロックまたは編集権の下で読む。回復に必要な予約分は含めない。 */
+    uint64_t pages = 0;
+    for (struct buddy *b = sys_ram(c); b; b = b->next)
+        pages += b->available[0];
+
+    /* 他 CPU の区間を閉じると量子や課金を変えてしまう。キューの排他中に
+     * 未精算分をコピーにだけ足す。相手が入口の時刻を追い越した場合は
+     * 相手が精算済みの値を使い、差のアンダーフローを防ぐ。 */
+    struct cpu *cpu = &s->cpus[index];
+    struct lock_guard lock;
+    guard_take(&lock, &cpu->queue_lock, LOCK_CPU, cpu->id);
+    struct pacha_system_usage u = {cpu->user_ns, cpu->kernel_ns, cpu->idle_ns, cpu->irq_ns, pages};
+    uint64_t start = cpu->irq_depth ? cpu->irq_start : cpu->since;
+    uint64_t delta = c->now > start ? c->now - start : 0;
+    if (cpu->irq_depth)
+        u.irq_ns += delta;
+    else if (!cpu->current || cpu->current->state != RUNNING)
+        u.idle_ns += delta;
+    else if (cpu->in_user)
+        u.user_ns += delta;
+    else
+        u.kernel_ns += delta;
+    guard_drop(&lock);
+    c->out.system_usage = u;
+    return OK;
+}
+
 static int64_t invoke(struct sys_context *c)
 {
     switch (c->regs.rax) {
@@ -156,6 +190,8 @@ static int64_t invoke(struct sys_context *c)
     case PACHA_SYS_MEMORY: case PACHA_SYS_PAGER:
         return sys_vm(c);
     case PACHA_SYS_SYSTEM:
+        if (c->regs.rdi == PACHA_SYSTEM_USAGE)
+            return system_usage(c);
         if (c->regs.rdi == PACHA_SYSTEM_INFO) {
             c->out.system_info = (struct pacha_system_info){
                 c->runtime->scheduler->count, buddy_pages(sys_ram(c)), PAGE_SIZE };

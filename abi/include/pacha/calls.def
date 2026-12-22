@@ -15,7 +15,7 @@ PACHA_OP(FD, CLOSE, 6, ANY, NONE, none, none)
 
 PACHA_GROUP(IO, 3)
 PACHA_OP(IO, PIPE, 1, NONE, NONE, pair_create, pair)
-PACHA_OP(IO, EVENT, 2, NONE, NONE, alloc, none)
+PACHA_OP(IO, EVENT, 2, NONE, NONE, event_create, none)
 PACHA_OP(IO, READ, 3, STREAM, READ, list, none)
 PACHA_OP(IO, WRITE, 4, STREAM, WRITE, list, none)
 
@@ -125,3 +125,4 @@ PACHA_OP(SYSTEM, RANDOM, 2, NONE, NONE, value, bytes)
 PACHA_OP(SYSTEM, LOG_WRITE, 3, LOG, WRITE, range, none)
 PACHA_OP(SYSTEM, LOG_READ, 4, LOG, READ, log_read, bytes)
 PACHA_OP(SYSTEM, SHUTDOWN, 5, POWER, CONTROL, value, none)
+PACHA_OP(SYSTEM, USAGE, 6, NONE, NONE, value, system_usage)

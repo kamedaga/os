@@ -29,7 +29,7 @@ static inline _Noreturn void stop(int code)
 }
 
 int load_static_at(int self, int task, int factory, const char *name, const unsigned char *data,
-                   uint64_t length, uint64_t bias, struct pacha_context *context);
+                   uint64_t length, uint64_t bias, unsigned file_port, struct pacha_context *context);
 int load_readonly(int self, int task, int factory, uint64_t address, const void *data, uint64_t size);
 int load_static(int self, int task, const char *name, const unsigned char *data, uint64_t length, struct pacha_context *context);
 

@@ -30,7 +30,7 @@ static void stop(unsigned id, bool timeout)
     s->state = STOPPING;
     s->retry_after_stop = timeout;
     /* 全利用者が端点を閉じると、所有者は最後の書戻しとアンマウントを行う。 */
-    if (services[id].storage && !timeout && s->ready < 0) {
+    if (services[id].storage && !timeout && s->service.ready < 0) {
         for (unsigned i = 0; i < services[id].port_count; ++i) {
             int rc = pacha_sys_fd_close(s->clients[i]);
             if (rc) fatal("storage.close", rc);
@@ -38,10 +38,10 @@ static void stop(unsigned id, bool timeout)
         }
         return;
     }
-    int error = capsule_terminate(&s->child, timeout ? PACHA_TIMEOUT : PACHA_CANCELLED);
+    int error = capsule_task_terminate(&s->service.child, timeout ? PACHA_TIMEOUT : PACHA_CANCELLED);
     if (error) {
         struct pacha_task_info info;
-        if (capsule_inspect(&s->child, &info) || info.state < PACHA_EXITING)
+        if (capsule_task_inspect(&s->service.child, &info) || info.state < PACHA_EXITING)
             fatal("task.terminate", error);
     }
 }
@@ -61,9 +61,9 @@ static void reap(void)
 {
     for (unsigned i = 0; i < service_count; ++i) {
         struct instance *s = &instances[i];
-        if (s->child.task < 0) continue;
+        if (s->service.child.task < 0) continue;
         struct pacha_task_info info;
-        int error = capsule_inspect(&s->child, &info);
+        int error = capsule_task_inspect(&s->service.child, &info);
         if (error) fatal("task.inspect", error);
         if (info.state != PACHA_FINISHED) continue;
         if (s->state != STOPPING) {
@@ -84,42 +84,40 @@ static void reap(void)
 static void check_ready(unsigned id)
 {
     struct instance *s = &instances[id];
-    uint64_t count;
-    struct pacha_range data = {(uintptr_t)&count, sizeof count};
-    int64_t n = pacha_sys_io_read(s->ready, (struct pacha_list){(uintptr_t)&data, 1});
-    if (n == PACHA_AGAIN) {
+    int rc = capsule_service_ready(&s->service);
+    if (rc == PACHA_AGAIN) {
         if (now() >= s->deadline) stop(id, true);
         return;
     }
-    if (n != sizeof count || count != 1) {
+    if (rc == PACHA_CLOSED) return;
+    if (rc) {
         fprintf(stderr, "root: %s invalid ready event\n", services[id].name);
         stop(id, true);
         return;
     }
-    /* 終了と通知が同時なら、終了済みのサービスに利用者を接続しない。 */
-    struct pacha_task_info info;
-    int error = capsule_inspect(&s->child, &info);
-    if (error) fatal("task.inspect", error);
-    if (info.state != PACHA_LIVE) return;
-    error = pacha_sys_fd_close(s->ready);
-    if (error) fatal("ready.close", error);
-    s->ready = PACHA_NO_FD;
     s->state = READY;
     fprintf(stderr, "root: %s ready\n", services[id].name);
 }
 
+static int events;
+
 static bool start_one(unsigned cpus, uint64_t *deadline)
 {
-    unsigned ready = 0;
+    unsigned ready = 0, pending = 0;
+    uint32_t dependencies[MAX_SERVICES];
     for (unsigned i = 0; i < service_count; ++i) {
+        dependencies[i] = services[i].connected | services[i].after;
         if (instances[i].state == READY) ready |= 1u << i;
-        /* 古い接続を持つ利用者が消える前に代替を作らない。 */
-        if (instances[i].state == STARTING || instances[i].state == STOPPING) return false;
+        if (instances[i].state == PENDING) pending |= 1u << i;
+        /* 古い接続が残っている間は再起動を保留する。 */
+        if (instances[i].state == STOPPING) return false;
     }
-    for (unsigned i = 0; i < service_count; ++i) {
+    unsigned runnable = capsule_runnable(pending, ready, dependencies);
+    while (runnable) {
+        unsigned i = __builtin_ctz(runnable);
+        runnable &= runnable - 1;
         const struct definition *d = &services[i];
         struct instance *s = &instances[i];
-        if (s->state != PENDING || ((d->connected | d->after) & ~ready)) continue;
         if (s->deadline > now()) {
             if (s->deadline < *deadline) *deadline = s->deadline;
             continue;
@@ -127,6 +125,8 @@ static bool start_one(unsigned cpus, uint64_t *deadline)
         int error = launch(i, cpus);
         if (error) failure(i, "launch error", error);
         else {
+            error = capsule_service_watch(events, &s->service, i * 2, i * 2 + 1);
+            if (error) fatal("service.watch", error);
             s->state = STARTING;
             s->deadline = now() + d->timeout_ms * MS;
             fprintf(stderr, "root: %s starting\n", d->name);
@@ -138,22 +138,15 @@ static bool start_one(unsigned cpus, uint64_t *deadline)
 
 static bool wait_changes(uint64_t deadline)
 {
-    _Alignas(8) struct pacha_watch watches[PACHA_BATCH];
-    unsigned count = 0;
+    bool active = false;
     for (unsigned i = 0; i < service_count; ++i) {
         struct instance *s = &instances[i];
-        if (s->child.task >= 0)
-            watches[count++] = (struct pacha_watch){s->child.task, PACHA_EXITED};
-        if (s->state == STARTING) {
-            watches[count++] = (struct pacha_watch){s->ready, PACHA_READABLE};
-            if (s->deadline < deadline) deadline = s->deadline;
-        }
+        if (s->service.child.task >= 0) active = true;
+        if (s->state == STARTING && s->deadline < deadline) deadline = s->deadline;
     }
-    /* 再起動待ちだけの場合は監視するFDがない。 */
-    if (!count && deadline == PACHA_FOREVER) return false;
-    struct pacha_once wait = {{(uintptr_t)watches, count}, deadline};
-    int64_t result = count ? pacha_sys_wait_once(wait)
-                           : pacha_sys_wait_sleep((struct pacha_value){deadline});
+    if (!active && deadline == PACHA_FOREVER) return false;
+    struct pacha_event batch[PACHA_BATCH];
+    int result = pacha_sys_wait_next(events, (struct pacha_value){deadline}, batch, PACHA_BATCH);
     if (result < 0 && result != PACHA_TIMEOUT && result != PACHA_AGAIN)
         fatal("wait", result);
     return true;
@@ -161,6 +154,8 @@ static bool wait_changes(uint64_t deadline)
 
 void supervise(unsigned cpus)
 {
+    events = pacha_sys_wait_bind((struct pacha_create){-1, 0, PACHA_R_CONTROL | PACHA_R_WAIT});
+    if (events < 0) fatal("service.bind", events);
     uint64_t end = shutdown_ms ? now() + shutdown_ms * MS : PACHA_FOREVER;
     bool shutting_down = false, announced = false;
     for (;;) {
@@ -190,6 +185,7 @@ void supervise(unsigned cpus)
                 int error = pacha_sys_fd_close(PACHA_READY_FD);
                 if (error) fatal("ready.close", error);
             }
+            pacha_sys_fd_close(events);
             return;
         }
     }

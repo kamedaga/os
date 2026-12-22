@@ -41,8 +41,17 @@ PACHAOS_MUSL_LIBC_DIR="$out/libc" PACHAOS_MUSL_APP_SOURCE="$PWD/example.c" \
 mallocng は匿名 mmap と mprotect で管理領域とヒープを確保する。
 共有匿名写像では作成した Memory の FD を map の成否にかかわらず閉じる。
 
-この構成は filed、rootfs、libipc を必要としない。ファイル操作、pthread による
-スレッド生成、動的リンクは未移植。未対応の syscall は原則 ENOSYS を返す。
+## ファイルとスレッド
+
+FileD がない Task でも標準入出力、ヒープ、匿名写像、時計、乱数を利用できる。
+[起動時の端点委譲](../../pacha_docs/filed.md) を受けたプログラムは、FD 番号をコードに書かずにファイルを開ける。
+
+- [files.c](syscall/files.c) は端点 FD と操作中の参照を管理する。close で新規操作を止め、最後の参照が窓と端点を解放する。
+- [file_queue.c](syscall/file_queue.c) は kobox2 の専用キューを Task 内で共有する。
+- [file_map.c](syscall/file_map.c) は私有写像に Snapshot と COW を使い、共有写像の同期先を保持する。MS_SYNC はファイル全体を同期し、MS_ASYNC は完了を待たない。MS_INVALIDATE は EOPNOTSUPP を返す。
+- [threads.c](syscall/threads.c) は musl が用意したスタックと TLS からネイティブ Thread を開始する。pthread_create を使うサービスには起動構成で `self = ["SPAWN"]` を指定する。通常の mutex と条件変数の待機はカーネルの futex に接続する。
+
+[ネイティブアプリの例](../../userland/storage_boot/tests/native.c) と [起動試験](../../userland/filed/README.md) を参照。静的 ELF が対象で、未対応のシステムコールには原則 ENOSYS を返す。
 
 ## 旧ランタイムの資料
 

@@ -60,7 +60,7 @@ static void malformed(void)
         }
         assert(!sys_spec(group, 0) && !sys_spec(group, op));
     }
-    assert(count == 98 && !sys_spec(UINT64_MAX, 1) && !sys_spec(1, UINT64_MAX));
+    assert(count == 99 && !sys_spec(UINT64_MAX, 1) && !sys_spec(1, UINT64_MAX));
     struct pacha_regs r = {PACHA_SYS_FD, PACHA_FD_INSPECT, UINT64_C(1) << 32, 0, 0, OUT, 16};
     assert(pacha_syscall(&first, &r) == INVALID);
     r.rsi = 0;
@@ -135,6 +135,13 @@ static void platform_boundary(void)
     struct pacha_system_info info;
     assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_INFO, -1, NULL, 0, &info, sizeof info) == OK);
     assert(info.cpus == 2 && info.page_bytes == P && info.pages == ram.count);
+    struct pacha_system_usage usage;
+    uint64_t cpu = 1;
+    assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_USAGE, -1, &cpu, 8, &usage, sizeof usage) == OK);
+    assert(usage.free_pages == ram.available[0] && usage.kernel_ns == first.now);
+    assert(!usage.user_ns && !usage.idle_ns && !usage.irq_ns);
+    cpu = UINT64_MAX;
+    assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_USAGE, -1, &cpu, 8, &usage, sizeof usage) == INVALID);
     uint64_t clock = PACHA_TASK_CLOCK;
     struct pacha_time time;
     assert(run(&first, PACHA_SYS_TIME, PACHA_TIME_READ, -1, &clock, 8, &time, sizeof time) == OK);
@@ -149,7 +156,12 @@ static void resources(void)
     struct pacha_budget_info info;
     assert(run(&first, PACHA_SYS_FACTORY, PACHA_FACTORY_QUERY, f, NULL, 0, &info, sizeof info) == OK);
     assert(info.limit.bytes == 32768 && !info.used.bytes);
-    struct pacha_alloc event = {{f, 0, R_READ | R_WAIT | R_INSPECT | R_DUP}, 17};
+    struct pacha_event_create event = {
+        .create = {f, 0, R_READ | R_WAIT | R_INSPECT | R_DUP}, .initial = 17,
+    };
+    event.reserved = 1;
+    assert(run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &event, sizeof event, NULL, 0) == INVALID);
+    event.reserved = 0;
     int e = run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &event, sizeof event, NULL, 0);
     assert(e == 3);
     struct pacha_dup dup = {6, 0, R_WRITE};
@@ -261,7 +273,7 @@ static void endpoint_watches(void)
 
 static void stream_watches(void)
 {
-    struct pacha_alloc a = {{-1, 0, R_WRITE | R_READ | R_WAIT}, 0};
+    struct pacha_event_create a = {.create = {-1, 0, R_WRITE | R_READ | R_WAIT}};
     int fd = run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &a, sizeof a, NULL, 0);
     int other = run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &a, sizeof a, NULL, 0);
     assert(fd == 2 && other == 3);
@@ -320,19 +332,77 @@ static int64_t next_batch(struct sys_context *c, int set, uint64_t deadline, str
 
 static int new_event(unsigned initial)
 {
-    struct pacha_alloc a = {{-1, 0, R_WRITE | R_READ | R_WAIT | R_DUP}, initial};
+    struct pacha_event_create a = {
+        .create = {-1, 0, R_WRITE | R_READ | R_WAIT | R_DUP}, .initial = initial,
+    };
     int fd = run(&first, PACHA_SYS_IO, PACHA_IO_EVENT, -1, &a, sizeof a, NULL, 0);
     assert(fd >= 0);
     return fd;
 }
 
-static void toggle_event(int fd, bool write)
+static void transfer_word(int fd, bool write)
 {
     struct io_port *port = (struct io_port *)caller.files.slots[fd].cap.object;
     uint64_t value = 1;
     struct io_vec vec = {(unsigned char *)&value, sizeof value};
     size_t bytes;
     assert(io_transfer(port, write, &vec, 1, &bytes) == OK && bytes == sizeof value);
+}
+
+static int64_t check_once(int fd, unsigned conditions)
+{
+    struct pacha_watch watch = {fd, conditions};
+    put(EXTRA, &watch, sizeof watch);
+    struct pacha_once once = {{EXTRA, 1}, 0};
+    return run(&first, PACHA_SYS_WAIT, PACHA_WAIT_ONCE, -1, &once, sizeof once, NULL, 0);
+}
+
+static void peer_closure(void)
+{
+    struct pacha_event events[PACHA_BATCH];
+    struct pacha_pair pair;
+    int set = new_set();
+    struct pacha_pair_create pipe = {{{-1, 0, R_READ | R_WAIT}, 8}, R_WRITE | R_WAIT};
+    assert(run(&first, PACHA_SYS_IO, PACHA_IO_PIPE, -1, &pipe, sizeof pipe, &pair, sizeof pair) == OK);
+    struct pacha_watch_control ctl = {
+        PACHA_WATCH_ADD, pair.first, PACHA_READABLE | PACHA_PEER_CLOSED, 0, 71
+    };
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, set, &ctl, sizeof ctl, NULL, 0) == OK);
+    assert(check_once(pair.first, PACHA_PEER_CLOSED) == AGAIN);
+    transfer_word(pair.second, true);
+    close_fd(pair.second);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].cookie == 71);
+    assert(events[0].events == (PACHA_READABLE | PACHA_PEER_CLOSED));
+    transfer_word(pair.first, false);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].events == PACHA_PEER_CLOSED);
+    assert(check_once(pair.first, PACHA_READABLE) == AGAIN);
+    assert(check_once(pair.first, PACHA_PEER_CLOSED) == 1);
+    close_fd(pair.first);
+
+    assert(run(&first, PACHA_SYS_IO, PACHA_IO_PIPE, -1, &pipe, sizeof pipe, &pair, sizeof pair) == OK);
+    close_fd(pair.first);
+    assert(check_once(pair.second, PACHA_WRITABLE) == AGAIN);
+    assert(check_once(pair.second, PACHA_PEER_CLOSED) == 1);
+    close_fd(pair.second);
+
+    struct pacha_pair_create ipc = {{{-1, 0, R_WAIT | R_RECV}, 1}, R_SEND};
+    assert(run(&first, PACHA_SYS_IPC, PACHA_IPC_PAIR, -1, &ipc, sizeof ipc, &pair, sizeof pair) == OK);
+    ctl.fd = pair.first;
+    ctl.conditions |= PACHA_WRITABLE;
+    ctl.flags = PACHA_EDGE;
+    assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, set, &ctl, sizeof ctl, NULL, 0) == OK);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].events == PACHA_WRITABLE);
+    close_fd(pair.second);
+    assert(next_batch(&first, set, 0, events) == 1 && events[0].events == PACHA_PEER_CLOSED);
+    assert(next_batch(&first, set, 0, events) == AGAIN);
+    assert(check_once(pair.first, PACHA_READABLE | PACHA_WRITABLE) == AGAIN);
+    assert(check_once(pair.first, PACHA_PEER_CLOSED) == 1);
+    close_fd(pair.first);
+    int event = new_event(0);
+    assert(check_once(event, PACHA_PEER_CLOSED) == INVALID);
+    close_fd(event);
+    close_fd(set);
+    assert(!runtime.live);
 }
 
 static void watch_batches(void)
@@ -351,15 +421,15 @@ static void watch_batches(void)
         for (int i = 0; i < n; ++i)
             assert(events[i].cookie == start + i && events[i].events == PACHA_READABLE);
     }
-    toggle_event(fds[0], true);
+    transfer_word(fds[0], true);
     assert(next_batch(&first, set, 0, events) == AGAIN);
-    toggle_event(fds[0], false);
-    toggle_event(fds[0], true);
+    transfer_word(fds[0], false);
+    transfer_word(fds[0], true);
     assert(next_batch(&first, set, 0, events) == 1);
     assert(change_watch(set, PACHA_WATCH_MOD, fds[0], PACHA_ONESHOT, 99) == OK);
     assert(next_batch(&first, set, 0, events) == 1 && events[0].cookie == 99);
-    toggle_event(fds[0], false);
-    toggle_event(fds[0], true);
+    transfer_word(fds[0], false);
+    transfer_word(fds[0], true);
     assert(next_batch(&first, set, 0, events) == AGAIN);
     assert(change_watch(set, PACHA_WATCH_MOD, fds[0], 0, 100) == OK);
     for (unsigned i = 0; i < 2; ++i)
@@ -397,26 +467,26 @@ static void shared_waits(void)
     /* 同一の購読では先頭だけが起床する。待機取消は既に確定した通知に触れない。 */
     assert(next_batch(&first, a, 500, events) == SYS_PENDING);
     assert(next_batch(&second, a, 500, events) == SYS_PENDING);
-    toggle_event(fd, true);
+    transfer_word(fd, true);
     assert(first.thread->wait.state == DONE && second.thread->wait.state == ARMED);
     assert(sys_resume(&first) == 1);
     assert(run(&first, PACHA_SYS_WAIT, PACHA_WAIT_CANCEL, a, NULL, 0, NULL, 0) == OK);
     assert(sys_resume(&second) == CANCELLED);
     assert(next_batch(&first, b, 0, events) == AGAIN);
-    toggle_event(fd, false);
-    toggle_event(fd, true);
+    transfer_word(fd, false);
+    transfer_word(fd, true);
     assert(next_batch(&first, a, 0, events) == AGAIN);
     assert(next_batch(&first, b, 0, events) == 1 && events[0].cookie == 2);
     /* 選択された登録が消えても、残った登録が現在のレベルを引き継ぐ。 */
     assert(change_watch(b, PACHA_WATCH_DEL, fd, 0, 0) == OK);
     assert(next_batch(&first, a, 0, events) == 1);
-    toggle_event(fd, false);
+    transfer_word(fd, false);
     int normal = new_set();
     assert(change_watch(normal, PACHA_WATCH_ADD, fd, 0, 3) == OK);
     assert(change_watch(b, PACHA_WATCH_ADD, fd, PACHA_EXCLUSIVE, 2) == OK);
     /* 通常通知は排他選択の影響を受けない。待機中の購読を優先する。 */
     assert(next_batch(&second, b, 500, events) == SYS_PENDING);
-    toggle_event(fd, true);
+    transfer_word(fd, true);
     assert(sys_resume(&second) == 1);
     assert(next_batch(&first, normal, 0, events) == 1 && events[0].cookie == 3);
     assert(next_batch(&first, a, 0, events) == AGAIN);
@@ -446,7 +516,7 @@ static void *publish_events(void *arg)
     int fd = *(int *)arg;
     for (unsigned i = 0; i < WATCH_ROUNDS; ++i) {
         sync_watch();
-        toggle_event(fd, true);
+        transfer_word(fd, true);
         sync_watch();
     }
     return NULL;
@@ -473,7 +543,7 @@ static void watch_races(void)
         assert(result == 1);
         assert(user_read(&space, OUT, &event, sizeof event) == OK);
         assert(event.cookie == 123 && event.events == PACHA_READABLE);
-        toggle_event(fd, false);
+        transfer_word(fd, false);
     }
     assert(!pthread_join(worker, NULL));
     assert(!pthread_barrier_destroy(&watch_barrier));
@@ -635,6 +705,13 @@ static void execution(void)
     assert(sched_saved(remote, token) == OK);
     assert(sched_dispatch(remote, first.now - 5) == OK && remote->current == worker);
     remote->in_user = true;
+    uint64_t index = remote->id;
+    struct pacha_system_usage snapshot;
+    uint64_t previous = remote->user_ns;
+    assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_USAGE, -1, &index, sizeof index,
+               &snapshot, sizeof snapshot) == OK);
+    assert(snapshot.user_ns == previous + 5 && remote->user_ns == previous);
+    assert(!worker->user_ns && remote->since == first.now - 5);
     sched.weight = 512;
     assert(run(&first, PACHA_SYS_THREAD, PACHA_THREAD_SCHED_SET, thread, &sched, sizeof sched,
                NULL, 0) == OK);
@@ -772,6 +849,7 @@ void test_syscall(void)
     channels();
     endpoint_watches();
     stream_watches();
+    peer_closure();
     watch_batches();
     shared_waits();
     watch_races();
@@ -791,6 +869,21 @@ void test_syscall(void)
     uint64_t deadline = 1000, save;
     assert(run(&second, PACHA_SYS_WAIT, PACHA_WAIT_SLEEP, -1, &deadline, 8, NULL, 0) == SYS_PENDING);
     assert(sched_save(&cpus[1], PARK, 180, true, &save) == OK && sched_saved(&cpus[1], save) == OK);
+    /* 休止中に割り込みがネストしても、進行中の区間は一度だけ数える。 */
+    struct pacha_system_usage usage;
+    uint64_t remote = 1, idle = cpus[1].idle_ns, irq = cpus[1].irq_ns;
+    first.now = 190;
+    assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_USAGE, -1, &remote, sizeof remote,
+               &usage, sizeof usage) == OK);
+    assert(usage.idle_ns == idle + 10 && cpus[1].idle_ns == idle);
+    assert(sched_irq_enter(&cpus[1], 190, true) == OK);
+    assert(sched_irq_enter(&cpus[1], 192, true) == OK);
+    first.now = 195;
+    assert(run(&first, PACHA_SYS_SYSTEM, PACHA_SYSTEM_USAGE, -1, &remote, sizeof remote,
+               &usage, sizeof usage) == OK);
+    assert(usage.idle_ns == idle + 10 && usage.irq_ns == irq + 5);
+    assert(sched_irq_leave(&cpus[1], 196) == OK && sched_irq_leave(&cpus[1], 200) == OK);
+    assert(cpus[1].irq_ns == irq + 10);
     assert(thread_exit(&th[1], 0) == OK && th[1].state == DEAD && th[1].object.refs == 2);
     assert(sys_resume(&second) == SYS_EXITED && th[1].object.refs == 1);
     release_thread(&th[1]);

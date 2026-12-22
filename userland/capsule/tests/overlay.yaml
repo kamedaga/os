@@ -1,0 +1,8 @@
+name: overlay
+services:
+  filed:
+    mode: sandbox
+    policy:
+      root: {bind: /, read_only: true}
+      mounts:
+        /scratch: {overlay: /scratch, size: 8MiB}

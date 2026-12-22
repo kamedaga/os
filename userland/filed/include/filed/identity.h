@@ -26,6 +26,7 @@ struct filed_client {
     uint64_t id, credential_generation, subject_generation;
     pacha_fd_t fd;
     uint32_t rights;
+    unsigned creation_mask;
     int32_t pid;
     int retiring, revoked, releasing;
     size_t open_files;

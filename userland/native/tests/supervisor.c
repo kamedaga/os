@@ -15,7 +15,7 @@ static int run(void)
         .name = "echo", .elf = service, .size = (uintptr_t)service_end - (uintptr_t)service,
         .cpu = system.cpus - 1,
     };
-    struct capsule child = CAPSULE_INIT;
+    struct capsule_task child = CAPSULE_TASK_INIT;
     struct pacha_pair pair;
     uint64_t client = PACHA_R_CALL | PACHA_R_SEND | PACHA_R_WAIT | PACHA_R_TRANSFER | PACHA_R_INSPECT;
     uint64_t server = PACHA_R_RECV | PACHA_R_SEND;
@@ -25,7 +25,7 @@ static int run(void)
     CHECK(capsule_grant(&spec, pair.second, 4, server) == PACHA_BUSY);
     struct capsule_spec broken = spec;
     broken.size = 1;
-    int error = capsule_spawn(&broken, &child);
+    int error = capsule_task_spawn(&broken, &child);
     if (error == PACHA_DENIED) {
         puts("Spawn denied");
         CHECK(pacha_sys_fd_close(pair.first) == 0 && pacha_sys_fd_close(pair.second) == 0);
@@ -38,18 +38,18 @@ static int run(void)
     oversized[sizeof oversized - 1] = 0;
     broken = spec;
     broken.name = oversized;
-    CHECK(capsule_spawn(&broken, &child) == PACHA_LIMIT);
+    CHECK(capsule_task_spawn(&broken, &child) == PACHA_LIMIT);
     broken = spec;
     broken.files[0].rights |= PACHA_R_CALL;
-    CHECK(capsule_spawn(&broken, &child) == PACHA_DENIED);
-    CHECK(capsule_spawn(&spec, &child) == 0);
-    CHECK(capsule_spawn(&spec, &child) == PACHA_BUSY);
+    CHECK(capsule_task_spawn(&broken, &child) == PACHA_DENIED);
+    CHECK(capsule_task_spawn(&spec, &child) == 0);
+    CHECK(capsule_task_spawn(&spec, &child) == PACHA_BUSY);
     int result = 0;
-    CHECK(capsule_wait(&child, 0, &result) == PACHA_AGAIN);
-    CHECK(capsule_terminate(&child, 41) == 0);
-    CHECK(capsule_wait(&child, PACHA_FOREVER, &result) == 0 && result == 41);
-    CHECK(capsule_close(&child) == 0);
-    CHECK(capsule_spawn(&spec, &child) == 0);
+    CHECK(capsule_task_wait(&child, 0, &result) == PACHA_AGAIN);
+    CHECK(capsule_task_terminate(&child, 41) == 0);
+    CHECK(capsule_task_wait(&child, PACHA_FOREVER, &result) == 0 && result == 41);
+    CHECK(capsule_task_close(&child) == 0);
+    CHECK(capsule_task_spawn(&spec, &child) == 0);
     CHECK(pacha_sys_fd_close(pair.second) == 0);
     puts("Service started");
     fflush(stdout);
@@ -63,7 +63,7 @@ static int run(void)
     error = ipc_call(pair.first, &request, limit, &box);
     if (error) {
         struct pacha_task_info status = {0};
-        capsule_inspect(&child, &status);
+        capsule_task_inspect(&child, &status);
         fprintf(stderr, "Call failed: %d, child state %u result %d\n", error, status.state, status.result);
         return 1;
     }
@@ -87,8 +87,8 @@ static int run(void)
     CHECK(ipc_call(pair.first, &request, limit, &box) == PACHA_CLOSED);
     CHECK(box.delivery.flags == PACHA_DELIVERED);
     ipc_release(&box);
-    CHECK(capsule_wait(&child, PACHA_FOREVER, &result) == 0 && result == 73);
-    CHECK(capsule_close(&child) == 0);
+    CHECK(capsule_task_wait(&child, PACHA_FOREVER, &result) == 0 && result == 73);
+    CHECK(capsule_task_close(&child) == 0);
     CHECK(pacha_sys_fd_close(pair.first) == 0);
     puts("IPC and capability transfer passed");
     return 0;

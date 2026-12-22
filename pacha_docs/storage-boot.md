@@ -4,10 +4,10 @@
 
 ## rootfs から root を起動する
 
-1. [storage_boot](../userland/storage_boot/src/main.c) は [kobox2 の共通処理](kobox2-design.md) でボリュームを開く。ここでは root の読み出しに必要な管理キューを使う。
+1. [storage_boot](../userland/storage_boot/src/main.c) は [kobox2 の共通処理](kobox2-design.md) でボリュームを開く。[モジュール選択](../userland/kobox2_owner/storage_modules.c) では rootfs の種類とデバイスに必要な依存先をたどり、元のロード順と各成果物のダイジェストを保つ。
 2. [reader.c](../userland/storage_boot/src/reader.c) が `/sbin/root.elf` を開き、転送領域に収まる単位で読み取る。短い読み取りでは実際に受け取った分だけ進む。終端より前に進捗がなくなればエラーとする。
-3. ELF をメモリに保持したまま起動用のストレージを停止する。読み出しに失敗した場合も停止処理を実行する。停止を確認できなければ root を起動しない。
-4. [handoff.c](../userland/storage_boot/src/handoff.c) が ELF を準備して root を生成する。ロード用バッファと引き渡した装置・モジュールの参照を解放し、準備通知と root の終了を監視する。
+3. 起動用のハンドルを閉じ、クライアントの登録を解除する。各要求の[単発キュー](../userland/kobox2_owner/boot_exchange.c)は解放確認まで待つ。読取りや解除に失敗したら sandbox を停止し、root は起動しない。
+4. [handoff.c](../userland/storage_boot/src/handoff.c) が ELF を準備して root を生成する。root は最初の FileD にマウントを引き継ぐ。storage_boot は root の生存中には管理端を使わず、root 終了時に sandbox が残っていれば停止する。
 
 ## 引き渡す権限
 
@@ -20,7 +20,8 @@
 | 4 | 準備通知用 Event の書き込み端 |
 | 5・6 | BootFS とストレージの Device。root が [FileD](filed.md) に渡す |
 | 7・8 | Root Job と Root Factory。root が [sessiond](sessiond.md) の管理範囲を作る |
+| 9・10 | マウント済み sandbox の Task と管理端。root が初回のストレージ所有者にだけ渡す |
 
 ## 起動障害を調べる
 
-`[storage_boot] loaded /sbin/root.elf` は初回の読み出しと停止に成功した時点を示す。その後の `root: filed ready` は FileD が常用のストレージを準備した時点、`[storage_boot] root ready` は root が起動構成全体の準備完了を通知した時点を示す。FileD の準備後に止まる場合は [root の依存関係と期限](root-service.md) を確認する。
+`[storage_boot] loaded /sbin/root.elf` はELF の読み出しと起動用クライアントの登録解除に成功した時点を示す。その後の `root: filed ready` は FileD が常用のストレージを準備した時点、`[storage_boot] root ready` は root が起動構成全体の準備完了を通知した時点を示す。FileD の準備後に止まる場合は [root の依存関係と期限](root-service.md) を確認する。

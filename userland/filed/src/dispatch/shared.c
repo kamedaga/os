@@ -27,6 +27,8 @@ int filed_shared(filed_runtime_t *rt,
         return -EBADF;
     if (q.flags > 1 || q.offset < 0 || q.offset % 4096 || !q.length || q.length % 4096)
         return -EINVAL;
+    if (q.flags && !file->writable)
+        return -EACCES;
     kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_SHARED_FILE_VMO,
                                 .handle = file->handle,
                                 .client = rt->actor->id,

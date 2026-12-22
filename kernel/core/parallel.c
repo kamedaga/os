@@ -147,6 +147,7 @@ static enum scope scope_of(const struct pacha_regs *r)
         return op == PACHA_THREAD_YIELD || op == PACHA_THREAD_SELF ||
                op == PACHA_THREAD_TLS ? LOCAL : EDIT;
     case PACHA_SYS_SYSTEM:
+        if (op == PACHA_SYSTEM_USAGE) return ALLOCATE; /* 空き数の読取りも割当と直列化する。 */
         return op == PACHA_SYSTEM_INFO || op == PACHA_SYSTEM_RANDOM ||
                op == PACHA_SYSTEM_LOG_READ || op == PACHA_SYSTEM_LOG_WRITE ? LOCAL : EDIT;
     case PACHA_SYS_DEVICE:

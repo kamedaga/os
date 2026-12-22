@@ -111,6 +111,7 @@ struct cpu {
     struct thread *head, *current, *yielded;
     uint64_t baseline, since, slice_start, save_id;
     uint64_t irq_start, irq_ns, idle_ns;
+    uint64_t user_ns, kernel_ns;
     uint32_t irq_depth;
     struct timer_queue deadlines;
 };

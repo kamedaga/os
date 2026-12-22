@@ -109,7 +109,7 @@ def parse(path):
         require(len(after) == len(deps[key]), f"{key}.after: duplicate dependency")
         if "loader" in item:
             deps[key].add(item["loader"].partition(".")[0])
-        fds = {5, 6} if item.get("storage") else set()
+        fds = {5, 6, 9, 10} if item.get("storage") else set()
         if "sessions" in item:
             pool = item["sessions"]
             table(pool, {"bytes", "pages"}, key + ".sessions")
@@ -122,7 +122,7 @@ def parse(path):
             for i, edge in enumerate(array(item, kind, key)):
                 where = f"{key}.{kind}[{i}]"
                 provider = kind == "provides"
-                fields = {"name", "capacity", "file_manager"} if provider else {"from"}
+                fields = {"name", "capacity", "file_manager"} if provider else {"from", "file_rights"}
                 table(edge, fields | {"fd", "rights"}, where)
                 fd = number(edge.get("fd"), where + ".fd", 5, 2**31-2)
                 require(fd not in fds, f"{where}: duplicate FD {fd}")
@@ -141,7 +141,7 @@ def parse(path):
                     ref = edge.get("from")
                     require(isinstance(ref, str), f"{where}.from: expected endpoint")
                     deps[key].add(ref.partition(".")[0])
-                    rights(edge.get("rights"), {"CALL", "SEND", "WAIT"}, where)
+                    rights(edge.get("rights"), {"CALL", "SEND", "WAIT", "TRANSFER"}, where)
         if "sessions" in item:
             require(any(p["fd"] == 7 and set(p["rights"]) == {"RECV", "WAIT"}
                         for p in item.get("provides", [])), f"{key}: missing session control port")
@@ -150,6 +150,7 @@ def parse(path):
     require(sum(s.get("storage", False) for s in services.values()) <= 1,
             "storage: duplicate owner")
     for key, item in services.items():
+        has_files = False
         if "loader" in item:
             require(item["loader"] in ports, f"{key}: unknown loader endpoint")
         for edge in item.get("uses", []):
@@ -158,8 +159,17 @@ def parse(path):
             port = provider["provides"][ports[edge["from"]]]
             if "sessions" in provider and port["fd"] == 7:
                 require(edge["rights"] == ["CALL"], f"{key}: session clients require CALL only")
+            if "TRANSFER" in edge["rights"]:
+                require(port.get("file_manager") or ("sessions" in item and set(edge["rights"]) == {"CALL", "TRANSFER"}),
+                        f"{key}: unexpected endpoint delegation")
+            if "file_rights" in edge:
+                require(port.get("file_manager"), f"{key}: file_rights requires FileD")
+                rights(edge["file_rights"], {"GETDENTS", "RENAME", "REMOVE", "IDENTITY", "SETATTR"}, key)
             if port.get("file_manager"):
-                require(edge["rights"] == ["CALL"], f"{key}: file clients require CALL only")
+                require(not has_files, f"{key}: multiple default FileD endpoints")
+                has_files = True
+                require(set(edge["rights"]) in ({"CALL"}, {"CALL", "TRANSFER"}),
+                        f"{key}: file clients require CALL and optional TRANSFER")
         require(deps[key] <= services.keys(), f"{key}: unknown dependencies {deps[key] - services.keys()}")
     order = {}
     while len(order) < len(services):
@@ -197,8 +207,9 @@ def emit(plan, binaries, directory):
         for edge in item.get("uses", []):
             owner = order[edge["from"].split(".")[0]]
             connected |= 1 << owner
-            links.append("{%d, %d, %d, %s}" % (edge["fd"], owner, ports[edge["from"]],
-                                                rights(edge["rights"], {"CALL", "SEND", "WAIT"}, key)))
+            extra = " | ".join("FILE_ALLOW_" + v for v in edge.get("file_rights", [])) or "0"
+            links.append("{%d, %d, %d, %s, %s}" % (edge["fd"], owner, ports[edge["from"]],
+                                                rights(edge["rights"], {"CALL", "SEND", "WAIT", "TRANSFER"}, key), extra))
         after = sum(1 << order[dep] for dep in item.get("after", []))
         if path is None:
             loader = item["loader"]

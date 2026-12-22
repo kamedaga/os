@@ -61,6 +61,80 @@ VT-dの撤去済みIOVAに対する試験では `iova=0x202fc0` の変換失敗�
 `python3 -B userland/native/tests/boot.py` で [libpacha・libipc・libcapsule](../userland/native/README.md)
 をビルドし、別Taskで動くサービスへのFD委譲とIPCを検査する。
 
+### Linux セッションの起動試験
+
+x86_64 用の Alpine rootfs、PCI ストレージ用の kobox2 パッケージ、`musl-gcc`、既存の `zydis_source` レシピの展開先を用意する。LPR 単体は `python3 -B userland/personality/linux/native/build_lpr.py` で `.artifacts/phase3-root/lpr.elf` に生成する。
+
+```bash
+export LPR_ALPINE=/path/to/alpine-rootfs
+export KOBOX_STORAGE_PACKAGE=/path/to/pci-package
+python3 -B userland/personality/linux/native/tests/boot.py
+```
+
+[試験](../userland/personality/linux/native/tests/boot.py) は Alpine の BusyBox と musl 動的リンカーを一時 GPT の ext4 にコピーし、検査用の PIE と共有ライブラリを追加する。元の rootfs は変更しない。QEMU の 1・2・4 CPU で二つの Supervisor を同時に起動する。シェルへの入力は [管理プログラム](../userland/personality/linux/native/tests/manager.c) が送る。両セッションで PID 1〜3 を確認し、最初のシェルが終了した後も二つ目のシェルが入力を処理できること、Direct Queue が応答したこと、終了時に全ページが戻ることを検査する。
+
+両シェルで [semantics](../userland/personality/linux/native/tests/semantics.c) を実行する。代替スタックとネスト、waitid と subreaper、割り込まれたパイプ読み取り、FIFO、eventfd・timerfd・signalfd、epoll、exec 後の CLOEXEC を検査する。
+
+続く [runtime](../userland/personality/linux/native/tests/runtime.c) は pthread、TLS、robust mutex、futex、memfd、共有写像、COW、資格情報とファイル権限を検査する。自動試験では片方だけ UID 0 で起動し、子が権限を落とした後のシグナル送信と再 open の拒否も確認する。対話用の二つのシェルはどちらも UID 1000 で、`runtime` を直接実行できる。
+
+[pseudofs](../userland/personality/linux/native/tests/pseudofs.c) は `/proc/self/exe` で自分自身を再実行し、PID 1 の資格情報、ゾンビの寿命、FD の別名、デバイス入出力、CPU 一覧、メモリと CPU 時間、FileD の /dev 項目と NVMe の PCI 属性・相対リンクを検査する。対話シェルでは次の操作で確認できる。
+
+```sh
+ps
+cat /proc/1/status
+cat /proc/meminfo /proc/stat /proc/uptime
+ls -l /sys/bus/pci/devices
+cat /sys/bus/pci/devices/*/uevent
+ls /dev
+cat /sys/devices/system/cpu/online
+/bin/pseudofs
+```
+
+[UNIX ソケット試験](../userland/personality/linux/native/tests/unix.c) は両方のセッションで `/bin/unix` を実行する。パス名と抽象名、半閉鎖、epoll、資格情報、異なる種類の FD の一括転送、送信者終了後の受信、MSG_PEEK、制御領域不足、循環参照の回収を検査する。対話シェルで `/bin/unix hold` を実行すると、抽象名を確保したまま Enter を待つ。A と B の両方で同時に `UNIX name reserved` と表示されることを確認できる。
+
+[互換操作の試験](../userland/personality/linux/native/tests/compat.c) は対話シェルから `/bin/compat` で実行できる。FD の同一性と上限、ファイル属性と変更通知、複数メッセージの送受信、System V 共有メモリ、ページの常駐と破棄、pidfd、定期タイマーを検査する。成功時には `Linux compatibility operations passed` と表示する。
+
+### BusyBox を手元の端末から操作する
+
+上記と同じ依存物を用意し、リポジトリ直下で実行する。`KOBOX_STORAGE_PACKAGE` が未指定なら `.artifacts/ns-storage/pci-package`、次に `.artifacts/native-pkg/pci-package` を探す。`.artifacts/pine2-base-root.*` が一つだけあれば自動検出する。
+
+[FileD のマウント名前空間](filed.md#capsule-から見えるファイル) を使うには対応する storage コアが必要になる。初回と kobox2 の storage 側を変更したときに以下を実行する。
+
+```bash
+bash pack/scripts/build_storage_package.sh --lazy-arena --output-directory "$PWD/.artifacts/ns-storage"
+```
+
+対話イメージは以下で起動する。
+
+```bash
+bash tools/build_termd_vt.sh --pty
+python3 -B userland/personality/linux/native/tests/console.py
+```
+
+Linux コアの再構築は kobox2 側を変更したときに行う。対話イメージを作成済みなら、[PTY の独立性と終了処理の試験](../userland/personality/linux/native/tests/terminal_test.py) を `python3 -B userland/personality/linux/native/tests/terminal_test.py` で実行できる。
+
+シェルから `semantics` を実行すると、成功時に `Linux process and descriptor semantics passed` と表示する。`cat /hello | grep Pacha | wc -l` の結果は 1 になる。
+
+二回目以降は `--reuse` を付けると前回のイメージをそのまま起動できる。QEMU は KVM が使える環境では KVM、ほかでは TCG を使う。ディスクはスナップショットで開くので、ゲスト内で書き換えたファイルは終了時に破棄される。
+
+起動時間は `python3 -B userland/personality/linux/native/tests/prompt.py --runs 5` で計測できる。作成済みの対話イメージを再利用し、QEMU 起動直前とカーネルの最初のログから、ホストに `~ $ ` が届くまでの中央値・最小値・最大値を表示する。ログは約 20 ms 間隔で転送されるため、短い区間には同時刻と記録されるものもある。
+
+通常は Desktop シェルが一つ開く。`capsule create -c /workspace.yaml`、`capsule exec workspace /bin/sh` で作業環境に入り、`exit` で戻る。`Ctrl+]` の後に `q` で終了する。
+
+二つの独立した端末の試験には `PACHA_DUAL_TEST=1` を指定して対話イメージを作り直す。`Two shells ready` が出ると入力先は A になる。`Ctrl+]` を押して離し、続けて `a` または `b` を押すと切り替わる。`q` を続けると両方を終了する。`exit` は選択中のシェルだけを閉じる。
+
+A で以下を実行する。
+
+```sh
+x=alpha
+stty rows 37 cols 100
+stty size
+```
+
+B に切り替えて `stty size` を実行すると、初期値の `24 80` を確認できる。A に戻ると `stty size` は `37 100`、`echo "$x"` は `alpha` を返す。
+
+[termd](termd.md) が kobox2 上の Linux PTY をシェルごとに開く。`sleep 30` の実行中に Ctrl+Z を押すと停止する。`bg`、`jobs`、`fg` の順に実行し、Ctrl+C で終了すると `echo $?` は 130 を返す。
+
 ## 構成
 
 | Path | Role |

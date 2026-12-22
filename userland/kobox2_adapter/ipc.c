@@ -222,8 +222,10 @@ int ph_ipc_wait(const int *fds, size_t count, unsigned writable, unsigned readab
     struct pacha_watch watches[PACHA_BATCH];
     for (size_t i = 0; i < count; ++i) {
         unsigned bit = 1u << i;
-        watches[i] = (struct pacha_watch){fds[i], (readable & bit ? PACHA_READABLE : 0) |
-                                                    (writable & bit ? PACHA_WRITABLE : 0)};
+        watches[i] = (struct pacha_watch){
+            fds[i], PACHA_PEER_CLOSED | (readable & bit ? PACHA_READABLE : 0) |
+                                          (writable & bit ? PACHA_WRITABLE : 0)
+        };
     }
     struct pacha_once wait = {{(uintptr_t)watches, count}, deadline};
     int rc;

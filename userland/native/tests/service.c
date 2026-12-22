@@ -1,4 +1,5 @@
 #include <pacha/channel.h>
+#include <pacha/capsule.h>
 #include <pachaos/start.h>
 #include <string.h>
 
@@ -7,6 +8,11 @@ enum { SERVER = 4 };
 
 int main(int argc, char **argv)
 {
+    if (argc == 1 && !strcmp(argv[0], "nested")) {
+        CHECK(!capsule_ready());
+        pacha_sys_wait_sleep((struct pacha_value){PACHA_FOREVER});
+        return 1;
+    }
     CHECK(argc == 1 && strcmp(argv[0], "echo") == 0);
     struct pacha_new_task child = {.job = PACHA_NO_FD, .create = {PACHA_NO_FD, 0, PACHA_R_MAP}};
     CHECK(pacha_sys_task_create(PACHA_LIBC_SELF, child) == PACHA_DENIED);

@@ -28,6 +28,7 @@ ps2=0
 power=0
 touchpad=0
 vt=0
+pty=0
 fs_profile=0
 fs_owner_publish=0
 cache_preflight=0
@@ -51,6 +52,7 @@ for argument in "$@"; do
     --i2c-touchpad) power=1; touchpad=1 ;;
     --acpi-power) power=1; device=0 ;;
     --ps2) ps2=1; device=0 ;;
+    --pty) pty=1; device=0 ;;
     --vt) vt=1; device=0 ;;
     --fs-profile) fs_profile=1 ;;
     --fs-owner-publish) fs_owner_publish=1 ;;
@@ -87,7 +89,7 @@ sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/runtime_native
   "$sandbox/boot/package.c" "$sandbox/boot/fixed_image.c" "$sandbox/arch/x86_64/elf.c"
   "$sandbox/machine/domain.c" "$sandbox/boot/core.c"
   "$protocol/src/closure_manifest.c" "$protocol/src/resource_grant.c" "$protocol/src/sha256.c")
-if (( !filesystem )); then sources+=("$repo_root/userland/libpacha/src/syscall.c"); fi
+if (( !filesystem && !pty )); then sources+=("$repo_root/userland/libpacha/src/syscall.c"); fi
 if (( vt )); then
   (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !gates )) || exit 2
   sources[0]="$sandbox/boot/vt_native.c"
@@ -112,7 +114,7 @@ fi
 if [[ "$cache_preflight" == 1 && "$amdgpu" != 1 ]]; then
   echo 'cache preflight requires the AMDGPU sandbox log profile' >&2; exit 2
 fi
-flags=(-DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DPH_SANDBOX_DEVICE="$device" -DPH_SANDBOX_USB_HID="$usb_hid"
+flags=(-DKB2_SHA256_X86_ACCEL -DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DPH_SANDBOX_DEVICE="$device" -DPH_SANDBOX_USB_HID="$usb_hid"
   -DPH_SANDBOX_AUDIO="$audio" -DPH_SANDBOX_NET="$net" -DPH_SANDBOX_AMDGPU="$amdgpu"
   -DPH_SANDBOX_WIFI="$wifi" -DPH_SANDBOX_I915="$i915"
   -DPH_SANDBOX_BLOCK="$block"
@@ -122,14 +124,13 @@ flags=(-DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DP
   -DPH_CACHE_PREFLIGHT="$cache_preflight")
 if (( power )); then
   (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !vt && !gates )) || exit 2
-  sources+=("$repo_root/userland/libpacha/src/log.c" "$adapter/power_native.c" "$repo_root/userland/libcapsule/src/capsule.c")
+  sources+=("$repo_root/userland/libpacha/src/log.c" "$adapter/power_native.c")
 fi
 if (( ps2 )); then
   if (( usb_hid + net + amdgpu + i915 + audio + block + filesystem )); then
     echo 'PS/2 selects its own platform controller profile' >&2; exit 2
   fi
-  sources+=("$adapter/ps2_native.c" "$adapter/usb_input_service.c"
-    "$repo_root/userland/libcapsule/src/capsule.c")
+  sources+=("$adapter/ps2_native.c" "$adapter/usb_input_service.c")
 fi
 if [[ "$dma_profile" == 1 ]]; then
   flags+=(-DPH_DMA_PROFILE=1)
@@ -240,11 +241,34 @@ EOF
   fi
 fi
 compiler="${CAPOS_FREESTANDING_CC:-clang}"
-compile_flags=(-target x86_64-linux-gnu -fuse-ld=lld -nostdlib -static-pie
+link_mode=-static-pie
+if (( pty )); then
+  (( !vt && !power && !filesystem && !gates && !ps2 && !usb_hid && !net && !block && !audio && !i915 && !amdgpu )) || exit 2
+  sdk="${PACHA_SDK:?Set PACHA_SDK to the native SDK directory}"
+  core="${KOBOX_PTY_CORE:?Set KOBOX_PTY_CORE to the console core}"
+  term="$repo_root/userland/termd/native"
+  sources[0]="$term/worker.c"
+  flags+=(-DPH_SANDBOX_PTY=1)
+  link_mode=-static
+  flags+=(-Wl,--image-base=0x1000000)
+  "$compiler" -ffreestanding -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror \
+    -I "$sdk/include" -I "$sandbox" -I "$adapter" -c "$term/service.c" -o "$out.service.o"
+  cat > "$out.core.S" <<EOF
+.section .rodata
+.global term_core, term_core_end
+term_core:
+.incbin "$core"
+term_core_end:
+.section .note.GNU-stack,"",@progbits
+EOF
+  link_inputs+=("$out.core.S" "$out.service.o" "$sdk/lib/libcapsule.a" "$sdk/lib/libipc.a" "$sdk/lib/libpacha.a")
+  extra_dependencies+=("$core" "$term/service.c" "$sandbox/boot/pty_service.h" "${link_inputs[@]:2}")
+fi
+compile_flags=(-target x86_64-linux-gnu -fuse-ld=lld -nostdlib "$link_mode"
   -ffreestanding -fno-builtin -fno-stack-protector -fPIE -mno-red-zone -std=c11 -O2 -g
   -Wall -Wextra -Werror "${flags[@]}" -I "$sandbox" -I "$adapter"
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include"
-  -I "$repo_root/userland/libcapsule/include" -I "$repo_root/userland/personality/include"
+  -I "$repo_root/userland/personality/include"
   -I "$repo_root/userland/personality/linux/decoder"
   -I "$protocol/include" -I "$protocol/generated/include")
 "$compiler" "${compile_flags[@]}" "${sources[@]}" "${link_inputs[@]}" \

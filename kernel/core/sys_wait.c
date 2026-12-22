@@ -27,21 +27,17 @@ static bool ready(struct object *o, uint32_t events)
     if (o->type == OBJ_ENDPOINT) {
         struct endpoint *e = (struct endpoint *)o;
         source_lock(&e->source, &guard);
-        result = e->closed || ((events & PACHA_READABLE) && (e->pending || e->head));
+        result = (ipc_conditions(e) & events & (PACHA_READABLE | PACHA_PEER_CLOSED)) != 0;
         source_unlock(&guard);
         if (!result && (events & PACHA_WRITABLE)) {
             source_lock(&e->peer->source, &guard);
-            result = e->peer->closed || e->peer->free;
+            result = (ipc_conditions(e->peer) & PACHA_WRITABLE) != 0;
             source_unlock(&guard);
         }
     } else if (o->type >= OBJ_PIPE_READ && o->type <= OBJ_TIMER) {
-        struct io_stream *s = ((struct io_port *)o)->stream;
-        source_lock(&s->source, &guard);
-        if (events & PACHA_READABLE)
-            result = s->used || s->counter || s->write_closed;
-        if (events & PACHA_WRITABLE)
-            result |= s->read_closed || (s->capacity ? s->used < s->capacity :
-                                                       s->counter < UINT64_MAX - 1);
+        struct io_port *port = (struct io_port *)o;
+        source_lock(&port->stream->source, &guard);
+        result = (io_conditions(port) & events) != 0;
         source_unlock(&guard);
     }
     return result;
@@ -95,9 +91,11 @@ int watch_validate(uint16_t type, uint32_t conditions)
     uint32_t mask;
     switch (type) {
     case OBJ_JOB: case OBJ_TASK: case OBJ_THREAD: mask = PACHA_EXITED; break;
-    case OBJ_PIPE_READ: case OBJ_TIMER: mask = PACHA_READABLE; break;
-    case OBJ_PIPE_WRITE: mask = PACHA_WRITABLE; break;
-    case OBJ_EVENT: case OBJ_ENDPOINT: mask = PACHA_READABLE | PACHA_WRITABLE; break;
+    case OBJ_PIPE_READ: mask = PACHA_READABLE | PACHA_PEER_CLOSED; break;
+    case OBJ_PIPE_WRITE: mask = PACHA_WRITABLE | PACHA_PEER_CLOSED; break;
+    case OBJ_ENDPOINT: mask = PACHA_READABLE | PACHA_WRITABLE | PACHA_PEER_CLOSED; break;
+    case OBJ_TIMER: mask = PACHA_READABLE; break;
+    case OBJ_EVENT: mask = PACHA_READABLE | PACHA_WRITABLE; break;
     default: return INVALID;
     }
     if (!conditions || (conditions & ~mask))

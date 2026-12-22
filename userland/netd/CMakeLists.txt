@@ -15,7 +15,6 @@ set(NETD_SOURCES
   ${REPO_ROOT}/userland/libipc/src/ipc.c
   ${REPO_ROOT}/userland/libipc/src/status.c
   ${REPO_ROOT}/userland/libfiled_client/src/module_image.c
-  ${REPO_ROOT}/userland/libcapsule/src/capsule.c
   ${REPO_ROOT}/userland/libpacha/src/syscall.c
   ${REPO_ROOT}/userland/libpacha/src/log.c
   ${REPO_ROOT}/userland/libpacha/src/trace.c
@@ -94,7 +93,6 @@ pachaos_native_executable(netd
     "${REPO_ROOT}/userland/filed/include"
     "${REPO_ROOT}/userland/libfiled_client/include"
     "${REPO_ROOT}/userland/libipc/include"
-    "${REPO_ROOT}/userland/libcapsule/include"
     "${REPO_ROOT}/userland/libpacha/include"
     "${REPO_ROOT}/kobox2/include"
     "${REPO_ROOT}/kobox2/linux-sandbox/kobox"

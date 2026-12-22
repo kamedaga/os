@@ -4,14 +4,20 @@
 struct open_file {
     int fd;
     unsigned char *window;
+    size_t window_size;
+    uint64_t handle;
 };
 
 int file_dup(struct open_file *, struct open_file *);
+int file_export(struct open_file *, struct ipc_inbox *, uint64_t *handle);
 int file_send(struct open_file *, int endpoint);
 int file_import(struct ipc_inbox *, struct open_file *);
 int file_session(int port, struct open_file *);
+int file_register_with(int manager, uint32_t subject, unsigned rights, uint64_t *id);
 int file_register_id(int manager, uint32_t subject, uint64_t *id);
 int file_register(int manager, uint32_t subject);
+int file_openat(int port, uint64_t directory, const char *path, int flags, unsigned mode,
+                int executable, struct open_file *);
 int file_open(
     int port, const char *path, int flags, unsigned mode, int executable, struct open_file *);
 long file_call(struct open_file *, struct file_request, struct file_info *);

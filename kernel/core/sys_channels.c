@@ -9,7 +9,14 @@ _Static_assert(sizeof(struct ipc_message) == sizeof(struct pacha_message) &&
 
 static int64_t create_channel(struct sys_context *c, uint16_t type, bool pair)
 {
-    struct pacha_alloc a = c->in.alloc;
+    struct pacha_alloc a;
+    if (type == OBJ_EVENT) {
+        if (c->in.event_create.reserved)
+            return INVALID;
+        a = (struct pacha_alloc){c->in.event_create.create, c->in.event_create.initial};
+    } else {
+        a = c->in.alloc;
+    }
     struct factory *f;
     int error = sys_factory(c, &a.create, type, &f);
     if (error)
@@ -29,7 +36,9 @@ static int64_t create_channel(struct sys_context *c, uint16_t type, bool pair)
     uint32_t ids[2];
     switch (type) {
     case OBJ_PIPE_READ: error = io_pipe(sys_ram(c), f, t, a.amount, ids); break;
-    case OBJ_EVENT: error = io_event(sys_ram(c), f, t, a.amount, ids); break;
+    case OBJ_EVENT:
+        error = io_event(sys_ram(c), f, t, a.amount, c->in.event_create.mode, ids);
+        break;
     case OBJ_TIMER: error = io_timer(sys_ram(c), f, t, &c->thread->cpu->deadlines, ids); break;
     default: error = ipc_open(sys_ram(c), f, t, a.amount, pair, ids); break;
     }

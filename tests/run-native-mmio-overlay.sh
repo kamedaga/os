@@ -9,7 +9,7 @@ mkdir -p "$out"
   -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
   -O2 -g -Wall -Wextra -Werror \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" -I "$repo_root/kobox2/linux-sandbox/kobox" \
+  -I "$repo_root/kobox2/linux-sandbox/kobox" \
   "$repo_root/tests/native_mmio_overlay.c" \
   "$repo_root/userland/kobox2_adapter/device_pci.c" \
   "$repo_root/userland/libpacha/src/syscall.c" \

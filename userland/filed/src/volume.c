@@ -2,17 +2,25 @@
 #include "filed/volume.h"
 #include "filed/storage_owner.h"
 #include "dispatch/backend.h"
+#include "../../kobox2_owner/handoff.h"
 #include <errno.h>
 #include <stdlib.h>
 
 int filed_runtime_bootstrap(filed_runtime_t *rt, char **argv)
 {
     (void)argv;
+    struct pacha_fd_info task;
+    int mounted = !pacha_sys_fd_inspect(PH_MOUNT_TASK, &task) && task.type == PACHA_TASK;
     rt->client_endpoint_fd = 7;
     rt->storage = malloc(sizeof *rt->storage);
     if (!rt->storage)
         return -ENOMEM;
     rt->storage->session = (struct ph_storage_session)PH_STORAGE_SESSION_INIT;
+    if (mounted) {
+        /* kobox2 は登録解除後も ID の再利用を認めない。起動用の 1 を飛ばす。 */
+        rt->owner_client = rt->client_sequence = 2;
+        rt->storage->session.child.task = PH_MOUNT_TASK;
+    }
     return 0;
 }
 

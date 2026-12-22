@@ -33,3 +33,20 @@ supervisor_bytes = 8388608
 supervisor_pages = 2048
 workload_bytes = 67108864
 workload_pages = 16384
+
+[profile.private]
+init = "../../lpr_supervisor/tests/survivor.c"
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 8388608
+workload_pages = 2048
+service = {name="worker", image="worker.c", port=5, capacity=1}
+
+[profile.stalled]
+init = "silent.c"
+ready_timeout_ms = 150
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 8388608
+workload_pages = 2048
+service = {name="silent", image="silent.c", port=5, capacity=1}

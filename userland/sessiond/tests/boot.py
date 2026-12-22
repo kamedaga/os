@@ -29,12 +29,13 @@ def verify_recovery(log):
 
 def verify(log):
     check_release(log)
-    markers = ("alpha workload exited (37)", "second session still running",
+    markers = ("manager: denied capability requests passed", "alpha workload exited (37)", "second session still running",
                "beta workload exited (-8)", "silent ready timeout", "manager: dynamic sessions passed",
+               "manager: private service isolation passed",
                "root: sessiond stopping", "root: stopped, all service FDs released")
     if (any(m not in log for m in markers)
             or log.count("exhausted failed (-4)") != 2 or log.count("beta PID 1 ready") != 2
-            or log.count(" terminated") != 5 or "manager failed" in log or "User fault" in log):
+            or log.count(" terminated") != 7 or "manager failed" in log or "User fault" in log):
         raise RuntimeError(log[-3000:])
 
 

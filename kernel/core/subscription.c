@@ -96,7 +96,10 @@ static enum priority priority(struct watch *w, uint32_t bit)
 
 static void publish(struct watch_list *list, uint32_t bit, bool on)
 {
-    unsigned index = bit == PACHA_WRITABLE;
+    /* EXITED は入出力を持たない対象だけで使う。切断は未読データと共存する。 */
+    unsigned index = WATCH_INPUT;
+    if (bit == PACHA_WRITABLE) index = WATCH_OUTPUT;
+    if (bit == PACHA_PEER_CLOSED) index = WATCH_CLOSURE;
     if (list->level[index] == on)
         return;
     list->level[index] = on;
@@ -134,14 +137,22 @@ void watch_publish(struct object *o)
 {
     if (o->type == OBJ_ENDPOINT) {
         struct endpoint *e = (struct endpoint *)o;
-        publish(&e->watches, PACHA_READABLE, e->closed || e->pending || e->head);
-        publish(&e->peer->watches, PACHA_WRITABLE, e->closed || e->free);
+        uint32_t bits = ipc_conditions(e);
+        publish(&e->watches, PACHA_READABLE, bits & PACHA_READABLE);
+        publish(&e->peer->watches, PACHA_WRITABLE, bits & PACHA_WRITABLE);
+        publish(&e->watches, PACHA_PEER_CLOSED, bits & PACHA_PEER_CLOSED);
     } else {
         struct io_stream *s = ((struct io_port *)o)->stream;
-        publish(&s->read.watches, PACHA_READABLE, s->used || s->counter || s->write_closed);
-        struct io_port *out = s->capacity ? &s->write : &s->read;
-        publish(&out->watches, PACHA_WRITABLE, s->read_closed ||
-            (s->capacity ? s->used < s->capacity : s->counter < UINT64_MAX - 1));
+        uint32_t input = io_conditions(&s->read);
+        publish(&s->read.watches, PACHA_READABLE, input & PACHA_READABLE);
+        if (s->capacity) {
+            uint32_t output = io_conditions(&s->write);
+            publish(&s->write.watches, PACHA_WRITABLE, output & PACHA_WRITABLE);
+            publish(&s->read.watches, PACHA_PEER_CLOSED, input & PACHA_PEER_CLOSED);
+            publish(&s->write.watches, PACHA_PEER_CLOSED, output & PACHA_PEER_CLOSED);
+        } else {
+            publish(&s->read.watches, PACHA_WRITABLE, input & PACHA_WRITABLE);
+        }
     }
 }
 
@@ -151,7 +162,7 @@ static void refresh(struct object *o)
 {
     /* 登録の追加・再設定では既に成立している条件も新しい登録へ渡す。 */
     struct watch_list *list = listeners(o);
-    list->level[0] = list->level[1] = false;
+    for (unsigned i = 0; i < WATCH_LEVELS; ++i) list->level[i] = false;
     if (o->type == OBJ_ENDPOINT) {
         struct endpoint *e = (struct endpoint *)o;
         bool enabled = e->watches.first || e->peer->watches.first;
@@ -182,7 +193,7 @@ static void reset(struct watch *w)
     w->active = w->pending = 0;
     w->disabled = false;
     struct watch_list *list = listeners(w->object);
-    for (unsigned i = 0; i < 2; ++i)
+    for (unsigned i = 0; i < WATCH_LEVELS; ++i)
         if (list->selected[i] == w) list->selected[i] = NULL;
 }
 

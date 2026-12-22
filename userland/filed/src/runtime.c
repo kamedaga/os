@@ -58,7 +58,7 @@ void filed_runtime_init(filed_runtime_t *rt)
     rt->netd_socket_endpoint_fd = rt->termd_tty_endpoint_fd = -1;
     rt->gpud_drm_endpoint_fd = rt->inputd_input_endpoint_fd = rt->audiod_pcm_endpoint_fd = -1;
     rt->storage_generation = 1;
-    rt->client_sequence = 1;
+    rt->owner_client = rt->client_sequence = 1;
 }
 #ifndef FILED_SUBSCRIPTION
 int filed_runtime_bootstrap(filed_runtime_t *rt, char **argv)
@@ -146,7 +146,7 @@ int filed_runtime_mount_root(filed_runtime_t *rt)
     status = filed_owner_control(rt, &hello, NULL, KB2_FILESYSTEM_REQUEST_SIZE, &response);
     if (status)
         return status;
-    /* ID 1は管理端と実行ファイルの読み出し専用。一般の接続には別のIDを割り当てる。 */
+    /* 所有者の ID は管理端と実行ファイルの読み出し専用。一般の接続には別のIDを割り当てる。 */
     uint8_t bytes[KB2_FILESYSTEM_REQUEST_SIZE + KB2_FILESYSTEM_CREDENTIALS_SIZE] = {0};
     kb2_fs_credentials_t credentials = {.umask = 0022,
                                         .cap_permitted = KB2_FILESYSTEM_CREDENTIAL_CAP_VALID_MASK,
@@ -155,7 +155,7 @@ int filed_runtime_mount_root(filed_runtime_t *rt)
         bytes + KB2_FILESYSTEM_REQUEST_SIZE, KB2_FILESYSTEM_CREDENTIALS_SIZE, &credentials);
     kb2_fs_request_t register_owner = {
         .opcode = KB2_FILESYSTEM_OP_CLIENT_REGISTER,
-        .client = 1,
+        .client = rt->owner_client,
         .credential_generation = 1,
         .capabilities = KB2_FILESYSTEM_RIGHTS_VALID_MASK,
         .data = {KB2_FILESYSTEM_REQUEST_SIZE, KB2_FILESYSTEM_CREDENTIALS_SIZE}};

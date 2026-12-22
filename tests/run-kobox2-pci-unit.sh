@@ -17,7 +17,7 @@ for test in pci gpu_bar; do
 "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra -Werror \
   -fsanitize=address,undefined -fno-omit-frame-pointer \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" -I "$repo_root/kobox2/linux-sandbox/kobox" \
+  -I "$repo_root/kobox2/linux-sandbox/kobox" \
   "${extra[@]}" "$repo_root/tests/kobox2_${test}_unit.c" -o "$out/${test}-unit$suffix"
 "$out/${test}-unit$suffix" | tee "$out/${test}-result$suffix.log"
 done

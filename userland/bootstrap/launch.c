@@ -55,10 +55,15 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
 #endif
     /* 入力装置がなくてもFD 0を予約し、書き手のいないパイプでEOFを返す。
      * ログは書込みだけを渡し、親のバス、電源、ログ読取り権を継承させない。 */
-    struct pacha_pair_create pipe = {{{NONE, 0, PACHA_R_READ | PACHA_R_TRANSFER}, 1}, PACHA_R_WRITE};
+    struct pacha_pair_create pipe = {{{NONE, 0, PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER}, 1}, PACHA_R_WRITE};
+#ifdef INITIAL_SERIAL_INPUT
+    pipe.allocation.amount = 4096;
+#endif
     _Alignas(8) struct pacha_pair input;
     check(call(PACHA_SYS_IO, PACHA_IO_PIPE, NONE, IN(pipe), OUT(input)));
+#ifndef INITIAL_SERIAL_INPUT
     close_fd(input.second);
+#endif
     uint64_t rights = PACHA_R_MAP;
 #ifdef INITIAL_SUPERVISOR
     /* 通常の初期プログラムには子Taskの生成権を渡さない。 */
@@ -76,13 +81,13 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
     LOG_TEXT("bootstrap online\n");
     /* rootはサービスに標準入出力を複製する。通常の初期ELFには転送権を与えない。 */
     pass = PACHA_R_TRANSFER;
-    struct pacha_alloc event = {
+    struct pacha_event_create event = {
         .create = {NONE, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_WAIT | PACHA_R_TRANSFER}
     };
     int ready = check(call(PACHA_SYS_IO, PACHA_IO_EVENT, NONE, IN(event), EMPTY));
 #endif
     struct pacha_initial_fd files[PACHA_BATCH] = {
-        {input.first, 0, PACHA_R_READ | pass}, {LOG, 1, PACHA_R_WRITE | pass},
+        {input.first, 0, PACHA_R_READ | PACHA_R_WAIT | pass}, {LOG, 1, PACHA_R_WRITE | pass},
         {LOG, 2, PACHA_R_WRITE | pass | diagnostics}, {NONE, PACHA_LIBC_SELF, rights},
 #ifdef INITIAL_ROOT
         {ready, PACHA_READY_FD, PACHA_R_WRITE},
@@ -153,6 +158,10 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
     /* stdoutの最終行だけではCRTが正常終了したか分からない。終了値を親へ返す。 */
     _Alignas(8) struct pacha_watch watch = {child, PACHA_EXITED};
     struct pacha_once wait = {{(uintptr_t)&watch, 1}, PACHA_FOREVER};
+#ifdef INITIAL_SERIAL_INPUT
+    extern int serial_input(int, struct pacha_once);
+    check(serial_input(input.second, wait));
+#endif
     check(call(PACHA_SYS_WAIT, PACHA_WAIT_ONCE, NONE, IN(wait), EMPTY));
     struct pacha_task_info status;
     check(call(PACHA_SYS_TASK, PACHA_TASK_INSPECT, child, EMPTY, OUT(status)));

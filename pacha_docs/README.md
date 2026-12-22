@@ -1,6 +1,6 @@
 # PachaOS ドキュメント
 
-[システム全体の構成](architecture.md) ・ [ビルドと起動](build.md) ・ [カーネルの構造](kernel/kernel-structure.md) ・ [システムコール一覧](kernel/kernel-structure.md#abi)
+[システム全体の構成](architecture.md) ・ [Linux の権限と Capsule（実装中）](architecture.md#linux-authority) ・ [ビルドと起動](build.md) ・ [カーネルの構造](kernel/kernel-structure.md) ・ [システムコール一覧](kernel/kernel-structure.md#abi)
 
 ## サーバーと起動
 
@@ -8,11 +8,12 @@
 |---|---|
 | [bootstrap と storage_boot](storage-boot.md) | 起動用の権限、rootfs の読み出し、root.elf への引き渡し |
 | [root](root-service.md) | 起動プロファイル、初期 FD、依存関係、監視と再起動 |
-| [FileD](filed.md) | クライアント登録、ファイル操作、複製、転送、共有写像 |
-| [kobox2](kobox2-design.md) | ストレージの所有、装置の委譲、キュー、アンマウント |
+| [FileD](filed.md) | クライアント登録、ファイル操作、複製、転送、共有写像、[Linux の FD 受信](filed.md#linux-receive) |
+| [kobox2](kobox2-design.md) | ストレージの所有、装置の委譲、キュー、アンマウント、[SELinux の検査](kobox2-design.md#selinux) |
 | [logd](logd.md) | ログ書き込み要求、応答、出力先 |
-| [sessiond](sessiond.md) | セッションの生成・照会・終了、予算分割、障害時の回収 |
-| [lpr_supervisor](lpr-supervisor.md) | PID 1 の起動、Workload の監視、Linux 実行環境の設計 |
+| [termd](termd.md) | kobox2 の Linux PTY とセッションへの端点の受渡し |
+| [sessiond](sessiond.md) | セッションの生成・照会・終了、予算分割、障害時の回収、[Linux のログイン](sessiond.md#linux-login) |
+| [lpr_supervisor](lpr-supervisor.md) | PID 1 の起動、Workload の監視、[資格情報](lpr-supervisor.md#linux-credentials)と [exec 時の権限](lpr-supervisor.md#exec-credentials) |
 | [サービス間 IPC](userland-service-abi.md) | 端点、要求と応答、添付 FD、再試行の判断 |
 
 ## カーネル

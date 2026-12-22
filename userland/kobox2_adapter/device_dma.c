@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "device_dma.h"
+#include "image_native.h"
+#include "runtime_native.h"
 #include "../../abi/include/pacha/invoke.h"
 #if __has_include(<errno.h>)
 #include <errno.h>
@@ -216,6 +218,42 @@ static int publish(struct ph_dma *dma, struct ph_dma_mapping *slot,
     return 0;
 }
 
+/* Pagerに貸出中のページはDMA用に固定できない。ストレージへの書き戻しに
+ * 限り、装置が読む内容を別のMemoryに退避する。逆方向はコピーで代替できない。 */
+#if PH_SANDBOX_FS
+static int publish_writeback(struct ph_dma *dma, struct ph_dma_mapping *slot,
+                             const struct pacha_dma_source *sources, unsigned count)
+{
+    struct pacha_alloc alloc = {
+        {PACHA_NO_FD, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_DMA}, slot->length
+    };
+    int fd = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_CREATE, PACHA_NO_FD,
+                          &alloc, sizeof alloc, NULL, 0);
+    if (fd < 0) return status(fd);
+    long address = ph_map_queue(fd, slot->length);
+    int rc;
+    if (address < 0) {
+        rc = status(address);
+    } else {
+        unsigned char *dest = (void *)address;
+        const unsigned char *ram = dma->config.ram;
+        for (unsigned i = 0; i < count; ++i) {
+            size_t bytes = (size_t)sources[i].pages * PH_PAGE_SIZE;
+            __builtin_memcpy(dest, ram + sources[i].offset, bytes);
+            dest += bytes;
+        }
+        rc = ph_unmap((void *)address, slot->length);
+        if (rc) ph_fail(__FILE__, __LINE__, rc);
+        struct pacha_dma_source copy = {fd, slot->length / PH_PAGE_SIZE, 0};
+        rc = publish(dma, slot, &copy, 1, KOBOX_DMA_DEVICE_READ);
+    }
+    /* 公開成功後はDMAマッピングが転送完了まで参照を保持する。 */
+    int closed = pacha_invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, fd, NULL, 0, NULL, 0);
+    if (closed) ph_fail(__FILE__, __LINE__, closed);
+    return rc;
+}
+#endif
+
 static int map_pages(struct ph_dma *dma, uint64_t iova, uint64_t offset,
                      const uint64_t *pages, size_t length, unsigned protection)
 {
@@ -264,6 +302,10 @@ static int map_pages(struct ph_dma *dma, uint64_t iova, uint64_t offset,
             .length = done - start, .scatter = pages != NULL, .ram_offset = offset + start,
         };
         error = publish(dma, &slot, sources, count, protection);
+#if PH_SANDBOX_FS
+        if (error == -EBUSY && protection == KOBOX_DMA_DEVICE_READ)
+            error = publish_writeback(dma, &slot, sources, count);
+#endif
         if (error) break;
         cfg->mappings[cursor++] = slot;
     }

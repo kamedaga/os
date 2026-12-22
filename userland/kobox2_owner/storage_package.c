@@ -76,6 +76,10 @@ int ph_storage_package_open(struct ph_storage_package *owner, const struct ph_bo
         resource.maximum_rights != KB2_PCI_FUNCTION_REQUIRED_RIGHTS ||
         resource.flags != (KB2_CLOSURE_RESOURCE_FLAG_REQUIRED | KB2_CLOSURE_RESOURCE_FLAG_SHARED) ||
         memcmp(resource.interface_schema_digest, device_schema, 32))) return -EBADMSG;
+    if (!ram_root && owner->root_type) {
+        error = ph_storage_select(owner, owner->root_type);
+        if (error) return error;
+    }
     /* 成果物、マニフェスト、委譲記録と、起動時の端点対・Task・Thread・書込み窓。 */
     error = ph_reserve_fds(owner->artifact_count + 7);
     if (error) return error;
@@ -170,6 +174,7 @@ int ph_storage_package_close(struct ph_storage_package *owner)
     }
     if (error) return error;
     free(owner->items);
+    free(owner->selection);
     *owner = (struct ph_storage_package){0};
     return 0;
 }

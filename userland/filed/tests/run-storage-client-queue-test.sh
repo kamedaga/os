@@ -9,8 +9,8 @@ mkdir -p "$out"
   -fsanitize=address,undefined -fno-omit-frame-pointer \
   -ffunction-sections -fdata-sections -Wl,--gc-sections \
   -Ikobox2/include -Ikobox2/protocol/include -Ikobox2/protocol/generated/include \
-  -Iuserland/filed/include -Iuserland/libipc/include -Iuserland/libpacha/include \
-  -Iuserland/libcapsule/include -Iuserland/personality/include -Iuserland/storage/include \
+  -Iuserland/filed/tests/legacy -Iuserland/filed/include -Iuserland/libipc/include -Iuserland/libpacha/include \
+  -Iuserland/personality/include -Iuserland/storage/include \
   userland/filed/tests/storage_client_queue_test.c userland/filed/tests/management_peer.c \
   userland/kobox2_owner/fs_channel.c kobox2/protocol/src/protocol.c \
   -o "$out/storage-client-queue-test"

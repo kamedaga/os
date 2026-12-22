@@ -2,9 +2,12 @@
 #include <pacha/channel.h>
 #include <pachaos/start.h>
 #include <stdint.h>
+#include "credentials.h"
 
 /* 接続ごとに独立した窓を渡す。通常のファイル操作には端点、汎用要求にはkobox2の形式を使う。 */
-enum { FILE_WINDOW = 16384, FILE_PATH_MAX = 4096 };
+enum { FILE_WINDOW = 16384, FILE_IMAGE_WINDOW = 256 * 1024, FILE_PATH_MAX = 4096 };
+
+enum { FILE_ALLOW_GETDENTS = 1, FILE_ALLOW_REMOVE = 2, FILE_ALLOW_RENAME = 4, FILE_ALLOW_IDENTITY = 8, FILE_ALLOW_SETATTR = 16 };
 
 enum file_op {
     FILE_REGISTER,
@@ -21,12 +24,17 @@ enum file_op {
     FILE_STAT,
     FILE_SNAPSHOT,
     FILE_SHARED,
-    FILE_CLOSE
+    FILE_CLOSE,
+    FILE_DERIVE,
+    FILE_SYNC,
+    FILE_DERIVE_READONLY,
+    FILE_NAMESPACE
 };
 
 struct file_request {
     uint32_t op, length;
     int64_t offset;
+    uint64_t directory;
     uint32_t flags, mode;
 };
 
@@ -36,19 +44,20 @@ struct file_info {
 };
 
 struct file_response {
-    uint64_t client;
+    /* REGISTERでは登録番号、OPEN・DUPでは同じ利用者の専用キューで使う番号。 */
+    union { uint64_t client, handle; };
     int64_t result;
     struct file_info info;
 };
 
 _Static_assert(sizeof(struct file_response) <= PACHA_IPC_BYTES, "File reply too large");
 
-static inline unsigned char *file_map(int fd)
+static inline unsigned char *file_map_window(int fd, size_t bytes)
 {
     unsigned rw = PACHA_VM_READ | PACHA_VM_WRITE;
     struct pacha_mapping m = {.source = fd,
                               .address = 0x60000000,
-                              .bytes = FILE_WINDOW,
+                              .bytes = bytes,
                               .protection = rw,
                               .ceiling = rw,
                               .placement = PACHA_HINT};
@@ -58,11 +67,21 @@ static inline unsigned char *file_map(int fd)
     return (void *)addr.value;
 }
 
-static inline void file_unmap(void *window)
+static inline void file_unmap_window(void *window, size_t bytes)
 {
     if (window)
         pacha_sys_memory_unmap(PACHA_LIBC_SELF,
-                               (struct pacha_range){(uintptr_t)window, FILE_WINDOW});
+                               (struct pacha_range){(uintptr_t)window, bytes});
+}
+
+static inline unsigned char *file_map(int fd)
+{
+    return file_map_window(fd, FILE_WINDOW);
+}
+
+static inline void file_unmap(void *window)
+{
+    file_unmap_window(window, FILE_WINDOW);
 }
 
 /* 返信用のFDも含めて余裕を確保する。表の拡張費用は所属Taskが負担する。 */

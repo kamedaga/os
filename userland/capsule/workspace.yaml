@@ -1,0 +1,12 @@
+name: workspace
+services:
+  filed:
+    mode: sandbox
+    policy:
+      root: {tmpfs: true, size: 4MiB}
+      mounts:
+        /bin:  {bind: /bin, read_only: true}
+        /lib:  {bind: /lib, read_only: true}
+        /work: {bind: /scratch}
+        /view: {bind: /scratch, read_only: true}
+        /tmp:  {tmpfs: true, size: 8MiB}

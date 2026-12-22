@@ -1,0 +1,2 @@
+#pragma once
+enum { POLICY_OUTPUT = 5, POLICY_INPUT = 6, POLICY_ADDRESS = 0x52000000 };

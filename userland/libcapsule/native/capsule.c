@@ -39,10 +39,11 @@ static int create_task(const struct capsule_spec *spec)
         files[i] = entry;
     }
     uint64_t self = PACHA_R_MAP | spec->self_rights;
+    uint64_t transfer = spec->transfer_task ? PACHA_R_TRANSFER : 0;
     files[spec->count] = (struct pacha_initial_fd){PACHA_NO_FD, PACHA_LIBC_SELF, self};
     struct pacha_new_task task = {
         .job = spec->placement ? spec->placement->job : PACHA_NO_FD,
-        .create = {factory_of(spec), 0, self | PACHA_R_SPAWN | PACHA_R_CONTROL |
+        .create = {factory_of(spec), 0, self | transfer | PACHA_R_SPAWN | PACHA_R_CONTROL |
                                     PACHA_R_WAIT | PACHA_R_INSPECT},
         .initial = {(uintptr_t)files, spec->count + 1},
     };
@@ -68,7 +69,7 @@ static int start_thread(int task, int factory, const struct pacha_context *conte
     return error;
 }
 
-int capsule_spawn(const struct capsule_spec *spec, struct capsule *child)
+int capsule_task_spawn(const struct capsule_spec *spec, struct capsule_task *child)
 {
     if (!spec || !child || !spec->elf || !spec->name || !spec->name[0])
         return PACHA_INVALID;
@@ -84,7 +85,7 @@ int capsule_spawn(const struct capsule_spec *spec, struct capsule *child)
     if (task < 0) return task;
     struct pacha_context context;
     error = load_static_at(PACHA_LIBC_SELF, task, factory_of(spec), spec->name, spec->elf, spec->size,
-                           spec->load_bias, &context);
+                           spec->load_bias, spec->file_port, &context);
     for (size_t i = 0; !error && i < spec->blob_count; ++i) {
         const struct capsule_blob *blob = &spec->blobs[i];
         error = load_readonly(PACHA_LIBC_SELF, task, factory_of(spec), blob->address, blob->data, blob->size);
@@ -99,20 +100,20 @@ int capsule_spawn(const struct capsule_spec *spec, struct capsule *child)
     return 0;
 }
 
-int capsule_inspect(const struct capsule *child, struct pacha_task_info *info)
+int capsule_task_inspect(const struct capsule_task *child, struct pacha_task_info *info)
 {
     if (!child || !info) return PACHA_INVALID;
     return pacha_sys_task_inspect(child->task, info);
 }
 
-int capsule_terminate(const struct capsule *child, int reason)
+int capsule_task_terminate(const struct capsule_task *child, int reason)
 {
     if (!child) return PACHA_INVALID;
     struct pacha_control terminate = {PACHA_TERMINATE, reason};
     return pacha_sys_task_control(child->task, terminate);
 }
 
-int capsule_wait(const struct capsule *child, uint64_t deadline, int *result)
+int capsule_task_wait(const struct capsule_task *child, uint64_t deadline, int *result)
 {
     if (!child || !result) return PACHA_INVALID;
     _Alignas(8) struct pacha_watch watch = {child->task, PACHA_EXITED};
@@ -120,14 +121,14 @@ int capsule_wait(const struct capsule *child, uint64_t deadline, int *result)
     int64_t status = pacha_sys_wait_once(wait);
     if (status < 0) return status;
     struct pacha_task_info info;
-    int error = capsule_inspect(child, &info);
+    int error = capsule_task_inspect(child, &info);
     if (error) return error;
     if (info.state != PACHA_FINISHED) return PACHA_AGAIN;
     *result = info.result;
     return 0;
 }
 
-int capsule_close(struct capsule *child)
+int capsule_task_close(struct capsule_task *child)
 {
     if (!child) return PACHA_INVALID;
     if (child->task == PACHA_NO_FD) return 0;

@@ -1,4 +1,5 @@
 #include "root.h"
+#include "../kobox2_owner/handoff.h"
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -24,17 +25,20 @@ int main(void)
     int error = pacha_sys_system_info(&info);
     if (error) fatal("system.info", error);
     /* 常駐する監督FD・送信端に、同時に1件だけ作る受信端とロード用FDを足す。 */
-    unsigned capacity = 7 + service_count + 3;
+    unsigned capacity = 8 + 2 * service_count + 3;
     unsigned peak = 0;
     for (unsigned i = 0; i < service_count; ++i) {
         struct instance *s = &instances[i];
-        s->child = (struct capsule)CAPSULE_INIT;
-        s->pool.job = s->pool.factory = PACHA_NO_FD;
+        s->service = (struct capsule_service)CAPSULE_SERVICE_INIT;
+        s->pool.env = (struct capsule)CAPSULE_INIT;
         if (services[i].sessions.bytes) capacity += 2;
-        s->ready = PACHA_NO_FD;
         for (unsigned j = 0; j < services[i].port_count; ++j) s->clients[j] = PACHA_NO_FD;
         capacity += services[i].port_count;
-        if (services[i].storage) capacity += 2; /* BootFSとデバイス */
+        if (services[i].storage) {
+            struct pacha_fd_info task;
+            s->inherit_mount = !pacha_sys_fd_inspect(PH_MOUNT_TASK, &task) && task.type == PACHA_TASK;
+            capacity += s->inherit_mount ? 4 : 2;
+        }
         unsigned temporary = services[i].port_count + services[i].link_count;
         if (temporary > peak) peak = temporary;
     }

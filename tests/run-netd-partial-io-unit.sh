@@ -5,7 +5,7 @@ out="$root/.artifacts/netd-partial-io"
 mkdir -p "$out"
 includes=(userland/netd/include userland/netd/src userland/gpud
   userland/filed/include userland/libfiled_client/include userland/libipc/include
-  userland/libcapsule/include userland/libpacha/include kobox2/include
+  userland/libpacha/include kobox2/include
   kobox2/linux-sandbox/kobox kobox2/protocol/include kobox2/protocol/generated/include
   .artifacts/libuinet-pachaos/include .artifacts/mbedtls-pachaos/include)
 args=()

@@ -9,7 +9,6 @@ mkdir -p "$out"
   -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
   -O2 -g -Wall -Wextra -Werror \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" \
   "$repo_root/tests/native_irq_retire.c" "$repo_root/userland/libpacha/src/syscall.c" \
   -Wl,-e,_start,--image-base=0x400000,-z,noexecstack -o "$out/native_irq_retire.elf"
 (cd "$repo_root/kernel" && zig build limine)

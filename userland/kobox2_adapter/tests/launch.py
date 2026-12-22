@@ -26,12 +26,16 @@ def verify(log):
     expected = "Kobox2 storage online" if package else "Kobox2 rejection passed"
     if pci:
         expected = "[storage_boot] root ready"
-        if log.count("NATIVE_FS_DEVICE_LIFECYCLE=PASS") != 2:
-            raise RuntimeError("Expected separate bootstrap and FileD storage lifecycles")
-        for marker in ("root: filed ready", "root: logd ready", "probe: native FileD I/O passed",
-                       "receiver: FileD transfer passed", "probe: FileD direct queue passed",
-                       "probe: FileD shared mapping passed", "probe: FileD private mapping passed",
-                       "probe: FileD session passed", "probe: FileD client isolation passed", "probe: 40 concurrent files passed", "root: probe ready", "filed: rootfs unmounted", "root: stopped, all service FDs released"):
+        if log.count("NATIVE_FS_DEVICE_LIFECYCLE=PASS") != 1:
+            raise RuntimeError("Expected a single storage lifecycle through FileD shutdown")
+        for marker in (
+            "root: filed ready", "root: logd ready", "native: Hello, token=", "root: native ready",
+            "probe: native FileD I/O passed", "receiver: FileD transfer passed",
+            "probe: FileD direct queue passed", "probe: FileD shared mapping passed",
+            "probe: FileD private mapping passed", "probe: FileD session passed",
+            "probe: FileD client isolation passed", "probe: 40 concurrent files passed",
+            "root: probe ready", "filed: rootfs unmounted", "root: stopped, all service FDs released",
+        ):
             if marker not in log:
                 raise RuntimeError(f"Missing {marker}")
     if expected not in log or "User fault" in log:
@@ -56,17 +60,10 @@ if __name__ == "__main__":
             build_storage.link(build.out / "filed.elf", filed=True)
             bindir = module.parent / "fixture/sbin"
             bindir.mkdir(parents=True, exist_ok=True)
-            build.link(storage / "tests/receiver.c", bindir / "receiver.elf", files=True)
-            (bindir / "receiver.elf").chmod(0o755)
-            protocol = build_storage.protocol
-            build.link(storage / "tests/probe.c", bindir / "probe.elf", files=True,
-                       extra=[storage.parent / "filed/src/direct.c", build_storage.adapter / "ipc.c",
-                              build_storage.owner / "fs_channel.c", build_storage.owner / "storage_queue.c",
-                              protocol / "arch/x86_64/virtqueue_atomic.c",
-                              *(protocol / "src" / name for name in ("filesystem.c", "protocol.c",
-                                "virtqueue.c", "virtqueue_memory.c", "sha256.c"))],
-                       includes=[protocol / "include", protocol / "generated/include"])
-            (bindir / "probe.elf").chmod(0o755)
+            for name in ("receiver", "probe", "native"):
+                target = bindir / f"{name}.elf"
+                build.link(storage / f"tests/{name}.c", target, files=True)
+                target.chmod(0o755)
             build.build(build.parse(storage / "tests/boot.toml"), root)
             args = disk.prepare(module.parent, root, files)
         if package:

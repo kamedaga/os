@@ -30,9 +30,9 @@ def build():
     assembly.write_text('.section .rodata\n.balign 8\n.global service, service_end\n'
                         f'service:\n.incbin "{service}"\nservice_end:\n')
     libs = [sdk / "lib" / f"lib{name}.a" for name in ("capsule", "ipc", "pacha")]
-    for program in ("service", "supervisor"):
+    for program in ("service", "supervisor", "nested"):
         inputs = libs
-        if program == "supervisor":
+        if program != "service":
             obj = out / "embed.o"
             subprocess.run(["clang", "-target", "x86_64-linux-musl", "-c", assembly, "-o", obj], check=True)
             inputs = [obj, *libs]
@@ -58,6 +58,13 @@ def verify(log, supervisor):
         raise RuntimeError("Unexpected native service output")
 
 
+def verify_nested(log):
+    check_exit(log)
+    if ("Nested Capsule cleanup passed" not in log or "Check failed" in log or
+            "all service FDs released" not in log or "root: nested ready" not in log):
+        raise RuntimeError(log[-1400:])
+
+
 if __name__ == "__main__":
     build()
     elf = out / "supervisor.elf"
@@ -69,3 +76,6 @@ if __name__ == "__main__":
     for cpus in (1, 2, 4):
         run.boot(*image, "max", 256, cpus=cpus,
                  check_program=lambda log: verify(log, supervisor=True))
+    image = run.build(False, smoke=False, profile=tests / "nested.toml")
+    for cpus in (1, 2, 4):
+        run.boot(*image, "max", 256, cpus=cpus, check_program=verify_nested)

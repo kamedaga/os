@@ -5,6 +5,7 @@ set(KOBOX_STORAGE_SOURCES
   "${REPO_ROOT}/userland/filed/src/storage_owner.c"
   "${REPO_ROOT}/userland/kobox2_owner/boot.c"
   "${REPO_ROOT}/userland/kobox2_owner/bootfs.c"
+  "${REPO_ROOT}/userland/kobox2_owner/storage_modules.c"
   "${REPO_ROOT}/userland/kobox2_owner/storage_package.c"
   "${REPO_ROOT}/userland/kobox2_owner/fs_channel.c"
   "${REPO_ROOT}/userland/gpud/launch.c"
@@ -28,7 +29,6 @@ set(KOBOX_STORAGE_SOURCES
   "${PROTOCOL}/arch/x86_64/virtqueue_atomic.c"
   "${REPO_ROOT}/userland/libipc/src/ipc.c"
   "${REPO_ROOT}/userland/libipc/src/status.c"
-  "${REPO_ROOT}/userland/libcapsule/src/capsule.c"
   "${REPO_ROOT}/userland/libpacha/src/syscall.c"
   "${REPO_ROOT}/userland/libpacha/src/trace.c"
 )

@@ -1,0 +1,10 @@
+name: example
+services:
+  consumer:
+    image: /sbin/consumer.elf
+    inputs: {6: producer, 7: filed}
+  producer:
+    image: /sbin/producer.elf
+  filed:
+    mode: sandbox
+    policy: {read_only: true}

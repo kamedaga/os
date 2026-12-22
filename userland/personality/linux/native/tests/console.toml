@@ -1,0 +1,10 @@
+[profile.shell]
+desktop = true
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 8192
+ready_timeout_ms = 6000

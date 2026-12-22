@@ -11,9 +11,17 @@ static void publish(struct io_stream *s, struct io_port *p, struct factory *f,
     fd_publish(t, fd, &cap, 0);
 }
 
-static int create(struct buddy *b, struct factory *f, struct fd_table *t, uint32_t size,
-                  uint64_t initial, struct timer_queue *queue, uint32_t *fd)
+struct stream_config {
+    uint32_t capacity;
+    uint64_t initial;
+    bool semaphore;
+    struct timer_queue *queue;
+};
+
+static int create(struct buddy *b, struct factory *f, struct fd_table *t,
+                  struct stream_config config, uint32_t *fd)
 {
+    uint32_t size = config.capacity;
     unsigned count = size ? 2 : 1;
     int error = fd_reserve(t, fd, count);
     if (error)
@@ -26,12 +34,13 @@ static int create(struct buddy *b, struct factory *f, struct fd_table *t, uint32
     }
     struct io_stream *s = data;
     s->capacity = size;
-    s->counter = initial;
-    s->queue = queue;
+    s->counter = config.initial;
+    s->semaphore = config.semaphore;
+    s->queue = config.queue;
     if (size) {
         publish(s, &s->read, f, OBJ_PIPE_READ, R_READ, t, fd[0]);
         publish(s, &s->write, f, OBJ_PIPE_WRITE, R_WRITE, t, fd[1]);
-    } else if (queue) {
+    } else if (s->queue) {
         publish(s, &s->read, f, OBJ_TIMER, R_READ | R_CONFIG, t, *fd);
     } else {
         publish(s, &s->read, f, OBJ_EVENT, R_READ | R_WRITE, t, *fd);
@@ -41,17 +50,24 @@ static int create(struct buddy *b, struct factory *f, struct fd_table *t, uint32
 
 int io_pipe(struct buddy *b, struct factory *f, struct fd_table *t, uint32_t size, uint32_t fd[2])
 {
-    return size ? create(b, f, t, size, 0, NULL, fd) : INVALID;
+    return size ? create(b, f, t, (struct stream_config){.capacity = size}, fd) : INVALID;
 }
 
-int io_event(struct buddy *b, struct factory *f, struct fd_table *t, uint64_t initial, uint32_t *fd)
+int io_event(struct buddy *b, struct factory *f, struct fd_table *t, uint64_t initial,
+             uint32_t mode, uint32_t *fd)
 {
-    return initial == UINT64_MAX ? INVALID : create(b, f, t, 0, initial, NULL, fd);
+    if (initial == UINT64_MAX || (mode != PACHA_EVENT_DRAIN && mode != PACHA_EVENT_SEMAPHORE))
+        return INVALID;
+    struct stream_config config = {
+        .initial = initial,
+        .semaphore = mode == PACHA_EVENT_SEMAPHORE,
+    };
+    return create(b, f, t, config, fd);
 }
 
 int io_timer(struct buddy *b, struct factory *f, struct fd_table *t, struct timer_queue *q, uint32_t *fd)
 {
-    return q ? create(b, f, t, 0, 0, q, fd) : INVALID;
+    return q ? create(b, f, t, (struct stream_config){.queue = q}, fd) : INVALID;
 }
 
 static int readiness(struct io_port *p, bool write)
@@ -121,8 +137,9 @@ static size_t ring(struct io_stream *s, bool write, unsigned char *data, size_t 
 
 static int counter_io(struct io_stream *s, bool write, const struct io_vec *v, uint32_t count)
 {
-    /* カウンタの一部だけを読み出して残りを失わないよう、8バイトを揃えてから消費する。 */
-    uint64_t value = s->counter;
+    /* 読取りでは排他の取得後に非ゼロを確認済み。短い出力で値を失わないよう、
+     * 8バイトをすべて返せる場合にだけ、返した値を消費する。 */
+    uint64_t value = s->semaphore ? 1 : s->counter;
     size_t total = 0;
     for (uint32_t i = 0; i < count && total < sizeof value; ++i) {
         size_t n = sizeof value - total;
@@ -144,7 +161,8 @@ static int counter_io(struct io_stream *s, bool write, const struct io_vec *v, u
         return INVALID;
     if (write && value >= UINT64_MAX - s->counter)
         return AGAIN;
-    s->counter = write ? s->counter + value : 0;
+    if (write) s->counter += value;
+    else s->counter -= value;
     return OK;
 }
 

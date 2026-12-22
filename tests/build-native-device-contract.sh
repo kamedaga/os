@@ -8,6 +8,5 @@ mkdir -p "$out_dir"
   -fno-stack-protector -mno-red-zone -O2 -Wall -Wextra -Werror \
   -I "$repo_root/userland/libpacha/include" \
   -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" \
   "$repo_root/tests/native_device_contract.c" \
   -Wl,-e,_start,--image-base=0x400000 -o "$out_dir/native_device_contract.elf"

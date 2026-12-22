@@ -1,7 +1,7 @@
 #include <pacha/capsule.h>
 #include "../../filed/include/filed/session.h"
 #include "../../filed/include/filed/direct.h"
-#include <pachaos/files.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -96,9 +96,14 @@ static int session_test(void)
 
 int main(void)
 {
-    pacha_files_init(5);
     /* 一般の呼出端から別のクライアントや管理用の実行ハンドルは作れない。 */
     CHECK(file_register(5, 1) == -EPERM);
+    /* 専用キューでも登録時に許可していないディレクトリ列挙はできない。 */
+    DIR *dir = opendir("/");
+    CHECK(dir);
+    errno = 0;
+    CHECK(!readdir(dir) && errno == EACCES);
+    CHECK(!closedir(dir));
     struct open_file denied;
     CHECK(file_open(5, "/sbin/root.elf", 0, 0, 1, &denied) == -EPERM);
     fprintf(stderr, "probe: FileD client isolation passed\n");
@@ -165,6 +170,23 @@ int main(void)
     CHECK(pread(fd, buf, 1, 0) == 1 && buf[0] == 'N');
     shared[0] = 'n';
     CHECK(!munmap(shared, 4096));
+    CHECK(!close(fd));
+    /* 中央を先に解除しても残りの写像は元の同期先を保持する。 */
+    fd = open(path, O_RDWR);
+    CHECK(fd >= 0 && !ftruncate(fd, 3 * 4096));
+    shared = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    CHECK(shared != MAP_FAILED && !close(fd));
+    CHECK(!munmap(shared + 4096, 4096));
+    CHECK(msync(shared + 1, 1, MS_SYNC) == -1 && errno == EINVAL);
+    CHECK(msync(shared, 4096, MS_SYNC | MS_ASYNC) == -1 && errno == EINVAL);
+    shared[8192] = 'z';
+    CHECK(!msync(shared + 8192, 1, MS_SYNC));
+    CHECK(mmap(shared, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+               -1, 0) == shared);
+    CHECK(!shared[0]);
+    CHECK(!munmap(shared, 4096) && !munmap(shared + 8192, 4096));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0 && pread(fd, buf, 1, 8192) == 1 && buf[0] == 'z');
     CHECK(!close(fd));
     fprintf(stderr, "probe: FileD shared mapping passed\n");
     /* バッチ境界を二度越え、同じFD番号を再利用した後も別々の読み取り位置を保つ。 */

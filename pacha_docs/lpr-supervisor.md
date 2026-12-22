@@ -40,15 +40,173 @@ flowchart TB
 | Supervisor | FD 6 の Workload Factory | USE |
 | PID 1 | FD 3 の自己 Task | MAP、SPAWN、EXEC、INSPECT、SIGNAL |
 
-[Supervisor](../userland/lpr_supervisor/src/session.c) は起動時に読み取り専用で渡された静的 ELF を Workload にロードし、元の写像を解放する。PID 1 は標準入出力、自己 Task、準備通知だけを受け取る。管理 FD の配布は [sessiond](../userland/sessiond/src/launch.c) が行う。
+[Supervisor](../userland/lpr_supervisor/src/session.c) は起動時に読み取り専用で渡された静的 ELF を Workload にロードし、元の写像を解放する。PID 1 は標準入出力、自己 Task、準備通知を受け取る。Linux 用プロファイルでは FileD 利用端とプロセス登録端も受け取る。管理 FD の配布は [sessiond](../userland/sessiond/src/launch.c) が行う。
 
 PID 1 が終了すると Supervisor は Workload に終了を要求し、購読していた EXITED を受けて終了結果を返す。Supervisor 自身の停止や起動失敗では sessiond が Session 全体を回収する。sessiond が消失した場合は root が Sessions Job を終了する。再試行は新しい Job と Factory を使う。
 
 `python3 -B userland/lpr_supervisor/tests/boot.py` は、二つのセッション、未登録の子、片側だけの終了、予算不足時の再試行とページ返却を QEMU で検査する。
 
-以降は Linux 実行環境全体の契約を示す。現在の初期プログラムには native ELF を使う。Linux ELF ローダーと既存 LPR のプロセス管理 RPC はこの起動経路に未接続。
+### Linux プロセスの起動と親子関係
 
-**一つのログインに一つの Session Factory と一つの lpr_supervisor を割り当てる。** 同じユーザーがデスクトップと SSH に同時ログインした場合も、別々の Supervisor がそれぞれ PID 1 を起動する。片方のログアウトで、もう片方のプロセスや予算には触れない。
+[sessiond の起動契約](sessiond.md) の `program` が指定されている場合、PID 1 の静的 ELF は [LPR](../userland/personality/linux/native/entry.c) になる。LPR は FD 7 で FileD に接続し、実行ファイルと動的リンカーをロードした後に準備を通知する。FD 8 はこの Supervisor だけにつながる CALL・WAIT 端点。どちらも Linux の FD 表には公開しない。
+
+1. 親の [LPR](../userland/personality/linux/native/process.c) はファイルごとに子用の端点を用意し、`task.clone` で COW の子 Task を作る。Job と既定 Factory は親と同じになる。
+2. 親は自分の専用端へ `LPRS_REGISTER` を送り、未起動の子 Task の WAIT・INSPECT・CONTROL・SIGNAL と、子専用の IPC 受信端を渡す。Supervisor は受信端から呼出元を特定する。
+3. Supervisor は子の終了と要求を購読してから PID を返す。親は子を開始して Task FD を閉じる。子は親の呼出端と余分な受信端を閉じ、以降は自分の呼出端を使う。
+4. [プロセス表](../userland/lpr_supervisor/src/jobs.c) は子の終了時に Task FD を閉じ、親が wait するまで終了状態を保持する。親が先に終了すると、最も近い生存中の subreaper が子を引き取る。該当する祖先がいなければ PID 1 が引き取る。
+
+### 子の状態変化とシグナル
+
+`wait4` と `waitid` は、子の PID、プロセスグループ、状態の種類を Supervisor に指定する。停止、再開、終了を区別し、終了時の CPU 時間を Task FD を閉じる前に保存する。`WNOWAIT` は結果を残す。SIGCHLD を明示的に無視した親や SA_NOCLDWAIT を設定した親のもとで終了した子は、Supervisor が回収する。
+
+[シグナル処理](../userland/personality/linux/native/signals.c) はハンドラごとに汎用レジスタと復帰時のマスクを Linux 側のスタックに積む。SA_ONSTACK は代替スタックを選び、ネストしたハンドラは実行中のフレームの下に積む。SA_RESTART は中断された読み書きや子の待機で有効になる。転送済みバイトがある場合はそのバイト数を返す。
+
+Supervisor は各プロセスの専用端点へ、子の状態変化、シグナル、端末、FIFO を別ビットで通知する。LPR は古い通知を消費し、条件を調べ、未成立なら端点を待つ。確認後に起きた変化は端点に残る。複数の通知が一つにまとまっても、待機結果は Supervisor と各 FD の現在の状態から求める。
+
+親が `pidfd_open` すると、Supervisor は対象の終了を表す Event を必要になった時点で生成する。Linux 側には待機と複製の権限を渡す。終了は `poll` や `epoll` で検出でき、子を `waitid(P_PIDFD)` で回収した後も読み取り可能の表示が残る。`pidfd_send_signal` は Supervisor のシグナル配送を使う。
+
+`alarm` と `setitimer(ITIMER_REAL)` は同じプロセスのタイマーを設定する。Supervisor は単調時計の期限を Subscription で待ち、満了をまとめて SIGALRM を一回送る。fork した子には設定を引き継がない。CPU 消費時間によるタイマーは未対応。
+
+### 端末とジョブ制御
+
+Supervisor のインスタンスごとに PID 1、SID 1、PGID 1 から始まる。fork は親の SID と PGID を継承する。setpgid の対象は自分または exec 前の直接の子に限り、別の SID のグループには参加できない。setsid に成功すると呼出元の PID が新しい SID と PGID になる。
+
+[termd](termd.md) に登録する通知端は Supervisor ごとに異なる。Linux の tcgetpgrp と tcsetpgrp は、LPR が制御端末のある Supervisor に問い合わせる。たとえば A と B で同じ PGID 2 を前景にしても、A からの SIGTSTP が B の Task に届く経路はない。シェルのジョブ番号とプロセスグループの対応はシェルが保持する。
+
+既定動作の停止と再開には Task の STOP と RESUME を使う。親は wait4 の WUNTRACED、WCONTINUED で状態を取得できる。SIGINT などによる終了はシグナル番号を wait 状態に残す。バックグラウンドからの端末読み取りは SIGTTIN、前景の変更、端末属性の設定、TOSTOP が有効な場合の書き込みは SIGTTOU の対象になる。Linux のプロセスグループを切り替えても、カーネルの Job と Factory は変わらない。
+
+### FD の共有と待機
+
+[ファイル操作](../userland/personality/linux/native/files.c) には native libc の FileD クライアントを使う。fork 前に Direct Queue を切断し、親子が次の I/O で個別に接続する。複製したファイルの読み取り位置は共有する。Linux の FD 番号と CLOEXEC は各 LPR が保持する。
+
+[ストリーム](../userland/personality/linux/native/streams.c) の dup は同じ記述を参照する。fork 後も O_NONBLOCK と signalfd のマスクは共有写像にあり、パイプのバッファ、eventfd のカウンタ、timerfd の期限は各カーネルオブジェクトが保持する。eventfd は EFD_SEMAPHORE 指定時に SEMAPHORE、それ以外で DRAIN を選ぶ。signalfd は読み手の Supervisor 端点からマスクに一致する保留シグナルを取り出す。
+
+[名前付き FIFO](../userland/lpr_supervisor/src/fifo.c) の名前表は Supervisor ごとに独立する。読み手と書き手の待ち合わせ、fork、終了時の端点管理を Supervisor が担当し、データは委譲された Pipe を直接流れる。unlink すると名前が消え、最後の利用者が閉じるまで既存の接続が残る。現在の名前は先頭の / を除いて 51 バイトまで。FileD の永続 inode やディレクトリ列挙との連携は未実装。
+
+[poll・select](../userland/personality/linux/native/poll.c) は待機中の対象と専用端点を Subscription に登録する。[epoll](../userland/personality/linux/native/epoll.c) は待機の間も購読を保持し、番号と記述の組で登録を識別する。Pipe、Event、Timer は Subscription の cookie から登録を直接引き、EDGE と ONESHOT もカーネルで判定する。別名を同じ epoll に重複登録するときだけ、WAIT 権限に絞った監視用 FD を複製する。端末、signalfd、名前付き FIFO は Supervisor の状態も関係するため、通知後に再照会する。
+
+子は fork 時点の登録を継承し、最初の待機時に自分の端点で購読し直す。fork 後の epoll_ctl の変更や ONESHOT の消費は親子間で共有されない。
+
+`vfork` は子の exec 成功または終了まで親を止める。子のアドレス空間は fork と同じ COW で、親の私有領域への書き戻しは行わない。
+
+[execve](../userland/personality/linux/native/image.c) は同じ Task 内で次の ELF、動的リンカー、スタックを準備する。成功時に旧イメージと Linux 側の追加写像を外し、CLOEXEC を適用する。失敗時は旧イメージと FD を維持する。現在は旧イメージと番地が衝突する固定配置 ELF への交換には対応していない。
+
+[FD 表](../userland/personality/linux/native/files.c) は新規 open ごとに比較用の番号を割り当てる。dup、fork、SCM_RIGHTS は同じ番号を引き継ぐため、同一プロセス内の `kcmp(KCMP_FILE)` で独立した open と区別できる。番号だけではファイルを操作できない。`close_range` は閉鎖と CLOEXEC の一括指定に対応する。
+
+### ファイルの変更通知
+
+[inotify](../userland/personality/linux/native/inotify.c) は監視 FD ごとに監視対象と読み出し待ちのイベントを共有メモリに置く。親子が同じ監視 FD を保持していれば、子の作成・書込み・名前変更・削除を親が読める。ディレクトリへの通知には直下の名前を付け、移動元と移動先を同じ cookie で結ぶ。空のキューに最初の通知が入ったとき Event を立て、最後の一件を読んだときに消費する。
+
+監視対象は一つの FD につき 32 件、キューは 64 KiB。照合にはパスを使う。別名のハードリンク経由の操作、監視 FD を持たないプロセスや FileD の別クライアントによる更新、共有写像への書込みは追跡できない。
+
+### UNIX ドメインソケット
+
+[Supervisor のソケット表](../userland/lpr_supervisor/src/unix.c) は Linux セッションごとに独立する。二つのセッションが同じ抽象名やパス名を同時に使える。呼出元はプロセス専用の端点から決め、ソケット番号を使う操作ではそのプロセスの参照を確認する。
+
+| 操作 | 管理する状態 |
+|---|---|
+| socket、socketpair | STREAM、DGRAM、SEQPACKET。socketpair は接続済みの両端を同時に返す |
+| bind、unlink | 抽象名は長さを含むバイト列で比較し、最後の参照が消えると解放する。パス名は unlink まで残り、削除後も成立済みの接続は使える |
+| listen、connect、accept4 | 接続成立時に受理待ちの端を作る。受理前に送られた本文もその端が保持する |
+| read、write、sendmsg、recvmsg | ストリームでは未読部分を残す。データグラムと順序付きパケットでは一回で一通を消費し、収まらない部分を MSG_TRUNC で知らせる |
+| shutdown、close | 送信側を閉じた後も相手は受信済みの本文を読み切れる。接続相手の番号だけでは寿命を延ばさない |
+| SO_PEERCRED、SO_PASSCRED | 接続時の実効 ID と、送信時の実 ID を区別する。PID は同じ Supervisor 内の値を使う |
+
+[LPR](../userland/personality/linux/native/unix.c) はプロセスごとに共有窓を一つ持ち、fork 後の子は最初の利用時に自分の窓を取得する。受信キューの上限は端点あたり 64 KiB と 256 件。待機中は LPR のロックを解放する。Supervisor が状態変化を専用端点に通知し、poll と epoll はその通知を購読して対象の状態を再照会する。
+
+#### SCM_RIGHTS と寿命
+
+[制御メッセージの変換](../userland/personality/linux/native/rights.c) は、送信時に Linux FD を参照して必要な権限を取り出し、受信時に受信者の表へ新しい番号を割り当てる。1 通につき最大 253 個を複数の IPC に分けて預け、本文の投入時にまとめて公開する。途中で失敗した場合は預けた分を解放する。
+
+- [FileD の複製](../userland/filed/src/client.c) は操作端と共有窓を受信者用に確保し、ファイル位置を共有する。受信側はこの端点を使い、転送元のハンドル番号を自分のディレクトリ操作には使わない。
+- pipe、eventfd、timerfd、memfd はカーネル FD と記述の状態ページを渡す。signalfd、UNIX ソケット、null・zero・full・random・urandom も転送できる。受信側の FD_CLOEXEC は MSG_CMSG_CLOEXEC で指定する。
+- MSG_PEEK はキューに参照を残す。通常受信で制御領域に収まらない分は解放し、MSG_CTRUNC を返す。制御情報を取らない read でも未使用の FD は解放する。
+- プロセスの参照と転送中の参照を起点に、受理待ちの端とキュー内のソケットをたどる。キュー同士の循環だけで残ったソケットは未読 FD ごと回収する。
+
+パス名の登録先はセッション内の名前表で、FileD のディレクトリ一覧やほかのセッションには現れない。転送したディレクトリを基準にした相対パス操作、端末・FIFO・epoll・procfs の FD 転送は未対応。
+
+<a id="scm-receive"></a>
+#### SCM_RIGHTS の受信者と検査の時点（実装中）
+
+一つのソケットを親子で共有しているとき、どちらが `recvmsg` するかは送信時には決まらない。送信と受信の間に受信者が `setuid` や `execve` を呼ぶこともある。[Supervisor のキュー](../userland/lpr_supervisor/src/unix.c)には転送する記述への参照を置き、取り出したスレッドの資格情報で FD ごとに受信を判定する。
+
+1. `sendmsg` で送信者が指定した各 FD の参照を確保し、ソケットへの送信を検査する。送信者が FD を閉じても、キューは同じ記述を保持する。
+2. `recvmsg` で Supervisor は受信要求の端点から呼出元を確定する。ソケットを作ったプロセス、接続時の相手の資格情報、`SCM_CREDENTIALS` の値は受信者の決定に使わない。
+3. 通常ファイルは [FileD が受信者の資格情報で検査する](filed.md#linux-receive)。FileD を経由しないソケットや pipe、memfd については、Supervisor が開いた主体と対象のラベル、アクセスモードを記述とともに保持し、同じポリシーに照会する。許可された記述だけを受信側の FD 表に入れる。
+4. 受信側は送信側とファイル位置や `O_NONBLOCK` を共有する。`FD_CLOEXEC` は新しい番号ごとの属性で、`MSG_CMSG_CLOEXEC` を指定したときだけ立てる。
+
+たとえば A、B、C の順で送り、B の受信を拒否された場合、本文と A を返し、`msg_flags` に `MSG_CTRUNC` を立てる。通常の受信では B と C の転送用参照を解放する。`MSG_PEEK` はキューに三つとも残し、次に読むスレッドについて再び先頭から検査する。これは [Linux の制御メッセージの取出し](../kobox2/linux-sandbox/net/core/scm.c)と同じ扱いである。
+
+### 新 ABI と既存コードの対応
+
+| 機能 | 新 ABI で使うコードと理由 |
+|---|---|
+| 命令判定 | [既存の Zydis スキャナ](../userland/personality/linux/decoder/patch_scan.c) を共用する。従来の zpoline はアドレス 0 にページを置くため、先頭ページが予約されている新 ABI では [例外入口](../userland/personality/linux/native/traps.c) を使う |
+| システムコール | [旧 dispatch](../userland/personality/linux/runtime/lpr_dispatch.c) は旧 IPC、専用 Thread ページ、サービスごとのプロトコルに依存する。新しい [dispatch](../userland/personality/linux/native/entry.c) では時計、乱数、futex、VM の共通操作を native libc に渡す |
+| ファイル | [Linux の FD 表](../userland/personality/linux/native/files.c) が番号を変換し、[native libc のキュー](../musl/pachaos/syscall/file_queue.c) に接続する。旧サービス群をリンクせずに FileD を使用できる |
+| メモリ | [Linux 側の写像一覧](../userland/personality/linux/native/memory.c) は部分解除と exec の後始末に使う。カーネルには通常の匿名写像、ファイル写像、保護変更として渡す |
+
+### 実装範囲
+
+[Linux 統合試験](build.md#linux-セッションの起動試験) は x86_64 musl の動的リンク、BusyBox の対話入力、子プロセス、TLS、標準シグナル、futex、ファイル写像を対象とする。入力にはパイプまたは [Linux PTY](termd.md) を選べる。[対話試験](../userland/personality/linux/native/tests/terminal_test.py) は二つの Supervisor で同じ PID と PGID を使い、片側だけを停止、再開、終了する。
+
+### スレッドと待機
+
+[clone と clone3](../userland/personality/linux/native/threads.c) のスレッド生成では、Supervisor がセッション内の PID と共通の番号空間から TID を発行する。各 Thread は native pthread として起動し、ゲストの FS、例外スタック、復帰先、シグナルマスク、代替スタックを個別に持つ。Linux の FD 表と写像一覧は同一 Task の全 Thread が共有する。
+
+LPR はシステムコール処理中に共有状態のロックを取る。futex、Subscription、通知の待機中にはロックを解放する。待機中のパイプや epoll は最後の FD が閉じても進行中の操作が参照を保持する。終了時には robust list を処理し、`clear_child_tid` をクリアして待機者を起こす。
+
+現在の対象は musl pthread が使う共有設定。複数 Thread が生きている間の fork は `EAGAIN`、exec は `EBUSY` になる。任意の TID を指定するシグナル配送、PI futex、部分ビットマスクによる futex 起床には未対応。
+
+### 共有メモリと COW
+
+匿名の `MAP_SHARED` は親子で同じ Memory を参照する。[memfd](../userland/personality/linux/native/memfd.c) は Memory の FD と、長さ・オフセット・シールを持つ共有ページで構成する。dup と fork はオフセットを共有し、pread と pwrite は位置を変更しない。FD を閉じても写像が残る間はデータが残る。私有写像の書き込みは COW で分離する。
+
+シールは SEAL、SHRINK、GROW、FUTURE_WRITE に対応する。既存の共有書込み写像を全 Task にわたって調べる WRITE と、memfd の実行可能写像は未対応。
+
+[System V 共有メモリ](../userland/lpr_supervisor/src/sysv_shm.c) のキーと ID は Supervisor ごとに管理する。共有領域と UNIX ソケットの転送窓、pidfd の終了イベント、プロセスのタイマーは Workload Factory で確保する。shmat ごとに一つの参照を持ち、fork で子の分を追加し、shmdt、最後の区間の解除、exec、終了で回収する。IPC_RMID はキーを直ちに解放する。既存の写像は最後の参照がなくなるまで利用できる。部分解除の跡に置かれた別の写像は shmdt の対象に含めない。
+
+`mremap` は匿名私有写像全体の縮小・拡張と空き領域への移動に対応する。`mincore` は各ページの常駐状態を照会する。`MADV_DONTNEED` と `MADV_FREE` は匿名私有ページを即時に破棄する。
+
+[mlock](../userland/personality/linux/native/locked.c) は常駐済みの匿名私有ページを対象とする。重複範囲を一度だけ数え、明示的な破棄を拒否する。未常駐ページを含む場合は EAGAIN。ロックは fork した子や exec 後のイメージに引き継がない。mlockall とロック中の拡張・移動は未対応。
+
+### 資源制限とシステム情報
+
+[資源制限](../userland/personality/linux/native/resources.c) はプロセス単位で保持する。RLIMIT_NOFILE は Linux FD の新規割り当て、RLIMIT_MEMLOCK はロックするページの合計に適用する。ほかの上限は値の保持のみ。Factory の予算は別に適用される。getrusage は実行時間を返し、子については回収した時点で累積する。
+
+スケジューラの照会では SCHED_OTHER と優先度 0 を返す。リアルタイム方針への変更、Linux capability の追加、名前空間作成、時刻変更、mount、reboot は許可しない。membarrier の QUERY は 0。seccomp フィルタは未実装。
+
+### /proc・/dev・/sys
+
+[パス解決](../userland/personality/linux/native/virtual.c) は Linux Task 内で行う。仮想ディレクトリに対する openat、stat、readlink、getdents64、chdir は同じ名前空間を参照する。/proc は LPR と Supervisor だけで解決する。/sys と /dev は組み込み項目を優先し、そのほかの名前をセッションの FileD 接続で引く。両方が持つディレクトリを開くと、同名の項目を一つにまとめる。FileD の一覧取得には GETDENTS が必要。
+
+| パス | 情報源と見える範囲 |
+|---|---|
+| `/proc/<pid>` | [Supervisor のプロセス表](../userland/lpr_supervisor/src/jobs.c) にある同一セッションの PID。stat、status、comm、cmdline、exe、task、mounts を公開する。ゾンビは回収まで残る |
+| `/proc/self`、`/proc/thread-self` | 呼出元の PID と TID。task ディレクトリには実際に割り当てた TID が並び、終了すると消える |
+| `/proc/self/fd`、`maps`、`cwd` | 自分の Linux FD、ゲストの ELF・スタック・mmap 領域、作業ディレクトリ。LPR 内部の管理 FD や例外スタックは含まない |
+| `/dev` | null、zero、full、random、urandom、fd、stdin、stdout、stderr、tty。乱数は native の乱数源、tty はセッションの [termd](termd.md) を使う |
+| `/sys/devices/system/cpu` | カーネルの CPU 数から online、present、possible、cpuN/online を読み取り専用で公開する |
+
+[procfs](../userland/personality/linux/native/procfs.c) はテキストとディレクトリ一覧を開いた時点で作成する。読み取り位置は dup・fork で共有する。実行パスと argv は合わせて最大 8192 バイト。Supervisor は全断片を受信してから公開し、読み取り中に exec が入った場合は異なるイメージの断片をつなげず EAGAIN を返す。別の実 UID のプロセスの cmdline と exe は、呼出元のファイルシステム UID が 0 の場合に参照できる。
+
+[システム統計](../userland/personality/linux/native/statistics.c) はマシン全体の値を使う。CPU ごとに `system.usage` を読み、user、kernel、idle、IRQ の累積時間を /proc/stat では 100 Hz、/proc/uptime の第 2 欄では全 CPU の idle 秒数に変換する。CPU 間の取得時刻には差がある。cpuinfo は呼び出した CPU の CPUID からモデルと主な機能を取得する。meminfo の MemFree と MemAvailable はどちらも通常割当可能なページ数を使う。各サーバーのキャッシュや回収可能量は集計していない。
+
+/sys/bus/pci/devices には [FileD](filed.md) が公開したストレージの PCI 関数が並ぶ。公開範囲は接続先のファイルシステムと資格情報で決まる。同じ公開ツリーを共有するセッションには同じ属性が見える。CPU ホットプラグや sysfs 経由の設定変更には未対応。プロセス状態は停止中とゾンビ以外を R で表示する。
+
+### 資格情報と FileD
+
+現在の [Supervisor](../userland/lpr_supervisor/src/credentials.c) はプロセスごとに実・実効・保存・ファイルシステム用の UID/GID、補助グループ、umask を保持する。fork は親の値をコピーし、exec は保存 ID を実効 ID で更新する。変更の許可は変更前の資格情報で判定する。補助グループは一つの IPC メッセージに収まる 5 件まで。
+
+[Linux 側](../userland/personality/linux/native/credentials.c) の読取りには直近の応答を使う。変更時は Supervisor が新しい FileD 受付端を取得し、応答で渡せた場合にだけ状態を更新する。既存 FD は取得時のファイル端点を使い、新しい open には新しい資格情報が適用される。シグナル送信時は送信元の実 UID または実効 UID と宛先の実 UID または保存 UID を比較する。実効 UID 0 と同一セッション内の SIGCONT は例外となる。
+
+[ファイル属性とパス操作](../userland/personality/linux/native/metadata.c) は FileD の既存のストレージ操作に接続する。renameat と linkat はそれぞれの dirfd を基準にし、symlinkat のリンク先は入力どおりに保存する。属性変更には FileD の SETATTR が必要。拡張属性の保存・取得は EOPNOTSUPP を返す。
+
+現在の [capget と capset](../userland/personality/linux/native/resources.c) は空の集合だけを扱う。[FileD への登録](../userland/filed/src/subscription.c)でも Linux capability は空になる。[スレッドの資格情報](#linux-credentials)と [exec 時の権限遷移](#exec-credentials)は実装中。`task.replace` による exec と完全なシグナルフレームは未実装。
+
+以下は Linux 実行環境全体の設計を示す。
+
+**一つの Linux 実行環境に一つの Session Factory と一つの lpr_supervisor を割り当てる。** 一つの Supervisor の下で複数の利用者が[ログイン](sessiond.md#linux-login)できる。デスクトップと SSH を別々に起動した場合は、それぞれに PID 1 があり、片方の停止はもう片方のプロセスや予算に影響しない。
 
 ## 1. 所有関係
 
@@ -81,7 +239,7 @@ Root Factory
 | 主体 | 所有する状態 | 操作 |
 |---|---|---|
 | [root](root-service.md) | システム起動構成、全体の予算 | Sessions Factory を作成し、sessiond に DELEGATE を渡す |
-| sessiond | ログインとセッションの対応、Factory と Job の管理 FD、Supervisor の Task FD | 予算とサービス権限を配り、終了と最終回収を確認する |
+| sessiond | セッション識別子、Factory と Job の管理 FD、Supervisor の Task FD | 予算とサービス権限を配り、終了と最終回収を確認する |
 | lpr_supervisor | 自セッションの PID 表、資格情報、親子関係、待機者、プロセスグループ、終了結果 | プロセス操作を仲介し、Linux の観測結果を確定する |
 | 各 Linux Task 内の LPR | 呼出スレッドの実行文脈、Linux FD 表、アドレス空間の管理情報 | Linux syscall を処理し、プロセス間の調停が必要な操作を Supervisor に依頼する |
 | FileD などの提供側 | 登録したクライアント、サービス固有の資源 | 委譲した端点ごとに要求を受け、接続終了時に参照を回収する |
@@ -146,7 +304,7 @@ Workload が上限に達したら、新しい Task やページを必要とす�
 | GPU、入力、音声 | ログイン先の許可に従う | 既定では配布しない |
 | ネットワーク | A のポリシー | B のポリシー |
 
-[FileD](../userland/filed/README.md) の現在の管理端には実行用 open や資格情報変更の権限がある。管理端の複製を各 Supervisor に配ると、他セッションの登録に触れられる。最初は管理端を持つ信頼済みの起動側が発行を仲介し、Supervisor には自セッションの対象だけを指定できる窓口を渡す。FileD に登録するクライアント ID と Linux PID の対応はセッションごとに保持する。
+[FileD](filed.md) の管理端は root が保持する。Supervisor は起動側から受け取った IDENTITY 付きの端点で、その操作権の範囲内の受付端を発行する。Linux Task に渡る受付端には IDENTITY がない。
 
 同じ UID や同じパスのファイルを意図して共有する場合もある。別々の端点だけではファイルツリー、ネットワーク、デバイス内部の状態は分離されない。名前空間やアクセス範囲は提供側の機能と配布ポリシーで決める。セッション間で明示的に転送した FD の寿命も追跡対象になる。
 
@@ -159,7 +317,7 @@ stateDiagram-v2
     Starting --> Running: Supervisor と PID 1 が起動
     Allocating --> Draining: 確保失敗
     Starting --> Draining: 起動失敗
-    Running --> Stopping: logout または PID 1 終了
+    Running --> Stopping: 停止要求または PID 1 終了
     Running --> Draining: Supervisor 消失
     Stopping --> Draining: 終了合意または期限到達
     Draining --> Retained: 残存参照あり
@@ -168,14 +326,14 @@ stateDiagram-v2
     Closed --> [*]
 ```
 
-1. sessiond は認証済みの主体、起動対象、サービスの許可リスト、K/U 上限を受け取る。ログインごとにセッション識別子を発行する。UID は識別子の代わりに使わない。
+1. sessiond は管理端で起動対象、サービスの許可リスト、K/U 上限を受け取る。生成ごとにセッション識別子を発行する。UID は識別子の代わりに使わない。
 2. Session Factory から二つの子 Factory を作る。sessiond は自分の所属 Job の下に Session Job、その下に Workload Job を作り、終了監視を用意する。
 3. Supervisor Factory に課金して Session Job 直下に Supervisor を起動する。初期 FD には自己 Task、sessiond との専用端点、Workload Factory と Workload Job の USE、許可したサービスの窓口を入れる。
 4. Supervisor は PID 表と永続購読を用意し、管理要求を受けられることを通知する。sessiond は初期プログラム、引数、環境、資格情報と標準入出力を渡す。
 5. Supervisor は Workload Factory と Workload Job を明示して PID 1 の Task を作り、実行イメージと初期 Thread を準備する。Supervisor が終了を購読してから Thread を開始する。
 6. PID 1 の起動確定をもって Running を通知する。起動途中の切断や期限切れは、公開済みの FD と起動済み Task を記録に従って回収する。
 
-同じセッション識別子のまま Supervisor だけを再起動しない。プロセス表を失った場合は元のセッションを回収し、新しいログインとして作り直す。
+同じセッション識別子のまま Supervisor だけを再起動しない。プロセス表を失った場合は元のセッションを回収し、新しい識別子で作り直す。
 
 ## 5. Supervisor 内の状態
 
@@ -184,12 +342,12 @@ stateDiagram-v2
 | 記録 | 内容 | 解放条件 |
 |---|---|---|
 | セッション | sessiond との端点、Workload FD、起動ポリシー、受付状態 | 全登録と未完了要求の整理後 |
-| プロセス | PID、再利用を識別する世代、親、PGID、SID、資格情報、Task FD、サービス登録 | 終了結果の消費または自動回収後 |
-| スレッド | TID、所属プロセス、スレッド宛て配送に必要な参照 | スレッド終了時 |
+| プロセス | PID、再利用を識別する世代、親、PGID、SID、Task FD、サービス登録 | 終了結果の消費または自動回収後 |
+| スレッド | TID、所属プロセス、資格情報への参照、スレッド宛て配送に必要な参照 | スレッド終了時 |
 | 待機 | 呼出元、対象条件、返信権、取消状態 | 返信、取消、呼出元終了のいずれか一度 |
 | 生成途中の子 | 予約 PID、親、操作識別子、取得済み FD、開始状態 | プロセス表への移行または取消時 |
 
-Linux の `setsid()` はこの表の SID とプロセスグループを変更する。ログインに対応する Session Factory と Supervisor の選択は変わらない。
+Linux の `setsid()` はこの表の SID とプロセスグループを変更する。Session Factory と Supervisor の選択は変わらない。ここでの SID は端末のジョブ制御に使うセッション ID である。SELinux の security ID とは別に管理する。
 
 ```mermaid
 stateDiagram-v2
@@ -210,7 +368,79 @@ stateDiagram-v2
 
 PID はセッション内でのみ一意。遅延した通知の照合には PID と登録世代を使う。送信元は受信端点の登録から確定する。別セッションに同じ番号の PID がいても、検索、kill、wait の探索先を広げない。
 
+<a id="linux-credentials"></a>
+### スレッドの資格情報（実装中）
+
+たとえば、実 UID が 1000、実効 UID と保存 UID が 0 のプログラムは、`seteuid(1000)` の後でも保存 UID を使って `seteuid(0)` で戻れる。三つの UID を全て 1000 に変えた場合、0 に戻るには `CAP_SETUID` が要る。LPR は変更したい値を渡し、Supervisor が変更前の ID と権限から可否を決める。
+
+| 保持するもの | 使う操作 |
+|---|---|
+| 実・実効・保存 UID と GID | `getresuid`、`setresuid`、一時的な権限変更、シグナルの宛先検査 |
+| ファイルシステム用 UID と GID、補助グループ | [FileD の利用端](filed.md#linux-credentials)で行うパス検索、作成、属性変更 |
+| Linux capability の五つの集合、`securebits`、`no_new_privs` | 特権操作、ID 変更に伴う権限の増減、実行ファイルからの権限取得 |
+| 現在と直前の SELinux コンテキスト、次の exec とオブジェクト作成時の指定 | ドメイン遷移、ファイルの作成、プロセス間の操作 |
+
+Supervisor は専用端点の登録からプロセスと世代を特定し、そのプロセスに属する TID と登録世代から資格情報を引く。別の Supervisor の PID や再利用された TID はこの登録に一致しない。同一 Task のスレッドはアドレス空間とネイティブ FD 表を共有する。スレッドごとの値は Linux のシステムコールが参照する状態であり、相互に隔離する単位は Task である。
+
+同じ値を持つスレッドは一つの記録を参照できる。変更時は旧記録で許可を判定し、新しい記録と FileD の登録を用意する。準備中に呼出元が終了したり、元の世代が変わった場合は準備した参照を返す。成功した変更だけを次の要求から参照する。`umask` は作業ディレクトリと同じく `CLONE_FS` で共有する。
+
+#### ID と補助グループ
+
+- `CAP_SETUID` を使える呼出元の `setuid` は実・実効・保存 UID をまとめて変える。権限がなければ実 UID または保存 UID を実効 UID に選べる。`setresuid` は指定のある欄だけを変え、権限がなければ変更前の三つの ID から選ぶ。GID にも `CAP_SETGID` で同じ規則を適用する。
+- 実効 ID を変えるとファイルシステム用 ID も更新する。`setfsuid` と `setfsgid` はファイルシステム用の値だけを対象とし、許可されなかった場合も変更前の値を返す。
+- `setgroups` には `CAP_SETGID` が要る。上限は [NGROUPS_MAX](../kobox2/linux-sandbox/include/uapi/linux/limits.h) の 65,536 件。0 件で全て外す。件数と領域長を照合し、共有メモリから全件を取り込んでから置き換える。途中の失敗でグループの一部だけを残さない。`getgroups(0, NULL)` は必要件数を返し、正の指定件数が足りなければ `EINVAL` を返す。
+
+Linux のシステムコールで値を変える対象は呼出スレッドである。POSIX の `setuid()` をプロセス全体に適用する libc は、各スレッドで同じ変更を実行する。
+
+#### Linux capability
+
+| 集合 | `/proc/<pid>/status` | 意味 |
+|---|---|---|
+| Permitted（P） | `CapPrm` | 自分の Effective に移せるビット |
+| Effective（E） | `CapEff` | 現在の操作の権限検査に使うビット |
+| Inheritable（I） | `CapInh` | exec 時に実行ファイルの Inheritable と組み合わせるビット |
+| Bounding（B） | `CapBnd` | ファイルの Permitted から取得でき、また Inheritable に新たに追加できる範囲 |
+| Ambient（A） | `CapAmb` | 通常のプログラムを exec した後にも有効にするビット |
+
+PID 1 の初期値は起動元が許可したプロファイルから取る。初期の I と A は空とし、P と E は B の範囲内で与える。たとえば利用者 ID の切替を行うログインプログラムには `CAP_SETUID` と `CAP_SETGID` が要る。FileD の発行端やデバイスの FD をこれらのビットに変換する処理はない。
+
+`capget` は指定したスレッドの P、E、I を返す。`capset` で変更できるのは自分の三集合で、変更後も E ⊆ P を満たす必要がある。P は追加できない。I に追加するビットは B に含まれ、`CAP_SETPCAP` がなければ変更前の P にも含まれていなければならない。P または I から外れたビットは A からも外す。許可されない変更は `EPERM` で全体を拒否する。
+
+SELinux が有効なときは `process:getcap`、`process:setcap` を照会と変更のそれぞれで検査する。ビットを使う時点でも、呼出元のドメインに対応する `capability` または `capability2` クラスの許可を要する。
+
+| `prctl` | 変更の効果 |
+|---|---|
+| `PR_CAPBSET_READ`、`PR_CAPBSET_DROP` | B のビットを調べる。削除には `CAP_SETPCAP` が要る。削除しても既存の P、E、I は維持し、子孫も B へ戻せない |
+| `PR_CAP_AMBIENT` | 照会、追加、削除、全消去。追加には P と I の両方が必要で、`NO_CAP_AMBIENT_RAISE` が立っていれば拒否する |
+| `PR_SET_SECUREBITS`、`PR_SET_KEEPCAPS` | UID 0 の扱いと UID 変更時の補正を指定する。ロックした設定は子孫でも変更できない |
+| `PR_SET_NO_NEW_PRIVS` | 一度立てると解除できない。fork と exec を越えて維持し、`NoNewPrivs` に表示する |
+
+通常は実効 UID が 0 から非 0 に変わると E を空にし、0 に戻ると P を E にコピーする。実・実効・保存 UID の最後の 0 が外れると P、E、A を空にする。`KEEP_CAPS` はこのとき P を残す。`NO_SETUID_FIXUP` は UID 変更に伴う補正を止める。ファイルシステム用 UID だけを変える場合の補正は、[Linux の commoncap](../kobox2/linux-sandbox/security/commoncap.c) が定めるファイル操作用のビットに限る。
+
+たとえば E から `CAP_SETUID` を外しても P に残っていれば、自分の `capset` で E に戻せる。P からも外すと同じ操作では戻せない。さらに B から外せば、そのビットをファイルの Permitted から取り直す経路も閉じる。
+
+<a id="selinux-context"></a>
+#### SELinux コンテキストの照会と変更
+
+[LPR の procfs](../userland/personality/linux/native/procfs.c) は `/proc/thread-self/attr/` と `/proc/<pid>/task/<tid>/attr/` を対象スレッドに結び付ける。`/proc/self/attr/` から自分の属性を操作する場合も呼出スレッドを使う。別プロセスへの照会には Supervisor の可視範囲と SELinux の `process:getattr` を適用する。
+
+| 属性 | 読み書きの意味 |
+|---|---|
+| `current`、`prev` | 現在と直前のコンテキスト。`prev` は読取専用。`current` の変更には `setcurrent`、`dyntransition` とスレッド間の共有状態の検査が要る |
+| `exec` | [setexeccon](https://man7.org/linux/man-pages/man3/setexeccon.3.html) が指定する次の実行先。設定には `process:setexec` を検査する。解除するとポリシーの既定の遷移に戻る |
+| `fscreate`、`keycreate`、`sockcreate` | ファイル、鍵、ソケットを新規作成するときの指定。各属性の設定権を検査する。既存の対象のラベルは変わらない |
+
+`/sys/fs/selinux` は [kobox2 のポリシー](kobox2-design.md#selinux)に接続する。libselinux は `enforce`、`policyvers`、`mls`、`class/` から現在の状態とクラスの定義を読み取る。[selinuxfs](../kobox2/linux-sandbox/security/selinux/selinuxfs.c) の `context`、`access`、`create`、`relabel`、`user` では、同じ FD に問い合わせを書いて結果を読む。並行する問い合わせの応答は開いた記述ごとに保持する。照会で許可を得た後も、対象を操作する時点で改めて検査する。
+
+#### UNIX ソケットとシグナル
+
+ソケットは作成時のラベルを保持する。接続時には発信側から待受側への `unix_stream_socket:connectto`、データグラムの送信時には宛先への `unix_dgram_socket:sendto` を検査する。`SO_PEERSEC` は接続相手のセキュリティコンテキストを返す。ソケット自体への許可があっても、同時に送った [SCM_RIGHTS](#scm-receive) の各 FD には受信時の検査がある。
+
+シグナルは送信時のスレッドと対象プロセスから判定する。権限の照合と配送は[待機と同じプロセス表](#signal-permission)を使う。
+
 ### fork と clone
+
+**資格情報の継承（実装中）**　子は呼出スレッドの ID、補助グループ、五つの集合、`securebits`、`no_new_privs` と SELinux の属性を引き継ぐ。次の exec の指定も親子それぞれに残る。子が先に exec しても親の指定は消費しない。
 
 1. 親の LPR が生成を要求する。Supervisor は親の生存、受付状態、登録上限を確認し、PID と操作記録を予約する。
 2. `task.clone` は自己 Task に対する操作なので親 Task が呼ぶ。既定の Workload を選ぶ。生成直後の子には Thread がない。
@@ -218,11 +448,45 @@ PID はセッション内でのみ一意。遅延した通知の照合には PID
 4. 開始権を持つ側が初期 Thread を一度だけ開始する。開始直後に終了しても記録が残るよう、終了監視を先に登録する。開始に失敗したら PID とサービス登録を取り消す。
 5. 親に子 PID、子に 0 を返す。開始後に親の返信先が消失した場合は実行中の子を孤児として扱い、再送で二重に起動しない。
 
-同じアドレス空間を共有する Linux Thread の生成は既存 Task への Thread 追加として扱う。PID 名前空間と Workload は共通になる。各 clone フラグの受け入れ条件は LPR と合わせて実装する。
+同じアドレス空間を共有する Linux Thread は既存 Task に追加する。PID 名前空間と Workload は共通になる。スレッド生成には CLONE_VM、CLONE_THREAD、CLONE_SIGHAND、CLONE_FILES、CLONE_FS の組を要求する。
 
 ### exec
 
-自己 Task の EXEC を使う。LPR が同じ Workload Factory と所属 Job に準備用 Task を作り、イメージと初期文脈を検査してから `task.replace` を呼ぶ。PID、親、所属グループ、既定 Factory は維持する。成功時には旧文脈に復帰しないので、新しいイメージの起動経路から完了を通知する。失敗時は準備用参照を返し、元のプログラムを継続する。交換後に起動通知が来ず終了した場合は Task の終了結果を優先する。
+通常のイメージ交換には自己 Task の EXEC を使う。LPR が同じ Workload Factory と所属 Job に準備用 Task を作り、イメージと初期文脈を検査してから [`task.replace`](kernel/task.md) を呼ぶ。PID、親、所属グループ、既定 Factory は維持する。成功時には旧文脈に復帰しないので、新しいイメージの起動経路から完了を通知する。失敗時は準備用参照を返し、元のプログラムを継続する。交換後に起動通知が来ず終了した場合は Task の終了結果を優先する。
+
+<a id="exec-credentials"></a>
+#### 実行ファイルと権限の遷移（実装中）
+
+Supervisor は呼出スレッドの資格情報と [FileD が開いた実行ファイル](filed.md#linux-exec)を組にして扱う。ファイル名を引き直すと、検査した後に別の inode に差し替わることがある。所有者、モード、file capability、SELinux ラベル、マウントの属性と、ロードする内容は同じ参照から取得する。
+
+1. 旧資格情報で実行を検査する。set-user-ID と set-group-ID が有効なら実効 UID と GID を対応する所有者とグループに変える。スクリプト自身の set-ID ビットは無視する。`nosuid` と `no_new_privs` の下では set-ID や file capability による昇格を認めない。
+2. 下記の規則で Linux capability と SELinux の遷移先を求める。新しい実効 ID を保存 ID とファイルシステム用 ID に反映する。実 ID と補助グループは維持する。動的リンカに安全な起動が必要な場合は補助ベクトルの `AT_SECURE` を立てる。
+3. `FD_CLOEXEC` の付いた FD を継承対象から外す。ドメインが変わる場合は、残りの各記述を遷移先で使えるか検査し、拒否された記述を新しいプログラムに渡さない。FileD の利用端と Direct Queue も遷移先の登録に切り替える。
+4. 成功したスレッドだけを残す。`prev` に遷移前のコンテキストを記録し、`exec`、`fscreate`、`keycreate`、`sockcreate` の指定と `KEEP_CAPS` を消す。`no_new_privs` は残る。
+
+**実行ファイルの capability**　`security.capability` が持つ Permitted を Fp、Inheritable を Fi、実効化フラグを Fe とする。UID 0 の特例がない場合は [Linux の規則](https://man7.org/linux/man-pages/man7/capabilities.7.html)で次の値を求める。
+
+```text
+A' = set-ID による ID 変更または file capability があれば空集合、それ以外は A
+P' = (I ∩ Fi) ∪ (Fp ∩ B) ∪ A'
+E' = Fe が立っていれば P'、それ以外は A'
+I' = I
+B' = B
+```
+
+たとえば `CAP_NET_BIND_SERVICE` だけを Fp に持ち、Fe が立つ実行ファイルでは、B にそのビットがあれば起動時の E に入る。file capability を適用する際、Fe が立っているのに Fp の全ビットを取得できない場合は `EPERM` を返す。UID 0 に対するファイル側の集合の補正と、`NOROOT` でこの補正を止める処理は [commoncap](../kobox2/linux-sandbox/security/commoncap.c) に従う。
+
+**SELinux の遷移**　`exec` に指定があればそのコンテキストを、空なら現在のドメインと実行ファイルの型からポリシーが選ぶ遷移先を使う。次の検査は [Linux の exec フック](../kobox2/linux-sandbox/security/selinux/hooks.c) と同じ主体と対象で行う。
+
+| 場合 | 検査 |
+|---|---|
+| 同じドメインで実行 | 現在のドメインから実行ファイルへの `file:execute_no_trans` |
+| ドメインを変更 | 旧ドメインから新ドメインへの `process:transition` と、新ドメインから実行ファイルへの `file:entrypoint` |
+| `no_new_privs` または `nosuid` で許されない遷移 | 明示指定なら失敗。既定の遷移なら元のドメインで実行できるかを検査 |
+
+**新しい権限を受け取る Task**　自己 Task の EXEC を持つプログラムは、自分で用意した空間に移ることができる。そこで、権限の取得やドメイン変更を伴う exec では、Supervisor が同じ Workload 内に新しい Task を用意し、検査済みのイメージと初期 FD をそこに置く。旧 Task には新しい Task の MAP、起動権、変更後の利用端を渡さない。LPR から届く exec 完了通知だけでは権限を追加できない。
+
+準備中の失敗では新しい Task と登録を破棄し、元のプログラム、FD、資格情報と次の exec の指定を保つ。切替前に資格情報の世代、対象ファイルとポリシーの判定がまだ有効かを確認する。切替時は旧 Task の実行を止め、同じ Linux PID の監視先と端点を新しい Task に移す。親の `wait` や pidfd には旧 Task の終了を通知しない。切替後に初期 Thread を開始できなければ、その PID の終了として親に通知する。
 
 ### wait、終了、シグナル
 
@@ -230,6 +494,11 @@ PID はセッション内でのみ一意。遅延した通知の照合には PID
 - 待機対象に一致する親へ結果を一度だけ渡す。待機者が消えたときは未配送の結果を残す。子がなく待てない場合と、子が実行中で WNOHANG を指定された場合を区別する。
 - 通常の親が終了した場合は生存する子をセッション内の PID 1 に引き取らせる。PID 1 の終了はセッション停止の契機とする。
 - シグナルは自セッションの PID、TID、プロセスグループから対象を絞り、資格情報と Linux の配送条件を確認する。Task への通知と強制終了の CONTROL は別々に扱う。
+
+<a id="signal-permission"></a>
+#### シグナルの送信権（実装中）
+
+他プロセスへの送信は送信元の実 UID または実効 UID と対象の実 UID または保存 UID の一致、`CAP_KILL`、同じ Linux セッション内の `SIGCONT` のいずれかを要する。さらに SELinux の `process` クラスでシグナルの種類に応じた権限を検査する。`kill(pid, 0)` は `signull` を検査して配送せずに返る。`pidfd_send_signal` でも送信時の資格情報を使う。
 
 ## 6. 停止、障害、残存参照
 

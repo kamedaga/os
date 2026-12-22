@@ -32,6 +32,19 @@ class Profiles(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 self.profile(invalid)
 
+    def test_session_delegation(self):
+        config = (
+            'self=["SPAWN"]\nsessions={bytes=1024,pages=4}\n'
+            'provides=[{name="control",fd=7,capacity=4,rights=["RECV","WAIT"]}]\n'
+            'uses=[{from="b.ptmx",fd=8,rights=["TRANSFER","CALL"]}]\n'
+            '[service.b]\nimage="test.c"\n'
+            'provides=[{name="ptmx",fd=5,capacity=4,rights=["RECV","WAIT"]}]')
+        self.profile(config)
+        client = '\n[service.c]\nimage="test.c"\nuses=[{from="a.control",fd=5,rights=["CALL","TRANSFER"]}]'
+        for invalid in (config.replace('"TRANSFER","CALL"', '"SEND","TRANSFER"'), config + client):
+            with self.assertRaises(ValueError):
+                self.profile(invalid)
+
     def test_storage(self):
         owner = 'storage=true\nself=["SPAWN"]\n'
         port = 'provides=[{name="files",fd=7,rights=["RECV","WAIT"],capacity=8}]'
@@ -39,6 +52,9 @@ class Profiles(unittest.TestCase):
         plan = self.profile(owner + port + app)
         self.assertEqual(list(plan.order), ["a", "app"])
         self.assertNotIn("app", plan.images)
+        for fd in (9, 10):
+            with self.assertRaises(ValueError):
+                self.profile(owner + port.replace("fd=7", f"fd={fd}"))
         for body in ("storage=true", owner + port.replace("fd=7", "fd=5"),
                      owner + app, owner + '[service.b]\nimage="test.c"\n' + owner):
             with self.subTest(body=body), self.assertRaises(ValueError):
@@ -49,7 +65,16 @@ class Profiles(unittest.TestCase):
         port = 'provides=[{name="files",file_manager=true,fd=7,rights=["RECV","WAIT"],capacity=8}]'
         client = '\n[service.app]\nimage="test.c"\nuses=[{from="a.files",fd=5,rights=["CALL"]}]'
         self.assertEqual(list(self.profile(owner + port + client).order), ["a", "app"])
-        for body in (port, owner + port.replace("fd=7", "fd=8"),
+        extra = client.replace('fd=5', 'fd=9,file_rights=["GETDENTS","REMOVE","SETATTR","RENAME"]')
+        self.profile(owner + port + extra)
+        delegated = client.replace('"CALL"', '"CALL","TRANSFER"')
+        self.profile(owner + port + delegated)
+        with self.assertRaises(ValueError):
+            self.profile(owner + port.replace("file_manager=true,", "") + delegated)
+        duplicate = client.replace('}]', '},{from="a.files",fd=6,rights=["CALL"]}]')
+        for body in (owner + port + duplicate, owner + port + extra.replace("REMOVE", "SPAWN"),
+                     owner + port.replace("file_manager=true,", "") + extra,
+                     port, owner + port.replace("fd=7", "fd=8"),
                      owner + port.replace(',"WAIT"', ''),
                      owner + port.replace('["RECV","WAIT"]', '1'),
                      owner + port + client.replace('"CALL"', '"CALL","SEND"')):

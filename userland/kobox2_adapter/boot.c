@@ -460,11 +460,15 @@ void ph_boot_log_irq_ready(unsigned long received,
 
 static void console_write(void *context, const char *text, size_t length) {
     (void)context;
-#if PH_ARENA_LAZY
+#if PH_ARENA_LAZY || PH_SANDBOX_PTY
     /* Attribute supply/discard evidence to the sandbox that emitted it. One
      * syscall keeps the prefix and Linux log record together on serial. */
+#if PH_SANDBOX_PTY
+    const char *prefix = "[termd] ";
+#else
     const char *prefix = PH_SANDBOX_FS ? "[storage] " :
         (PH_SANDBOX_WIFI ? "[wifi] " : (PH_SANDBOX_POWER ? "[power] " : "[gpu] "));
+#endif
     char record[2048];
     size_t prefix_size = strlen(prefix);
     if (length <= sizeof(record)-prefix_size) {

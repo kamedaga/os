@@ -1,0 +1,13 @@
+name: dev
+resources:
+  memory: 96MiB
+  kernel: 40MiB
+services:
+  filed:
+    mode: sandbox
+    policy:
+      read_only: true
+  termd:
+    mode: sandbox
+    policy:
+      max_ptys: 4

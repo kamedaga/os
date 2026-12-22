@@ -3,8 +3,7 @@
 
 #include <errno.h>
 #include <limits.h>
-#include <pacha/ipc.h>
-#include <pacha/status.h>
+#include <string.h>
 #include <stdlib.h>
 #include <time.h>
 
@@ -23,7 +22,7 @@ typedef struct lprs_shm_segment {
     struct lprs_shm_segment *next;
     lprs_shm_stat_t stat;
     int32_t id;
-    pacha_fd_t vmo;
+    int memory;
     unsigned removed;
 } lprs_shm_segment_t;
 
@@ -33,8 +32,8 @@ struct lprs_shm_attachment {
     uint64_t count;
 };
 
-/* All registry operations run on the supervisor's dispatch thread. The VMO
- * outlives IPC_RMID until its last attachment (including fork copies) drops. */
+/* Supervisor のイベントループだけが表を更新する。IPC_RMID ではキーだけを
+ * 解放し、fork で継承した分も含む最後の detach まで Memory を保持する。 */
 static lprs_shm_segment_t *segments;
 static unsigned segment_count;
 static uint32_t next_id = 1;
@@ -83,7 +82,7 @@ static void retire_if_unused(lprs_shm_segment_t *segment)
     lprs_shm_segment_t **link = &segments;
     while (*link != segment) link = &(*link)->next;
     *link = segment->next;
-    (void)pacha_fd_close(segment->vmo);
+    (void)pacha_sys_fd_close(segment->memory);
     free(segment);
     --segment_count;
 }
@@ -93,7 +92,7 @@ static uint64_t page_length(uint64_t bytes)
     return (bytes + SHM_PAGE_SIZE - 1) & ~(uint64_t)(SHM_PAGE_SIZE - 1);
 }
 
-static int get_segment(const lprs_shm_caller_t *caller, const lprs_shm_request_t *request,
+static int get_segment(const lprs_shm_caller_t *caller, const struct shm_query *request,
     uint64_t *result)
 {
     const int32_t key = request->id_or_key;
@@ -117,14 +116,12 @@ static int get_segment(const lprs_shm_caller_t *caller, const lprs_shm_request_t
     if (segment_count == SHM_SEGMENT_LIMIT || next_id > INT32_MAX) return -ENOSPC;
     lprs_shm_segment_t *s = calloc(1, sizeof(*s));
     if (!s) return -ENOMEM;
-    s->vmo = pacha_vmo_create(page_length(request->size),
-        PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_TRANSFER |
-            PACHA_FD_RIGHT_MAP_READ | PACHA_FD_RIGHT_MAP_WRITE,
-        PACHA_VMO_CREATE_ZERO_ON_DEMAND);
-    if (s->vmo < 16) {
-        const int error = s->vmo < 0 ? pacha_kernel_status_to_errno(s->vmo) : -EIO;
+    unsigned access = PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER;
+    struct pacha_alloc alloc = {{LPRS_FACTORY, 0, access}, page_length(request->size)};
+    s->memory = pacha_sys_memory_create(alloc);
+    if (s->memory < 0) {
         free(s);
-        return error;
+        return -ENOMEM;
     }
     s->id = (int32_t)next_id++;
     s->stat = (lprs_shm_stat_t){
@@ -140,7 +137,7 @@ static int get_segment(const lprs_shm_caller_t *caller, const lprs_shm_request_t
 }
 
 static int attach_segment(const lprs_shm_caller_t *caller, lprs_shm_segment_t *segment,
-    unsigned flags, uint64_t *result, pacha_fd_t *mapping, uint64_t *rights)
+    unsigned flags, uint64_t *result, int *mapping, uint64_t *rights)
 {
     if (flags & ~SHM_READONLY) return -EINVAL;
     const int writable = !(flags & SHM_READONLY);
@@ -157,9 +154,8 @@ static int attach_segment(const lprs_shm_caller_t *caller, lprs_shm_segment_t *s
     segment->stat.atime = now_seconds();
     segment->stat.lpid = caller->pid;
     *result = page_length(segment->stat.size);
-    *mapping = segment->vmo;
-    *rights = PACHA_FD_RIGHT_CLOSE | PACHA_FD_RIGHT_MAP_READ |
-        (writable ? PACHA_FD_RIGHT_MAP_WRITE : 0);
+    *mapping = segment->memory;
+    *rights = PACHA_R_READ | (writable ? PACHA_R_WRITE : 0);
     return 0;
 }
 
@@ -178,8 +174,9 @@ static void drop_attachment(lprs_shm_attachment_t **link, uint64_t count, int32_
     retire_if_unused(segment);
 }
 
-int lprs_shm_request(const lprs_shm_caller_t *caller, lprs_shm_request_t *request,
-    uint64_t *result, pacha_fd_t *mapping, uint64_t *rights)
+static int request_shm(const lprs_shm_caller_t *caller, const struct shm_query *request,
+    struct shm_answer *answer,
+    uint64_t *result, int *mapping, uint64_t *rights)
 {
     if (request->reserved) return -EINVAL;
     if (request->operation == LPRS_SHM_GET) return get_segment(caller, request, result);
@@ -197,13 +194,15 @@ int lprs_shm_request(const lprs_shm_caller_t *caller, lprs_shm_request_t *reques
     }
     case LPRS_SHM_STAT:
         if (!caller_access(caller, &segment->stat, 4)) return -EACCES;
-        request->stat = segment->stat;
+        answer->stat = segment->stat;
         return 0;
     case LPRS_SHM_SET:
         if (!caller_owns(caller, &segment->stat)) return -EPERM;
-        segment->stat.uid = request->stat.uid;
-        segment->stat.gid = request->stat.gid;
-        segment->stat.mode = (segment->stat.mode & ~SHM_IPC_MODE) | (request->stat.mode & SHM_IPC_MODE);
+        if (caller->uid && ((request->uid != segment->stat.uid && request->uid != caller->uid) ||
+            (request->gid != segment->stat.gid && !caller_in_group(caller, request->gid)))) return -EPERM;
+        segment->stat.uid = request->uid;
+        segment->stat.gid = request->gid;
+        segment->stat.mode = (segment->stat.mode & ~SHM_IPC_MODE) | (request->mode & SHM_IPC_MODE);
         segment->stat.ctime = now_seconds();
         return 0;
     case LPRS_SHM_REMOVE:
@@ -220,8 +219,7 @@ int lprs_shm_request(const lprs_shm_caller_t *caller, lprs_shm_request_t *reques
 
 int lprs_shm_inherit(lprs_shm_attachment_t **child, const lprs_shm_attachment_t *parent)
 {
-    /* Allocate the complete copy first so failed fork preparation cannot
-     * change shared accounting or publish a partial child attachment list. */
+    /* 子の一覧を確保し終えてから参照数を増やす。途中の失敗で親の状態を変えない。 */
     for (; parent; parent = parent->next) {
         lprs_shm_attachment_t *item = malloc(sizeof(*item));
         if (!item) {
@@ -243,4 +241,24 @@ int lprs_shm_inherit(lprs_shm_attachment_t **child, const lprs_shm_attachment_t 
 void lprs_shm_release(lprs_shm_attachment_t **attachments, int32_t pid)
 {
     while (*attachments) drop_attachment(attachments, (*attachments)->count, pid);
+}
+
+void lprs_shm_dispatch(const lprs_shm_caller_t *caller, struct ipc_inbox *box)
+{
+    struct shm_query request;
+    memcpy(&request, box->delivery.message.data, sizeof request);
+    struct shm_answer answer = {0};
+    uint64_t result = 0, rights = 0;
+    int fd = -1;
+    answer.result = request_shm(caller, &request, &answer, &result, &fd, &rights);
+    if (!answer.result && request.operation == LPRS_SHM_GET) answer.result = result;
+    if (fd >= 0) answer.stat.size = result;
+    struct pacha_message reply;
+    ipc_message(&reply, &answer, sizeof answer);
+    if (fd >= 0) ipc_attach(&reply, fd, rights);
+    if (ipc_reply(box, &reply) && fd >= 0) {
+        /* 返信が届かなければ受信側は detach できない。 */
+        request.operation = LPRS_SHM_DETACH;
+        request_shm(caller, &request, &answer, &result, &fd, &rights);
+    }
 }

@@ -11,7 +11,7 @@ def supervisor(target):
     target.parent.mkdir(parents=True, exist_ok=True)
     with native.lock():
         native.prepare()
-        native.link(here / "src/session.c", target)
+        native.link(here / "src/session.c", target, [here / "src/jobs.c", here / "src/credentials.c", here / "src/fifo.c", here / "src/unix.c", here / "src/sysv_shm.c"])
 
 
 if __name__ == "__main__":

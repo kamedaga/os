@@ -9,7 +9,6 @@ include("${REPO_ROOT}/userland/cmake/pachaos_native.cmake")
 
 set(KOBOX_RUNTIME_SOURCES
   ${REPO_ROOT}/userland/libipc/src/ipc.c
-  ${REPO_ROOT}/userland/libcapsule/src/capsule.c
   ${REPO_ROOT}/userland/libpacha/src/syscall.c
   ${REPO_ROOT}/_kobox/src/device/device_backend.c
   ${REPO_ROOT}/_kobox/src/device/pachaos_capsule/device_pachaos_capsule.c
@@ -80,7 +79,6 @@ pachaos_native_executable(pachaos_capsule
   INCLUDE_DIRECTORIES
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${REPO_ROOT}/userland/libipc/include"
-    "${REPO_ROOT}/userland/libcapsule/include"
     "${REPO_ROOT}/userland/libpacha/include"
     "${REPO_ROOT}/_kobox/include"
     "${REPO_ROOT}/_kobox/src"

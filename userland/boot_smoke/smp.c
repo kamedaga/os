@@ -451,7 +451,7 @@ static void stress(void)
 {
     unsigned cpus = cpu_count();
     REQUIRE(cpus && cpus <= MAX_WORKERS);
-    struct pacha_alloc event = {{NONE, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_DUP}, 0};
+    struct pacha_event_create event = {.create = {NONE, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_DUP}};
     load->event = invoke(PACHA_SYS_IO, PACHA_IO_EVENT, NONE, INPUT(event), EMPTY);
     REQUIRE(load->event >= 0);
     struct pacha_pair_create create = {{{NONE, 0, PACHA_R_CALL}, cpus}, PACHA_R_RECV};

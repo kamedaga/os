@@ -22,3 +22,10 @@ image = "/sbin/probe.elf"
 loader = "filed.files"
 uses = [{ from = "filed.files", fd = 5, rights = ["CALL"] },
         { from = "receiver.inbox", fd = 6, rights = ["CALL","SEND"] }]
+
+[service.native]
+image = "/sbin/native.elf"
+loader = "filed.files"
+self = ["SPAWN"]
+ready_timeout_ms = 10000
+uses = [{ from = "filed.files", fd = 9, rights = ["CALL"], file_rights = ["GETDENTS", "REMOVE", "RENAME"] }]

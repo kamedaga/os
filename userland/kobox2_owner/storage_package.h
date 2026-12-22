@@ -14,8 +14,11 @@ struct ph_storage_package {
     struct ph_package_identity identity;
     struct ph_bootstrap_item *items;
     int ram_root;
+    unsigned char *selection;
+    const char *root_type;
 };
 
+int ph_storage_select(struct ph_storage_package *, const char *type);
 int ph_storage_package_open(struct ph_storage_package *, const struct ph_bootfs *, int ram_root);
 int ph_storage_grant(struct ph_storage_package *, uint64_t generation, int device_fd);
 int ph_storage_unbind(struct ph_storage_package *);

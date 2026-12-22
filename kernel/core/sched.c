@@ -66,6 +66,9 @@ int sched_account(struct cpu *cpu, uint64_t now, bool kernel)
     if (elapsed > UINT64_MAX - *total || advance_runtime(th, elapsed))
         return LIMIT;
     *total += elapsed;
+    /* Thread が移動・終了しても、実行した CPU に時間を残す。 */
+    if (kernel) cpu->kernel_ns += elapsed;
+    else cpu->user_ns += elapsed;
     cpu->since = now;
     queue_advance(cpu);
     return OK;

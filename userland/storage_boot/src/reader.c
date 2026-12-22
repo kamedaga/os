@@ -63,6 +63,12 @@ int read_root_file(struct ph_vfs *reader, unsigned char **image, size_t *size)
     int error = vfs_register(reader, KB2_FILESYSTEM_RIGHT_READ | KB2_FILESYSTEM_RIGHT_EXEC |
                                       KB2_FILESYSTEM_RIGHT_STAT | KB2_FILESYSTEM_RIGHT_LOOKUP);
     if (!error) error = open_root(reader, &bytes, &length);
+    if (!error) {
+        /* FileD は自身の資格情報で管理クライアントを登録し直す。 */
+        kb2_fs_request_t drop = {.opcode = KB2_FILESYSTEM_OP_CLIENT_UNREGISTER};
+        kb2_fs_response_t reply;
+        error = vfs_exchange(reader, drop, NULL, 0, &reply, NULL, 0);
+    }
     if (error) {
         free(bytes);
         return error;

@@ -1,0 +1,16 @@
+[profile.shell]
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 33554432
+workload_pages = 65536
+ready_timeout_ms = 6000
+
+[profile.shell.service]
+name = "termd"
+image = "../../../../../.artifacts/phase3-root/termd.elf"
+self = ["SPAWN"]
+port = 5
+capacity = 8

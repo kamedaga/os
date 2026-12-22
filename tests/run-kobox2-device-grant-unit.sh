@@ -17,7 +17,6 @@ if [[ "$profile" == i915 ]]; then flags=(-DPH_SANDBOX_I915=1); fi
   -I "$repo_root/kobox2/linux-sandbox/kobox" -I "$repo_root/kobox2/protocol/include" \
   -I "$repo_root/kobox2/protocol/generated/include" \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" \
   "${sources[@]}" -o "$out/device-grant-unit-$profile"
 "$out/device-grant-unit-$profile" | tee "$out/result-$profile.log"
 done

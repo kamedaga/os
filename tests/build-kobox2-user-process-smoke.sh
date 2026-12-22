@@ -37,7 +37,7 @@ for name in "${sources[@]}"; do inputs+=("$adapter/$name.c"); done
     -I "$adapter" -I "$repo_root/kobox2/linux-sandbox/kobox" -I "$out" \
     -I "$repo_root/kobox2/protocol/include" \
     -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-    -I "$repo_root/userland/libcapsule/include" -I "$repo_root/userland/personality/include" \
+    -I "$repo_root/userland/personality/include" \
     -I "$repo_root/userland/personality/linux/decoder" \
     "$repo_root/tests/kobox2_user_process_smoke.c" "${inputs[@]}" \
     "$adapter/entry.S" "$adapter/fiber.S" \

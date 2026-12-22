@@ -46,11 +46,12 @@ struct capability {
 };
 
 struct fd_table;
+enum { WATCH_INPUT, WATCH_OUTPUT, WATCH_CLOSURE, WATCH_LEVELS };
 struct watch_list {
     struct watch *first;
     /* 読みと書きは別の端点が保護する。前回の選択位置と成立状態も分離する。 */
-    struct watch *selected[2];
-    bool level[2];
+    struct watch *selected[WATCH_LEVELS];
+    bool level[WATCH_LEVELS];
 };
 void watch_exit(struct watch_list *);
 void watch_invalidate(struct fd_table *, uint32_t);

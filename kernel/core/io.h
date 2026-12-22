@@ -16,7 +16,7 @@ struct io_stream {
     struct sys_node *node;
     struct wait_source source;
     struct wait_queue readers, writers;
-    bool read_closed, write_closed;
+    bool read_closed, write_closed, semaphore;
     uint32_t capacity, head, used;
     uint64_t observers; /* 監視の解除まで、閉じた両端の格納領域を残す。 */
     uint64_t counter;
@@ -26,6 +26,23 @@ struct io_stream {
     struct io_stream *next;
     unsigned char data[];
 };
+/* wait.once と永続購読は、ストリームの排他下で同じ状態を判定する。
+ * 書き手の終了後もバッファを読み切るまでは両方の条件が成立する。 */
+static inline uint32_t io_conditions(const struct io_port *p)
+{
+    const struct io_stream *s = p->stream;
+    if (p->object.type == OBJ_PIPE_READ)
+        return (s->used ? PACHA_READABLE : 0) | (s->write_closed ? PACHA_PEER_CLOSED : 0);
+    if (p->object.type == OBJ_PIPE_WRITE) {
+        if (s->read_closed) return PACHA_PEER_CLOSED;
+        return s->used < s->capacity ? PACHA_WRITABLE : 0;
+    }
+    uint32_t bits = s->counter ? PACHA_READABLE : 0;
+    if (p->object.type == OBJ_EVENT && s->counter < UINT64_MAX - 1)
+        bits |= PACHA_WRITABLE;
+    return bits;
+}
+
 struct io_vec {
     unsigned char *data;
     size_t size;
@@ -34,7 +51,7 @@ struct io_vec {
 /* 初期参照はFDへ渡す。入口でREAD/WRITEと全ベクタの範囲を確認し、
  * 転送中は固定する。空のPipeの読取りは書込み端が閉じていれば0バイト成功。 */
 int io_pipe(struct buddy *, struct factory *, struct fd_table *, uint32_t size, uint32_t fd[2]);
-int io_event(struct buddy *, struct factory *, struct fd_table *, uint64_t initial, uint32_t *fd);
+int io_event(struct buddy *, struct factory *, struct fd_table *, uint64_t initial, uint32_t mode, uint32_t *fd);
 int io_timer(struct buddy *, struct factory *, struct fd_table *, struct timer_queue *, uint32_t *fd);
 int io_transfer(struct io_port *, bool write, const struct io_vec *, uint32_t count, size_t *bytes);
 int io_wait(struct io_port *, struct thread *, bool write, uint64_t deadline, uint64_t now);

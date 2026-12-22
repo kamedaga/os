@@ -64,7 +64,7 @@ if [[ "${1:-}" == --device ]]; then
 fi
 "$compiler" "${common[@]}" "${device_flags[@]}" -I "$repo_root/kobox2/include" \
   -I "$repo_root/userland/gpud/include" \
-  -I "$repo_root/userland/libcapsule/include" -DSEED0_BOOTFS_NO_DIAGNOSTICS \
+  -DSEED0_BOOTFS_NO_DIAGNOSTICS \
   "${parent[@]}" "${shared[@]}" -Wl,-e,_start,-z,noexecstack -o "$out/parent.elf"
 # Keep transitive project headers as well as the directly compiled files.
 mapfile -t headers < <(rg --files "$adapter" "$gpud" "$protocol" "$sandbox/boot" \

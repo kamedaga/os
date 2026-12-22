@@ -45,7 +45,7 @@ static void messages(void)
     assert(ipc_open(&ram, &owner, files, 1, true, ids) == OK);
     struct endpoint *a = (struct endpoint *)files->slots[ids[0]].cap.object;
     struct endpoint *b = (struct endpoint *)files->slots[ids[1]].cap.object;
-    assert(io_event(&ram, &owner, files, 7, &event) == OK);
+    assert(io_event(&ram, &owner, files, 7, PACHA_EVENT_DRAIN, &event) == OK);
     struct io_port *p = (struct io_port *)files->slots[event].cap.object;
     struct fd_entry entries[5];
     struct fd_table server = {0};
@@ -189,17 +189,29 @@ static void streams(void)
     assert(io_reap(&ram, r->stream) == OK);
 
     uint32_t fd;
-    assert(io_event(&ram, &owner, files, UINT64_MAX, &fd) == INVALID);
-    assert(io_event(&ram, &owner, files, 1, &fd) == OK);
+    assert(io_event(&ram, &owner, files, UINT64_MAX, PACHA_EVENT_DRAIN, &fd) == INVALID);
+    assert(io_event(&ram, &owner, files, 1, PACHA_EVENT_DRAIN, &fd) == OK);
     r = (struct io_port *)files->slots[fd].cap.object;
     uint64_t value = UINT64_MAX - 1;
     unsigned char *p = (unsigned char *)&value;
     struct io_vec split[] = {{p, 3}, {p + 3, 5}};
     assert(io_transfer(r, true, split, 2, &n) == AGAIN);
+    value = UINT64_MAX;
+    assert(io_transfer(r, true, split, 2, &n) == INVALID);
     value = 9;
     assert(io_transfer(r, true, split, 2, &n) == OK);
     assert(io_transfer(r, false, split, 1, &n) == INVALID);
     assert(io_transfer(r, false, split, 2, &n) == OK && value == 10);
+    close_port(fd);
+    assert(io_reap(&ram, r->stream) == OK);
+
+    assert(io_event(&ram, &owner, files, 2, 99, &fd) == INVALID);
+    assert(io_event(&ram, &owner, files, 2, PACHA_EVENT_SEMAPHORE, &fd) == OK);
+    r = (struct io_port *)files->slots[fd].cap.object;
+    assert(io_transfer(r, false, split, 1, &n) == INVALID);
+    assert(io_transfer(r, false, split, 2, &n) == OK && n == 8 && value == 1);
+    assert(io_transfer(r, false, split, 2, &n) == OK && n == 8 && value == 1);
+    assert(io_transfer(r, false, split, 2, &n) == AGAIN && n == 0);
     close_port(fd);
     assert(io_reap(&ram, r->stream) == OK);
 

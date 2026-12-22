@@ -20,10 +20,14 @@ def prepare(base: Path, root: Path, files: list):
                     "-b", "4096", "-d", tree, disk, "16384"], check=True)
     for name, data in {
         "root-partuuid": part.bytes_le, "root-uuid": fs.bytes, "root-fstype": b"ext4",
-        "storage-policy": struct.pack("<QQQ", 384 << 20, 64, 32768),
+        "storage-policy": struct.pack("<QQQ", 384 << 20, 64, 256 * 1024 + 4096),
     }.items():
         (base / name).write_bytes(data)
         files.append(f"/etc/pacha/{name}={base / name}")
+    return arguments(disk)
+
+
+def arguments(disk: Path):
     return ["-device", "intel-iommu,intremap=on", "-drive",
             f"file={disk},format=raw,if=none,id=testdisk,snapshot=on",
             "-device", "pcie-root-port,id=rp1,addr=04.0,chassis=1",

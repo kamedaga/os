@@ -25,6 +25,21 @@ stateDiagram-v2
 
 wait.cが完了権を取得し、sched.cが休眠判定と実行状態を更新する。両者を同じスレッドの排他で直列化する。登録解除やユーザー出力のために排他を持ち続けない。
 
+## 待機条件
+
+`wait.once` と永続購読は同じ条件を使う。`wait.once` は成立した対象の件数を、`wait.next` は登録ごとの成立ビットと cookie を返す。
+
+| 対象 | 指定できる条件 |
+|---|---|
+| Pipe 読み取り端 | READABLE、PEER_CLOSED |
+| Pipe 書き込み端 | WRITABLE、PEER_CLOSED |
+| IPC 端点 | READABLE、WRITABLE、PEER_CLOSED |
+| Event | READABLE、WRITABLE |
+| Timer | READABLE |
+| Job、Task、Thread | EXITED |
+
+`PEER_CLOSED` は対端が閉じたことを示す。切断で待機を終える利用者は明示的にこの条件を含める。[Pipe](io.md) では未読データと切断が同時に成立する。IPC 端点では閉鎖後の送受信は CLOSED になり、読み書き可能条件は成立しない。
+
 ## 永続購読
 
 - 登録は購読と対象FDの組ごとに一つ。対象には端点、Pipe、Event、Timer、Job、Task、Threadを指定できる。購読の入れ子はINVALID。重複ADDはBUSY、未登録のMOD・DELはBAD_FD。DELの条件・フラグ・cookieは0とする。

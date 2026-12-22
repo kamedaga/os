@@ -50,6 +50,7 @@ uses = [{ from = "logger.write", fd = 7, rights = ["CALL"] }]
 | 4 | 起動元への準備通知 | root への準備通知 |
 | 5・6 | ディスク起動時の BootFS とストレージ | storage 指定時はこの二つ、sessions 指定時は委譲先の Job と Factory |
 | 7・8 | Root Job と Root Factory | サービスごとの端点など。Root Job と Root Factory は配布しない |
+| 9・10 | ディスク起動時の sandbox の Task と管理端 | storage 指定時に初回だけ委譲 |
 
 標準入出力の転送には親側の TRANSFER を使う。sessiond には配下の Supervisor へ引き渡すため標準入出力の TRANSFER も付ける。ストレージ所有者には標準エラーの TRANSFER を付ける。root は提供者の起動後に受信端の元 FD を閉じ、利用者の再起動に必要な呼出端を残す。
 
@@ -112,8 +113,7 @@ root自身の異常終了時に子が全て消える保証はない。bootstrap�
 
 [ディスク用構成](../userland/root/profiles/storage.toml) はFileDとlogdをrootに埋め込む。
 `storage = true` は一つのサービスだけが指定でき、埋め込みELFとSPAWN権が必要になる。
-FileDはFD 5のBootFSとFD 6のデバイスを受け取り、kobox2のストレージ環境を再起動して
-rootfsをマウントする。起動中にマウントは計2回行われる。通常停止では利用者の終了後に
+FileD は初回起動時にマウント済みの sandbox を引き継ぐ。FileD が異常終了した場合、root は残った初回の sandbox の終了を確認してから再起動へ進む。再起動時は FD 5 の BootFS と FD 6 のデバイスで新しい sandbox を立ち上げる。通常停止では利用者の終了後に
 要求端点の切断を検出し、ファイルを閉じ、アンマウントとデバイスの解放を待つ。
 
 次の構成ではrootがFileDの準備を待ち、管理キューで実行用に開いたELFを読み込む。
@@ -125,5 +125,7 @@ image = "/sbin/probe.elf"
 loader = "filed.files"
 uses = [{ from = "filed.files", fd = 5, rights = ["CALL"] }]
 ```
+
+作成したセッションに同じ利用端を渡す管理サービスは、`uses` に `rights = ["CALL", "TRANSFER"]` を指定する。[配線例](../userland/personality/linux/native/tests/boot.toml) の manager は root が登録した利用端を sessiond へ送り、Supervisor が PID 1 へ CALL だけを渡す。FileD の管理端は root が保持する。
 
 [FileD の登録・ファイル操作と写像](filed.md) ・ [サービス間 IPC](userland-service-abi.md)

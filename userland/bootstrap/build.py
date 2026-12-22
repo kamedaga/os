@@ -14,10 +14,14 @@ parser.add_argument("--mode", choices=["root", "storage", "supervisor", "program
 args = parser.parse_args()
 
 flags = []
+extra = []
 if args.mode in ("root", "storage", "supervisor"):
     flags.append("-DINITIAL_SUPERVISOR")
 if args.mode == "storage":
     flags.append("-DINITIAL_STORAGE")
+    if os.environ.get("PACHA_BOOT_PCI_SERIAL") == "1":
+        flags.append("-DINITIAL_SERIAL_INPUT")
+        extra.append(here / "serial_input.c")
 if args.mode == "root":
     flags.append("-DINITIAL_ROOT")
 
@@ -32,6 +36,6 @@ with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
         "-Oz", "-Wall", "-Wextra", "-Werror", "-mno-red-zone", "-fno-pie",
         "-fno-stack-protector", "-nostdlib", "-static", "-fuse-ld=lld",
         "-I", repo / "abi/include", "-I", repo / "musl/pachaos/include", "-I", tmp,
-        *flags, here / "launch.c", here / "elf.c", here / "image.c", here / "memory.c",
+        *flags, *extra, here / "launch.c", here / "elf.c", here / "image.c", here / "memory.c",
         "-Wl,-T," + str(here.parent / "boot_smoke/image.ld"), "-o", args.output,
     ], check=True)

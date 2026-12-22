@@ -21,7 +21,7 @@ fi
   -nostdlib -static -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
   -O2 -g -Wall -Wextra -Werror \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" -I "$repo_root/kobox2/linux-sandbox/kobox" \
+  -I "$repo_root/kobox2/linux-sandbox/kobox" \
   "${extra_flags[@]}" "$repo_root/tests/native_dma_domain.c" \
   "$repo_root/userland/kobox2_adapter/device_dma.c" \
   "$repo_root/userland/libpacha/src/syscall.c" \

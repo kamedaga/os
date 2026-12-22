@@ -9,6 +9,6 @@ flags=(-std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-o
 "$out/collector"
 "${CC:-cc}" "${flags[@]}" -DPH_DMA_LATENCY=1 \
  -I "$root/userland/libpacha/include" -I "$root/userland/libipc/include" \
- -I "$root/userland/libcapsule/include" -I "$root/kobox2/linux-sandbox/kobox" \
+ -I "$root/kobox2/linux-sandbox/kobox" \
  "$root/tests/kobox2_dma_latency_integration.c" -o "$out/integration"
 "$out/integration"

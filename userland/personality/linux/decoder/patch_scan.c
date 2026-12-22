@@ -2,7 +2,15 @@
 
 #include <emmintrin.h>
 #include <Zydis/Zydis.h>
+#ifdef LPR_TRAP_ENTRY
+/* 先頭ページを予約したまま、同じ2バイト幅のUD2へ置き換える。 */
+#define LPR_ZPOLINE_PATCH_FROM0 0x0f
+#define LPR_ZPOLINE_PATCH_FROM1 0x05
+#define LPR_ZPOLINE_PATCH_TO0 0x0f
+#define LPR_ZPOLINE_PATCH_TO1 0x0b
+#else
 #include <personality/zpoline.h>
+#endif
 
 #define LPR_RESYNC_WINDOW_BYTES 256u
 #define LPR_SITE_PLAN_BYTES 256u
@@ -285,6 +293,7 @@ static uint64_t lpr_count_raw_candidates(const uint8_t *bytes, uint64_t size)
     }
 }
 
+#ifndef LPR_TRAP_ENTRY
 static int lpr_bytes_equal(const uint8_t *left, const uint8_t *right,
                            uint64_t size)
 {
@@ -347,10 +356,16 @@ static void lpr_relocate_known_call_red_zone_input(uint8_t *bytes,
     }
 }
 
+#endif
+
 static void lpr_apply_site(uint8_t *bytes, uint64_t size, uint64_t candidate,
                            lpr_patch_scan_result_t *result)
 {
+#ifdef LPR_TRAP_ENTRY
+    (void)size;
+#else
     lpr_relocate_known_call_red_zone_input(bytes, size, candidate);
+#endif
     bytes[candidate] = LPR_ZPOLINE_PATCH_TO0;
     bytes[candidate + 1u] = LPR_ZPOLINE_PATCH_TO1;
     result->patched_sites++;

@@ -29,7 +29,15 @@ def prepare():
 
 def link(source, target, extra=(), objects=(), includes=(), *, files=False, flags=()):
     if files:
-        extra = [*extra, here.parent / "filed/src/client.c", musl.parent / "syscall/files.c"]
+        protocol = repo / "kobox2/protocol"
+        owner = here.parent / "kobox2_owner"
+        includes = [*includes, protocol / "include", protocol / "generated/include"]
+        extra = [*extra, here.parent / "filed/src/client.c", here.parent / "filed/src/direct.c",
+                 *(musl.parent / "syscall" / name for name in ("files.c", "file_queue.c", "file_map.c")),
+                 here.parent / "kobox2_adapter/ipc.c", owner / "fs_channel.c", owner / "storage_queue.c",
+                 protocol / "arch/x86_64/virtqueue_atomic.c",
+                 *(protocol / "src" / name for name in ("filesystem.c", "protocol.c",
+                   "virtqueue.c", "virtqueue_memory.c", "sha256.c"))]
     libs = [sdk / "lib" / f"lib{name}.a" for name in ("capsule", "ipc", "pacha")]
     env = dict(os.environ, PACHAOS_MUSL_APP_SOURCE=str(source),
                PACHAOS_MUSL_LIBC_DIR=str(out / "libc"),
@@ -41,6 +49,15 @@ def link(source, target, extra=(), objects=(), includes=(), *, files=False, flag
                    check=True, stdout=subprocess.DEVNULL)
 
 
+def uses_files(plan, service):
+    for edge in plan.services[service].get("uses", []):
+        name = edge["from"]
+        provider = plan.services[name.split(".")[0]]
+        if provider["provides"][plan.ports[name]].get("file_manager"):
+            return True
+    return False
+
+
 def build(plan, target):
     images = {}
     for path in plan.images.values():
@@ -48,7 +65,9 @@ def build(plan, target):
             continue
         if path.suffix == ".c":
             binary = out / f"service-{len(images)}.elf"
-            link(path, binary)
+            needs_files = any(uses_files(plan, service)
+                              for service, image in plan.images.items() if image == path)
+            link(path, binary, files=needs_files)
         else:
             binary = path
         images[path] = binary

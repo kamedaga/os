@@ -1,4 +1,5 @@
 #include "start.h"
+#include <pachaos/start.h>
 
 /* ELF64の静的実行形式と自己再配置するPIEを扱う。PT_INTERPは受け付けない。 */
 struct header {
@@ -16,9 +17,9 @@ struct segment {
 _Static_assert(sizeof(struct header) == 64 && sizeof(struct segment) == 56, "Invalid ELF layout");
 
 static int map_region(int task, int fd, uint64_t base, uint64_t size, unsigned access,
-                      unsigned placement, uint64_t *address)
+                      unsigned placement, unsigned private_copy, uint64_t *address)
 {
-    struct pacha_mapping region = {base, size, 0, access, access, placement, fd == NONE, fd, 0};
+    struct pacha_mapping region = {base, size, 0, access, access, placement, private_copy, fd, 0};
     struct pacha_list list = {(uintptr_t)&region, 1};
     return call(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, task, IN(list), OUT(*address));
 }
@@ -26,7 +27,9 @@ static int map_region(int task, int fd, uint64_t base, uint64_t size, unsigned a
 static int map(int task, int fd, uint64_t base, uint64_t size, unsigned access)
 {
     uint64_t address;
-    return map_region(task, fd, base, size, access, PACHA_FIXED, &address);
+    /* 書込み用の一時窓だけが共有元を更新する。初期スタックや.dataを
+     * 共有のまま渡すと、clone後に親子が同じ変数や戻り番地を上書きする。 */
+    return map_region(task, fd, base, size, access, PACHA_FIXED, 1, &address);
 }
 
 static int load_bytes(int self, int task, int factory, uint64_t address, uint64_t memsz, unsigned prot,
@@ -43,7 +46,7 @@ static int load_bytes(int self, int task, int factory, uint64_t address, uint64_
     struct pacha_range scratch = {0x40000000, size};
     /* 親が同時に複数のELFをロードしても、既存の写像と重ならない空き領域を使う。 */
     int error = map_region(self, fd, scratch.address, size, PACHA_VM_READ | PACHA_VM_WRITE,
-                           PACHA_HINT, &scratch.address);
+                           PACHA_HINT, 0, &scratch.address);
     if (!error) {
         volatile unsigned char *dest = (void *)(scratch.address + address - base);
         for (uint64_t j = 0; j < filesz; ++j)
@@ -101,12 +104,12 @@ static int load_segments(int self, int task, int factory, const unsigned char *d
     return 0;
 }
 
-enum { STACK_TOP = 0x800000, STACK_SIZE = 65536, RW = PACHA_VM_READ | PACHA_VM_WRITE };
+enum { STACK_HINT = 0x800000, STACK_SIZE = 65536, RW = PACHA_VM_READ | PACHA_VM_WRITE };
 
 /* crt1はC関数の呼出規約とは異なり、16バイト境界のRSPからargcを読む。
  * 補助ベクタのポインタは全て子の仮想アドレスにする。 */
 int load_static_at(int self, int task, int factory, const char *program, const unsigned char *data,
-                   uint64_t length, uint64_t bias, struct pacha_context *context)
+                   uint64_t length, uint64_t bias, unsigned file_port, struct pacha_context *context)
 {
     uint64_t entry, phdr = 0;
     int error = load_segments(self, task, factory, data, length, bias, &entry, &phdr);
@@ -118,13 +121,19 @@ int load_static_at(int self, int task, int factory, const char *program, const u
            AT_ENTRY = 9, AT_RANDOM = 25, AT_EXECFN = 31 };
     struct stack {
         uint64_t argc, argv[2], envp[1];
-        uint64_t aux[8][2];
+        uint64_t aux[9][2];
         char name[256];
         unsigned char random[16];
     };
     _Static_assert(sizeof(struct stack) % 16 == 0 && sizeof(struct stack) <= 4096,
                    "Invalid initial stack layout");
-    uint64_t sp = STACK_TOP - sizeof(struct stack);
+    /* 大きなELFが既定位置に重なる場合は、スタック全体が収まる空き領域を選ぶ。
+     * 最上位の1ページだけを後で初期値入りの私有写像に置き換える。 */
+    uint64_t base;
+    error = map_region(task, NONE, STACK_HINT - STACK_SIZE, STACK_SIZE, RW,
+                       PACHA_HINT, 1, &base);
+    if (error) return error;
+    uint64_t sp = base + STACK_SIZE - sizeof(struct stack);
     uint64_t name = sp + __builtin_offsetof(struct stack, name);
     struct stack stack = {
         .argc = 1, .argv = {name, 0},
@@ -145,7 +154,13 @@ int load_static_at(int self, int task, int factory, const char *program, const u
     } else if (n != PACHA_AGAIN) {
         return n < 0 ? n : PACHA_IO_ERROR;
     }
-    error = map(task, NONE, STACK_TOP - STACK_SIZE, STACK_SIZE - 4096, RW);
+    if (file_port) {
+        unsigned i = n == sizeof stack.random ? 7 : 6;
+        stack.aux[i][0] = AT_PACHA_FILED;
+        stack.aux[i][1] = file_port;
+    }
+    struct pacha_range top = {base + STACK_SIZE - 4096, 4096};
+    error = call(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, task, IN(top), EMPTY);
     if (error) return error;
     error = load_bytes(self, task, factory, sp, sizeof stack, RW, (const unsigned char *)&stack, sizeof stack);
     if (!error) *context = (struct pacha_context){.rip = entry, .rsp = sp, .rflags = 0x202};
@@ -155,7 +170,7 @@ int load_static_at(int self, int task, int factory, const char *program, const u
 int load_static(int self, int task, const char *program, const unsigned char *data,
                 uint64_t length, struct pacha_context *context)
 {
-    return load_static_at(self, task, NONE, program, data, length, 0, context);
+    return load_static_at(self, task, NONE, program, data, length, 0, 0, context);
 }
 
 int load_readonly(int self, int task, int factory, uint64_t address, const void *data, uint64_t size)

@@ -1,0 +1,8 @@
+stop_when_ready = true
+shutdown_ms = 3000
+
+[service.nested]
+image = "../../../.artifacts/native-libs/nested.elf"
+self = ["SPAWN"]
+sessions = {bytes = 33554432, pages = 4096}
+provides = [{name="control", fd=7, rights=["RECV","WAIT"], capacity=1}]

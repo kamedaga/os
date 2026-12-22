@@ -4,9 +4,20 @@
 #include <pachaos/start.h>
 #include "../include/boot.h"
 #include "../include/session.h"
+#include "../include/transport.h"
 #include "../../lpr_supervisor/include/lpr_supervisor/session.h"
 
+struct provider {
+    const char *name;
+    const unsigned char *image;
+    size_t bytes;
+    unsigned port, capacity;
+    uint64_t self;
+};
+
 struct profile {
+    int desktop;
+    struct provider service;
     const char *name;
     const unsigned char *image;
     struct lprs_start init;
@@ -21,19 +32,37 @@ extern const size_t supervisor_bytes;
 
 struct session {
     struct session *next;
+    struct deployment *deployment;
+    const unsigned char *packed;
+    struct capsule_placement parent;
+    int control, shared_budget;
     const struct profile *profile;
     uint64_t id, deadline;
     enum session_state state;
-    struct capsule child;
-    int ready, factory, supervisor, workload, job, members;
+    struct capsule env, workload;
+    struct capsule_service supervisor, provider;
+    int supervisor_factory;
+    int pending_reply, client;
 };
 
-enum notification { CONTROL, READY, SUPERVISOR_EXIT, SESSION_EXIT };
+enum notification { CONTROL, READY, SUPERVISOR_EXIT, SESSION_EXIT, PROVIDER_READY, PROVIDER_EXIT };
+enum { LOCAL_READY = 8, LOCAL_EXIT, QUERY, SERVICE_EVENT = 12, COOKIE_BITS = 6, COOKIE_MASK = (1 << COOKIE_BITS) - 1 };
 
 uint64_t now(void);
 void check(int status, const char *operation);
 int watch(int set, int fd, unsigned condition, uint64_t id, enum notification event);
-int launch(int set, struct session *s);
+int prepare(int set, struct session *s);
+int launch(int set, struct session *s, int input, int files, int terminal);
 void terminate(struct session *s, int reason);
 void collect(struct session *s);
+
+extern struct session *sessions;
+extern int events;
+struct session *new_session(const struct profile *p);
+int reserve_files(unsigned extra);
+void deployment_request(struct ipc_inbox *box, int query);
+void deployment_event(struct session *s, unsigned event);
+int deployment_enter(struct session *s, int input);
+void deployment_close(struct session *s);
+void deployment_fail(struct session *s, int reason);
 #endif

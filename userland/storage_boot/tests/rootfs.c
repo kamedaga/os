@@ -5,8 +5,8 @@
 #include <stdio.h>
 #include <string.h>
 
-struct tracking { unsigned sequence, closed; };
-static enum { SUCCESS, MISSING, EOF_EARLY, CORRUPT, CLOSE_ERROR, START_ERROR } scenario;
+struct tracking { unsigned sequence, closed, unregistered; };
+static enum { SUCCESS, MISSING, EOF_EARLY, CORRUPT, CLOSE_ERROR, UNREGISTER_ERROR, START_ERROR } scenario;
 static unsigned char payload[3011];
 
 static int exchange(void *context, const void *wire, size_t n, kb2_fs_response_t *reply,
@@ -14,9 +14,10 @@ static int exchange(void *context, const void *wire, size_t n, kb2_fs_response_t
 {
     struct tracking *o = context;
     const uint8_t *bytes = wire;
-    assert(!o->closed);
+    assert(!o->unregistered);
     kb2_fs_request_t q;
     assert(!kb2_fs_request_decode(wire, n, n, &q));
+    assert(!o->closed || q.opcode == KB2_FILESYSTEM_OP_CLIENT_UNREGISTER);
     assert(q.generation == 1 && q.sequence == ++o->sequence);
     *reply = (kb2_fs_response_t){.sequence = q.sequence, .generation = 1, .opcode = q.opcode};
     switch (q.opcode) {
@@ -53,6 +54,11 @@ static int exchange(void *context, const void *wire, size_t n, kb2_fs_response_t
         ++o->closed;
         if (scenario == CLOSE_ERROR) reply->result = -EIO;
         break;
+    case KB2_FILESYSTEM_OP_CLIENT_UNREGISTER:
+        assert(q.client == 1 && o->closed);
+        ++o->unregistered;
+        if (scenario == UNREGISTER_ERROR) reply->result = -EBUSY;
+        break;
     default: abort();
     }
     *used = KB2_FILESYSTEM_RESPONSE_SIZE + reply->data_length;
@@ -61,7 +67,7 @@ static int exchange(void *context, const void *wire, size_t n, kb2_fs_response_t
 
 int main(void)
 {
-    int expected[] = {0, -ENOENT, -EIO, -EPROTO, -EIO, -ENODEV};
+    int expected[] = {0, -ENOENT, -EIO, -EPROTO, -EIO, -EBUSY, -ENODEV};
     for (size_t i = 0; i < sizeof payload; ++i) payload[i] = i;
     for (scenario = SUCCESS; scenario <= START_ERROR; ++scenario) {
         unsigned char *image = NULL;
@@ -70,6 +76,7 @@ int main(void)
         struct ph_vfs reader = {.context = &owner, .generation = 1, .arena = 1024, .call = exchange};
         int result = read_root_file(&reader, &image, &size);
         assert(result == expected[scenario]);
+        assert(owner.unregistered == (scenario == SUCCESS || scenario == UNREGISTER_ERROR));
         assert(owner.closed == (scenario != MISSING && scenario != START_ERROR));
         if (scenario == SUCCESS) assert(size == sizeof payload && !memcmp(payload, image, size));
         else assert(!image && !size);

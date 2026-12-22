@@ -39,6 +39,13 @@ struct endpoint {
     struct ipc_slot slots[];
 };
 
+/* 受信キューのロック下で読む。WRITABLE はこのキューへ送る側の条件。 */
+static inline uint32_t ipc_conditions(const struct endpoint *e)
+{
+    if (e->closed) return PACHA_PEER_CLOSED;
+    return (e->pending || e->head ? PACHA_READABLE : 0) | (e->free ? PACHA_WRITABLE : 0);
+}
+
 /* 作成時に両方向の領域と番号を確保する。受信・返信ではFD表を端点より
  * 先に保護する。返信で受け取るFDの予約と権限転送の準備は編集区間で行う。 */
 int ipc_open(struct buddy *, struct factory *, struct fd_table *, uint32_t capacity,

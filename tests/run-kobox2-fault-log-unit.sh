@@ -9,7 +9,7 @@ for cc in gcc clang; do
         -DPH_SANDBOX_AMDGPU=1 \
         -I "$root/kobox2/linux-sandbox/kobox" \
         -I "$root/kobox2/protocol/include" -I "$root/kobox2/protocol/generated/include" \
-        -I "$root/userland/libpacha/include" -I "$root/userland/libcapsule/include" \
+        -I "$root/userland/libpacha/include" \
         -I "$root/userland/libipc/include" -I "$root/userland/personality/include" \
         "$root/tests/kobox2_fault_log_unit.c" "$root/userland/kobox2_adapter/boot.c" \
         -Wl,--gc-sections -o "$out/$cc"

@@ -13,18 +13,19 @@ static int spawn(struct ph_storage_session *s, const struct ph_storage_package *
         {PH_SANDBOX_STORAGE_DEVICES_ADDRESS, &config->device, sizeof config->device},
     };
     struct capsule_spec spec = {
-        .name = "storage", .elf = pkg->sandbox, .size = pkg->sandbox_size,
+        .name = "storage", .transfer_task = s->bootstrap, .elf = pkg->sandbox, .size = pkg->sandbox_size,
         .load_bias = 0x30000000, .self_rights = PACHA_R_SPAWN,
         .blobs = blobs, .blob_count = pkg->ram_root ? 1 : 2,
     };
     struct pacha_pair pair;
-    int rc = ipc_pair(8, PH_IPC_CHANNEL_RIGHTS, PH_IPC_CHANNEL_RIGHTS | PACHA_R_TRANSFER, &pair);
+    uint64_t owner = PH_IPC_CHANNEL_RIGHTS | (s->bootstrap ? PACHA_R_TRANSFER : 0);
+    int rc = ipc_pair(8, owner, PH_IPC_CHANNEL_RIGHTS | PACHA_R_TRANSFER, &pair);
     if (rc) return rc;
     rc = ph_ipc_init(&s->ipc, pair.first, config->identity.generation);
     if (rc) pacha_sys_fd_close(pair.first);
     if (!rc) rc = capsule_grant(&spec, 2, 2, PACHA_R_WRITE);
     if (!rc) rc = capsule_grant(&spec, pair.second, PH_SANDBOX_CHANNEL_FD, PH_IPC_CHANNEL_RIGHTS);
-    if (!rc) rc = capsule_spawn(&spec, &s->child);
+    if (!rc) rc = capsule_task_spawn(&spec, &s->child);
     /* 子が異常終了したときに受信側が切断を観測できるよう、親に送信端を残さない。 */
     int closed = pacha_sys_fd_close(pair.second);
     return rc ? rc : closed;
@@ -81,6 +82,10 @@ int ph_storage_start(struct ph_storage_session *s, const struct ph_storage_packa
         config->identity.generation, config->fs_owner_channel_id,
         config->fs_arena_bytes, config->fs_queue_size,
     };
+    if (s->bootstrap) {
+        s->temporary = lane;
+        return 0;
+    }
     return ph_storage_queue_open(&s->queue, &s->ipc, &lane, 1);
 }
 
@@ -97,15 +102,15 @@ int ph_storage_stop(struct ph_storage_session *s)
             rc = ph_ipc_send(&s->ipc, &stop);
         }
         int result = 0;
-        if (!rc && s->ready) rc = capsule_wait(&s->child, now + UINT64_C(30000000000), &result);
+        if (!rc && s->ready) rc = capsule_task_wait(&s->child, now + UINT64_C(30000000000), &result);
         if (rc || !s->ready) {
             /* 起動失敗時にもTaskの終了前に共有領域や装置を次の所有者に渡さない。 */
-            capsule_terminate(&s->child, 1);
-            int waited = capsule_wait(&s->child, UINT64_MAX, &result);
+            capsule_task_terminate(&s->child, 1);
+            int waited = capsule_task_wait(&s->child, UINT64_MAX, &result);
             if (waited) return waited;
         }
         if (!rc && result) rc = -EIO;
-        int closed = capsule_close(&s->child);
+        int closed = capsule_task_close(&s->child);
         if (!rc) rc = closed;
     }
     int unmapped = ph_storage_queue_close(&s->queue);

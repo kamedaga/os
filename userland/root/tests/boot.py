@@ -22,6 +22,9 @@ def verify(log, profile):
     check("root: stopped, all service FDs released" in log, "missing shutdown")
     for text in ("PANIC", "User fault", "fixture error", "failed"):
         check(text not in log, text)
+    # 別CPUで終了した試験Threadの通知が、rootの出力の途中に挟まる場合がある。
+    # 障害とページ回収は生のログで検査し、既知の終了通知だけを取り除いて照合する。
+    log = re.sub(r"\[\d+\.\d+\] Thread \d+ exited result=(?:37|42)\n", "", log)
     if profile == "recovery":
         for marker in ("provider ready", "client ready", "provider exited (37)",
                        "client stopping", "leaf stopping", "fixture: rpc passed"):

@@ -147,7 +147,6 @@ adapter_sources=(
   "${extra_flags[@]}" \
   -Wall -Wextra -Werror -I "$repo_root/userland/libpacha/include" \
   -I "$repo_root/userland/libipc/include" -I "$sandbox" -I "$adapter" \
-  -I "$repo_root/userland/libcapsule/include" \
   -I "$repo_root/userland/personality/include" \
   -I "$repo_root/userland/personality/linux/decoder" \
   "${adapter_sources[@]}" \

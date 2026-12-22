@@ -22,7 +22,8 @@ static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_r
         return -ENAMETOOLONG;
     /* 呼出元が書き換えられる窓から一度だけ取り込み、検査と送信に同じ値を使う。 */
     memcpy(path, file->window, q.length);
-    if (path[0] != '/' || path[q.length - 1] || memchr(path, 0, q.length - 1))
+    if ((path[0] != '/' && (!q.directory || q.op == FILE_EXEC)) || path[q.length - 1] ||
+        memchr(path, 0, q.length - 1))
         return -EINVAL;
 
     int rc;
@@ -38,11 +39,12 @@ static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_r
         if (rc)
             return rc;
         unsigned mode = q.flags & O_CREAT ? q.mode & 07777 : 0;
-        rc = filed_storage_open(rt, 0, path, q.flags, mode, 0022, &file->handle);
+        rc = filed_storage_open(rt, q.directory, path, q.flags, mode, rt->actor->creation_mask, &file->handle);
     }
     if (!rc) {
         file->opened = true;
         file->readable = (q.flags & O_ACCMODE) != O_WRONLY && !(q.flags & 010000000u);
+        file->writable = (q.flags & O_ACCMODE) == O_RDWR && file->readable;
         file->executable = q.op == FILE_EXEC;
     }
     return rc;
@@ -71,10 +73,10 @@ int64_t filed_file_request(filed_runtime_t *rt,
                            struct file_request q,
                            struct file_info *info)
 {
-    if (q.length > FILE_WINDOW)
+    if (q.length > (file->executable && q.op == FILE_PREAD ? file->window_size : FILE_WINDOW))
         return -EINVAL;
     if (q.op == FILE_EXCHANGE)
-        return file->opened ? -EBADF : filed_exchange(rt, file->window, q.length);
+        return filed_exchange(rt, file, q.length);
     if (q.op == FILE_OPEN || q.op == FILE_EXEC)
         return file->opened ? -EBADF : open_file(rt, file, q);
     if (!file->opened)
@@ -96,6 +98,9 @@ int64_t filed_file_request(filed_runtime_t *rt,
         r.opcode = KB2_FILESYSTEM_OP_WRITE;
         r.data = (kb2_fs_span_t){KB2_FILESYSTEM_REQUEST_SIZE, q.length};
         input = r.length = q.length;
+        break;
+    case FILE_SYNC:
+        r.opcode = KB2_FILESYSTEM_OP_FSYNC;
         break;
     case FILE_SEEK:
         r.opcode = KB2_FILESYSTEM_OP_LSEEK;

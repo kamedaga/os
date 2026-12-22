@@ -1,4 +1,5 @@
 #include "volume.h"
+#include "handoff.h"
 #include "../storage/include/storage/bootstrap.h"
 #include <errno.h>
 
@@ -67,12 +68,26 @@ int ph_volume_start(struct ph_storage_session *session, struct ph_vfs *reader, s
     struct ph_sandbox_config config;
     struct ph_storage_package package = {0};
     rc = configure_storage(&archive, &config);
-    if (!rc) rc = ph_storage_package_open(&package, &archive, 0);
-    if (!rc) rc = ph_storage_grant(&package, config.device.generation, PACHA_BOOT_STORAGE);
-    if (!rc) {
-        config.identity = package.identity;
-        config.artifact_count = package.artifact_count;
-        rc = ph_storage_start(session, &package, &config);
+    if (!rc && session->child.task >= 0) {
+        /* キューの寿命と要求番号は各所有者で閉じる。装置とマウントは共通。 */
+        config.identity.generation = config.device.generation;
+        rc = ph_ipc_init(&session->ipc, PH_MOUNT_PORT, config.identity.generation);
+        if (!rc) {
+            session->ready = 1;
+            struct ph_fs_channel_config lane = {config.identity.generation, config.fs_owner_channel_id,
+                config.fs_arena_bytes, config.fs_queue_size};
+            rc = ph_storage_queue_open(&session->queue, &session->ipc, &lane, 1);
+        }
+    } else if (!rc) {
+        session->bootstrap = !data;
+        package.root_type = config.root_fstype;
+        rc = ph_storage_package_open(&package, &archive, 0);
+        if (!rc) rc = ph_storage_grant(&package, config.device.generation, PACHA_BOOT_STORAGE);
+        if (!rc) {
+            config.identity = package.identity;
+            config.artifact_count = package.artifact_count;
+            rc = ph_storage_start(session, &package, &config);
+        }
     }
     if (!rc && data) {
         struct ph_fs_channel_config lane = {config.identity.generation, config.fs_channel_id,
@@ -86,5 +101,9 @@ int ph_volume_start(struct ph_storage_session *session, struct ph_vfs *reader, s
     if (!rc) rc = closed ? closed : unmapped;
     if (!rc) *reader = (struct ph_vfs){.context = &session->queue,
         .generation = config.identity.generation, .arena = config.fs_arena_bytes, .call = control};
+    if (!rc && session->bootstrap) {
+        reader->context = session;
+        reader->call = ph_storage_boot_call;
+    }
     return rc;
 }

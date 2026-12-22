@@ -10,7 +10,7 @@ mkdir -p "$out"
   -nostdlib -static-pie -ffreestanding -fno-builtin -fno-stack-protector -fPIE -mno-red-zone \
   -std=c11 -O2 -g -Wall -Wextra -Werror \
   -I "$repo_root/userland/libpacha/include" -I "$repo_root/userland/libipc/include" \
-  -I "$repo_root/userland/libcapsule/include" -I "$repo_root/kobox2/linux-sandbox/kobox" \
+  -I "$repo_root/kobox2/linux-sandbox/kobox" \
   "$repo_root/tests/native_kobox2_irq.c" "$repo_root/userland/libpacha/src/syscall.c" \
   "$adapter/device_irq.c" "$adapter/device_irq_queue.c" \
   "$adapter/runtime.c" "$adapter/native.c" "$adapter/entry.S" \

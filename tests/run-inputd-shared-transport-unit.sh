@@ -13,7 +13,6 @@ mkdir -p "$out_dir"
   -I"${repo_root}/userland/inputd/include" \
   -I"${repo_root}/userland/inputd/src" \
   -I"${repo_root}/userland/libipc/include" \
-  -I"${repo_root}/userland/libcapsule/include" \
   -I"${repo_root}/userland/libpacha/include" \
   -I"${repo_root}/userland/libfiled_client/include" \
   -I"${repo_root}/kobox2/linux-sandbox/kobox" \

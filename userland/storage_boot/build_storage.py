@@ -14,7 +14,7 @@ protocol = here.parents[1] / "kobox2/protocol"
 
 def link(target, entry=None, *, filed=False):
     sources = [adapter / name for name in ("ipc.c", "bootstrap.c")]
-    sources += [owner / name for name in ("bootfs.c", "storage_package.c", "storage_session.c",
+    sources += [owner / name for name in ("bootfs.c", "boot_exchange.c", "storage_modules.c", "storage_package.c", "storage_session.c",
                                           "storage_queue.c", "fs_channel.c", "vfs.c", "volume.c")]
     sources += [protocol / "src" / name for name in (
         "closure_manifest.c", "resource_grant.c", "sha256.c", "filesystem.c",
@@ -24,17 +24,17 @@ def link(target, entry=None, *, filed=False):
     if filed:
         service = here.parent / "filed"
         sources += [service / "src" / name for name in (
-            "runtime.c", "storage.c", "volume.c", "relay.c", "subscription.c", "dispatch/identity.c", "dispatch/exchange.c",
+            "runtime.c", "storage.c", "volume.c", "storage_discovery.c", "relay.c", "subscription.c", "dispatch/identity.c", "dispatch/exchange.c",
             "snapshot_cache.c", "dispatch/snapshot.c", "dispatch/lane.c", "dispatch/shared.c")]
         native.link(service / "src/main.c", target, sources,
                     includes=[*includes, service / "include", here.parent / "storage/include"],
-                    flags=["-DFILED_SUBSCRIPTION"])
+                    flags=["-DFILED_SUBSCRIPTION", "-DKB2_SHA256_X86_ACCEL"])
         return
     sources.append(here / "src/reader.c")
     if entry is None:
         sources += [here / "src/handoff.c", here / "src/relocate.c"]
     native.link(entry or here / "src/main.c", target, sources,
-                includes=includes)
+                includes=includes, flags=["-DKB2_SHA256_X86_ACCEL"])
 
 
 if __name__ == "__main__":

@@ -25,8 +25,6 @@ set(PACHAOS_NATIVE_DEPENDENCIES
   "${_pachaos_native_root}/userland/libpacha/src/log.c"
   "${_pachaos_native_root}/userland/libipc/include/pacha/ipc.h"
   "${_pachaos_native_root}/userland/libipc/src/ipc.c"
-  "${_pachaos_native_root}/userland/libcapsule/include/pacha/capsule.h"
-  "${_pachaos_native_root}/userland/libcapsule/src/capsule.c"
   "${_pachaos_native_root}/userland/personality/include/personality/lpr_manifest.h"
   "${_pachaos_native_root}/userland/personality/src/lpr_manifest.c"
   "${_pachaos_native_root}/kobox2/protocol/schema/filesystem.json"

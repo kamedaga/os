@@ -6,6 +6,9 @@ if [[ -z "${IN_NIX_SHELL:-}" ]]; then
 fi
 source_tree="$repo_root/kobox2/linux-sandbox"
 output="$repo_root/.artifacts/termd-vt"
+if [[ "${1:-}" == --pty ]]; then
+    output="$repo_root/.artifacts/termd-native"
+fi
 canonical="$output/canonical"
 jobs="${JOBS:-${PACGO_BUILD_JOBS:-8}}"
 mkdir -p "$canonical"
@@ -17,7 +20,7 @@ make -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 KBUILD_KCONFIG="$entry" 
     "$source_tree/kobox/boot/config" "$source_tree/kobox/boot/console.config" \
     "$source_tree/kobox/boot/vt.config"
 make -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 KBUILD_KCONFIG="$entry" olddefconfig
-for feature in TTY VT VT_CONSOLE DUMMY_CONSOLE; do
+for feature in UNIX98_PTYS TTY VT VT_CONSOLE DUMMY_CONSOLE; do
     rg -qx "CONFIG_$feature=y" "$canonical/.config"
 done
 if rg -q '^CONFIG_(VGA_CONSOLE|SERIO_I8042|SERIO_SERPORT|KEYBOARD_ATKBD|MOUSE_PS2)=y' "$canonical/.config"; then
@@ -32,6 +35,11 @@ python3 "$source_tree/kobox/boot/build_boot_runtime.py" \
     --provider-build-dir "$provider" --output-dir "$output/runtime" \
     --device-profile console --link --ld ld.lld-18 --jobs "$jobs"
 printf '%s\n' "${provider#"$repo_root/"}" > "$output/provider-kbuild-dir"
+if [[ "${1:-}" == --pty ]]; then
+    nm "$output/runtime/linux-boot-runtime.so" | grep ' T kobox_linux_pty_request$'
+    install -m 0555 "$output/runtime/linux-boot-runtime.so" "$output/core.so"
+    exit 0
+fi
 bash "$repo_root/userland/kobox2_adapter/build-sandbox.sh" "$output/termd-vt.elf" --vt
 staging="$output/root"
 mkdir -p "$staging/usr/lib/kobox"

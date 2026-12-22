@@ -1,0 +1,13 @@
+#pragma once
+#include "jobs.h"
+
+struct fifo_table {
+    struct named_pipe *names;
+    struct fifo_ref *refs;
+    int last_id;
+};
+
+int fifo_request(struct fifo_table *, int pid, const struct file_credentials *,
+                 const struct lprs_path *, struct pacha_message *, struct lprs_response *);
+int fifo_inherit(struct fifo_table *, int parent, int child);
+void fifo_exit(struct fifo_table *, int pid);

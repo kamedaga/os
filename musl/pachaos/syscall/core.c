@@ -1,6 +1,9 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <stdint.h>
+#include <time.h>
+#include <sys/random.h>
+#include "futex.h"
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -76,6 +79,9 @@ static unsigned access_bits(long prot)
     return bits;
 }
 
+/* FileDをリンクしたTaskでは、解除・置換と共有写像の記録を同時に更新する。 */
+__attribute__((__weak__)) long __pacha_vm_remove(struct pacha_range, struct pacha_mapping *);
+
 static long anonymous_map(uint64_t addr, uint64_t bytes, long prot, long flags, long offset)
 {
     if (!(flags & MAP_ANONYMOUS)) return -ENOSYS;
@@ -103,7 +109,13 @@ static long anonymous_map(uint64_t addr, uint64_t bytes, long prot, long flags, 
     }
     struct pacha_list list = {(uintptr_t)&region, 1};
     uint64_t address;
-    long rc = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, PACHA_LIBC_SELF, INPUT(list), OUTPUT(address));
+    long rc;
+    if (mode == PACHA_REPLACE && __pacha_vm_remove) {
+        rc = __pacha_vm_remove((struct pacha_range){addr, bytes}, &region);
+        address = addr;
+    } else {
+        rc = pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, PACHA_LIBC_SELF, INPUT(list), OUTPUT(address));
+    }
     if (region.source >= 0) close_fd(region.source);
     if (mode == PACHA_FIXED && rc == PACHA_BUSY) return -EEXIST;
     return rc < 0 ? result(rc) : (long)address;
@@ -115,6 +127,68 @@ static long pages(uint64_t bytes)
     return (bytes + PAGE_BYTES - 1) & -(uint64_t)PAGE_BYTES;
 }
 
+static long read_clock(long id, struct pacha_time *time)
+{
+    struct pacha_value clock;
+    switch (id) {
+    case CLOCK_REALTIME: clock.value = PACHA_REALTIME; break;
+    case CLOCK_MONOTONIC: clock.value = PACHA_MONOTONIC; break;
+    case CLOCK_THREAD_CPUTIME_ID: clock.value = PACHA_THREAD_CLOCK; break;
+    case CLOCK_PROCESS_CPUTIME_ID: clock.value = PACHA_TASK_CLOCK; break;
+    default: return -EINVAL;
+    }
+    return result(pacha_invoke(PACHA_SYS_TIME, PACHA_TIME_READ, PACHA_NO_FD,
+                               INPUT(clock), time, sizeof *time));
+}
+
+enum { SECOND = 1000000000 };
+
+/* カーネルの待機期限は単調時計の絶対値。相対時間はここで一度だけ足す。 */
+static long deadline(long id, int flags, const struct timespec *ts, uint64_t *end)
+{
+    if (id != CLOCK_MONOTONIC && id != CLOCK_REALTIME) return -EINVAL;
+    if (flags & ~TIMER_ABSTIME || ts->tv_sec < 0 || (unsigned long)ts->tv_nsec >= SECOND)
+        return -EINVAL;
+    uint64_t ns;
+    if (__builtin_mul_overflow(ts->tv_sec, SECOND, &ns) ||
+        __builtin_add_overflow(ns, ts->tv_nsec, &ns)) return -EOVERFLOW;
+    struct pacha_time now;
+    long rc = read_clock(CLOCK_MONOTONIC, &now);
+    if (rc) return rc;
+    if (flags & TIMER_ABSTIME) {
+        struct pacha_time base = now;
+        if (id == CLOCK_REALTIME && (rc = read_clock(id, &base))) return rc;
+        ns = ns > base.ns ? ns - base.ns : 0;
+    }
+    if (__builtin_add_overflow(ns, now.ns, end) || *end == PACHA_FOREVER) return -EOVERFLOW;
+    return 0;
+}
+
+static long futex(uintptr_t address, int op, unsigned value, long arg, uintptr_t other)
+{
+    switch (op & ~FUTEX_PRIVATE) {
+    case FUTEX_WAIT: {
+        struct pacha_futex_wait wait = {address, PACHA_FOREVER, value, 0};
+        if (arg) {
+            long rc = deadline(CLOCK_MONOTONIC, 0, (void *)arg, &wait.deadline);
+            if (rc) return rc;
+        }
+        return result(pacha_invoke(PACHA_SYS_FUTEX, PACHA_FUTEX_WAIT, PACHA_NO_FD, INPUT(wait), EMPTY));
+    }
+    case FUTEX_WAKE: {
+        struct pacha_wake wake = {address, value, 0};
+        return result(pacha_invoke(PACHA_SYS_FUTEX, PACHA_FUTEX_WAKE, PACHA_NO_FD, INPUT(wake), EMPTY));
+    }
+    case FUTEX_REQUEUE: {
+        struct pacha_requeue move = {address, other, 0, value, arg, 0};
+        return result(pacha_invoke(PACHA_SYS_FUTEX, PACHA_FUTEX_REQUEUE, PACHA_NO_FD, INPUT(move), EMPTY));
+    }
+    default: return -ENOSYS;
+    }
+}
+
+_Noreturn void __unmapself(void *, size_t);
+
 /* FileDを使う実行ファイルだけが接続処理をリンクする。起動前のmallocや
  * 標準入出力はファイルサーバーがいない段階でも利用できる。 */
 __attribute__((__weak__)) int __pachaos_files(long, long, long, long, long, long, long, long *);
@@ -124,6 +198,33 @@ long __pachaos_native_syscall(long n, long a, long b, long c, long d, long e, lo
     long value;
     if (__pachaos_files && __pachaos_files(n, a, b, c, d, e, f, &value)) return value;
     switch (n) {
+    case SYS_clock_gettime: case SYS_clock_getres: {
+        struct pacha_time time;
+        long rc = read_clock(a, &time);
+        if (rc) return rc;
+        if (!b) return n == SYS_clock_getres ? 0 : -EFAULT;
+        uint64_t ns = n == SYS_clock_getres ? time.resolution : time.ns;
+        *(struct timespec *)b = (struct timespec){ns / SECOND, ns % SECOND};
+        return 0;
+    }
+    case SYS_nanosleep: case SYS_clock_nanosleep: {
+        struct pacha_value until;
+        long rc = n == SYS_nanosleep ? deadline(CLOCK_MONOTONIC, 0, (void *)a, &until.value)
+                                     : deadline(a, b, (void *)c, &until.value);
+        if (rc) return rc;
+        rc = pacha_invoke(PACHA_SYS_WAIT, PACHA_WAIT_SLEEP, PACHA_NO_FD, INPUT(until), EMPTY);
+        return rc == PACHA_TIMEOUT ? 0 : result(rc);
+    }
+    case SYS_getrandom: {
+        if (c & ~(GRND_NONBLOCK | GRND_RANDOM)) return -EINVAL;
+        if (!b) return 0;
+        struct pacha_value bytes = {(uint64_t)b > 4096 ? 4096 : b};
+        return result(pacha_invoke(PACHA_SYS_SYSTEM, PACHA_SYSTEM_RANDOM, PACHA_NO_FD,
+                                   INPUT(bytes), (void *)a, bytes.value));
+    }
+    case SYS_futex: return futex(a, b, c, d, e);
+    case SYS_sched_yield:
+        return result(pacha_invoke(PACHA_SYS_THREAD, PACHA_THREAD_YIELD, PACHA_NO_FD, EMPTY, EMPTY));
     case SYS_set_tid_address: case SYS_gettid: case SYS_getpid: {
         struct pacha_ids ids;
         long rc = pacha_invoke(PACHA_SYS_THREAD, PACHA_THREAD_SELF, PACHA_NO_FD, EMPTY, OUTPUT(ids));
@@ -148,6 +249,8 @@ long __pachaos_native_syscall(long n, long a, long b, long c, long d, long e, lo
         if (size < 0) return size;
         if (n == SYS_mmap) return anonymous_map(a, size, c, d, f);
         struct pacha_range range = {a, size};
+        if (n == SYS_munmap && __pacha_vm_remove)
+            return result(__pacha_vm_remove(range, NULL));
         if (n == SYS_munmap)
             return result(pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, PACHA_LIBC_SELF, INPUT(range), EMPTY));
         if (c & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) return -EINVAL;
@@ -157,11 +260,10 @@ long __pachaos_native_syscall(long n, long a, long b, long c, long d, long e, lo
         /* mprotectでは範囲内の未写像ページをENOMEMとして報告する。 */
         return rc == PACHA_FAULT ? -ENOMEM : result(rc);
     }
-    case SYS_exit: case SYS_exit_group: {
+    case SYS_exit: __unmapself(NULL, 0);
+    case SYS_exit_group: {
         _Alignas(8) struct pacha_reason reason = {a, 0};
-        if (n == SYS_exit_group)
-            return result(pacha_invoke(PACHA_SYS_TASK, PACHA_TASK_EXIT, PACHA_NO_FD, INPUT(reason), EMPTY));
-        return result(pacha_invoke(PACHA_SYS_THREAD, PACHA_THREAD_EXIT, PACHA_NO_FD, INPUT(reason), EMPTY));
+        return result(pacha_invoke(PACHA_SYS_TASK, PACHA_TASK_EXIT, PACHA_NO_FD, INPUT(reason), EMPTY));
     }
     default: return -ENOSYS;
     }

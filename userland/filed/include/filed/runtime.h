@@ -32,7 +32,7 @@ typedef struct filed_runtime {
     struct filed_lease *leases;
     struct filed_unix_hold *unix_holds;
     uint64_t unix_hold_sequence;
-    uint64_t client_sequence, request_sequence, storage_generation;
+    uint64_t owner_client, client_sequence, request_sequence, storage_generation;
     uint64_t releasing_clients, detaching_sessions;
     uint64_t file_vmo_requests, file_vmo_misses, file_vmo_miss_bytes;
     pacha_fd_t netd_socket_endpoint_fd, termd_tty_endpoint_fd;

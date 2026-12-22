@@ -1,10 +1,11 @@
 #include "boot.h"
+#include "../../kobox2_owner/handoff.h"
 #include "relocate.h"
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 
-static int wait_ready(const struct capsule *root, int ready)
+static int wait_ready(const struct capsule_task *root, int ready)
 {
     _Alignas(8) struct pacha_watch watches[] = {{root->task, PACHA_EXITED}, {ready, PACHA_READABLE}};
     struct pacha_once wait = {{(uintptr_t)watches, 2}, UINT64_MAX};
@@ -19,7 +20,7 @@ static int wait_ready(const struct capsule *root, int ready)
 }
 
 /* imageの所有権を受け取り、ロード後は常駐中もELFの読取り用バッファを残さない。 */
-int start_root(unsigned char *image, size_t size)
+int start_root(unsigned char *image, size_t size, const struct ph_storage_session *mount)
 {
     uint64_t bias;
     int prepared = prepare_root_elf(&image, &size, &bias);
@@ -27,14 +28,14 @@ int start_root(unsigned char *image, size_t size)
     struct capsule_spec spec = {
         .name = "root", .inherit_affinity = 1, .load_bias = bias, .elf = image, .size = size, .self_rights = PACHA_R_SPAWN,
     };
-    struct capsule root = CAPSULE_INIT;
-    struct pacha_alloc event = {
+    struct capsule_task root = CAPSULE_TASK_INIT;
+    struct pacha_event_create event = {
         .create = {PACHA_NO_FD, 0, PACHA_R_TRANSFER | PACHA_R_READ | PACHA_R_WAIT | PACHA_R_WRITE},
     };
     int ready = pacha_sys_io_event(event);
     int rc = ready < 0 ? ready : 0;
     for (int fd = 0; !rc && fd <= 2; ++fd)
-        rc = capsule_grant(&spec, fd, fd, PACHA_R_TRANSFER | (fd ? PACHA_R_WRITE : PACHA_R_READ));
+        rc = capsule_grant(&spec, fd, fd, PACHA_R_TRANSFER | (fd ? PACHA_R_WRITE : PACHA_R_READ | PACHA_R_WAIT));
     if (!rc) rc = capsule_grant(&spec, ready, PACHA_READY_FD, PACHA_R_WRITE);
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_MODULE, PACHA_BOOT_MODULE,
                                  PH_BOOTSTRAP_BLOB_RIGHTS | PACHA_R_TRANSFER);
@@ -42,17 +43,19 @@ int start_root(unsigned char *image, size_t size)
                                  PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER);
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_JOB, PACHA_BOOT_JOB, PACHA_BOOT_JOB_RIGHTS);
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_FACTORY, PACHA_BOOT_FACTORY, PACHA_BOOT_FACTORY_RIGHTS);
-    if (!rc) rc = capsule_spawn(&spec, &root);
+    if (!rc) rc = capsule_grant(&spec, mount->child.task, PH_MOUNT_TASK, PH_MOUNT_RIGHTS | PACHA_R_TRANSFER);
+    if (!rc) rc = capsule_grant(&spec, mount->ipc.fd, PH_MOUNT_PORT, PH_IPC_CHANNEL_RIGHTS | PACHA_R_TRANSFER);
+    if (!rc) rc = capsule_task_spawn(&spec, &root);
     free(image);
     pacha_sys_fd_close(PACHA_BOOT_MODULE);
     pacha_sys_fd_close(PACHA_BOOT_STORAGE);
     if (!rc) rc = wait_ready(&root, ready);
     if (ready >= 0) pacha_sys_fd_close(ready);
     if (root.task < 0) return rc;
-    if (rc) capsule_terminate(&root, 1);
+    if (rc) capsule_task_terminate(&root, 1);
     int result;
-    int waited = capsule_wait(&root, UINT64_MAX, &result);
-    int closed = capsule_close(&root);
+    int waited = capsule_task_wait(&root, UINT64_MAX, &result);
+    int closed = capsule_task_close(&root);
     if (rc || waited) return rc ? rc : waited;
     return closed ? closed : result;
 }

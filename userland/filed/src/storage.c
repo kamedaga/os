@@ -76,7 +76,7 @@ static int storage_request(filed_runtime_t *rt,
         return -EOVERFLOW;
     }
     r->sequence = __atomic_add_fetch(&rt->request_sequence, 1, __ATOMIC_RELAXED);
-    r->client = pager_client ? pager_client : (rt->actor ? rt->actor->id : 1);
+    r->client = pager_client ? pager_client : (rt->actor ? rt->actor->id : rt->owner_client);
     r->credential_generation =
         pager_client ? pager_credential : (rt->actor ? rt->actor->credential_generation : 1);
     int status = kb2_fs_request_encode(request, KB2_FILESYSTEM_REQUEST_SIZE, request_size, r);
@@ -353,7 +353,7 @@ static int storage_pread(filed_runtime_t *rt,
         return -EOVERFLOW;
     r.generation = rt->storage_generation;
     r.sequence = __atomic_add_fetch(&rt->request_sequence, 1, __ATOMIC_RELAXED);
-    r.client = pager_client ? pager_client : (rt->actor ? rt->actor->id : 1);
+    r.client = pager_client ? pager_client : (rt->actor ? rt->actor->id : rt->owner_client);
     r.credential_generation =
         pager_client ? pager_credential : (rt->actor ? rt->actor->credential_generation : 1);
     uint8_t request[KB2_FILESYSTEM_REQUEST_SIZE];

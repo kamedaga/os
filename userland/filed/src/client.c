@@ -3,7 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-static long call(int fd, struct file_request q, struct file_info *info, struct open_file *connected)
+static long call(int fd, struct file_request q, struct file_info *info, struct open_file *connected,
+                 uint64_t *handle)
 {
     struct pacha_message msg;
     ipc_message(&msg, &q, sizeof q);
@@ -19,13 +20,17 @@ static long call(int fd, struct file_request q, struct file_info *info, struct o
         if (box.delivery.message.count != 2)
             res.result = -EPROTO;
         else {
-            connected->window = file_map(box.delivery.message.fd[1]);
+            connected->handle = res.handle;
+            connected->window_size = q.op == FILE_CONNECT && q.length ? q.length : FILE_WINDOW;
+            connected->window = file_map_window(box.delivery.message.fd[1], connected->window_size);
             if (connected->window)
                 connected->fd = ipc_detach(&box, 0);
             else
                 res.result = -ENOMEM;
         }
     }
+    if (!res.result && handle)
+        *handle = res.handle;
     if (!res.result && info)
         *info = res.info;
     ipc_release(&box);
@@ -34,34 +39,43 @@ static long call(int fd, struct file_request q, struct file_info *info, struct o
 
 long file_call(struct open_file *f, struct file_request q, struct file_info *info)
 {
-    return call(f->fd, q, info, NULL);
+    return call(f->fd, q, info, NULL, NULL);
 }
 
 int file_dup(struct open_file *file, struct open_file *copy)
 {
     if (file_reserve_fds(2))
         return -EMFILE;
-    return call(file->fd, (struct file_request){.op = FILE_DUP}, NULL, copy);
+    return call(file->fd, (struct file_request){.op = FILE_DUP}, NULL, copy, NULL);
 }
 
-/* 他Taskへ送る複製は専用の窓を持つ。送信後は送信元で両FDを閉じる。
- * 送信に失敗した場合も相手の消滅をFileDが検出して回収する。 */
-int file_send(struct open_file *file, int endpoint)
+/* 複製の端点と窓を一緒に渡す。呼出側は送信の成否にかかわらず受信箱を解放する。 */
+int file_export(struct open_file *file, struct ipc_inbox *box, uint64_t *handle)
 {
     if (file_reserve_fds(2))
         return -EMFILE;
     struct file_request q = {.op = FILE_DUP};
     struct pacha_message msg;
     ipc_message(&msg, &q, sizeof q);
-    struct ipc_inbox box = IPC_INBOX_INIT;
     struct pacha_receive limit = {sizeof(struct file_response), 2, PACHA_FOREVER};
-    if (ipc_call(file->fd, &msg, limit, &box))
+    if (ipc_call(file->fd, &msg, limit, box))
         return -EIO;
     struct file_response reply = {.result = -EPROTO};
-    if (box.delivery.message.size == sizeof reply)
-        memcpy(&reply, box.delivery.message.data, sizeof reply);
-    int rc = reply.result < 0 ? reply.result : -EPROTO;
-    if (!reply.result && box.delivery.message.count == 2) {
+    if (box->delivery.message.size == sizeof reply)
+        memcpy(&reply, box->delivery.message.data, sizeof reply);
+    if (reply.result < 0) return reply.result;
+    if (reply.result || box->delivery.message.count != 2) return -EPROTO;
+    *handle = reply.handle;
+    return 0;
+}
+
+int file_send(struct open_file *file, int endpoint)
+{
+    struct ipc_inbox box = IPC_INBOX_INIT;
+    uint64_t handle;
+    int rc = file_export(file, &box, &handle);
+    if (!rc) {
+        struct pacha_message msg;
         ipc_message(&msg, NULL, 0);
         ipc_attach(&msg, box.delivery.message.fd[0], PACHA_R_CALL);
         ipc_attach(&msg, box.delivery.message.fd[1], PACHA_R_READ | PACHA_R_WRITE);
@@ -78,14 +92,14 @@ int file_import(struct ipc_inbox *box, struct open_file *file)
     unsigned char *window = file_map(box->delivery.message.fd[1]);
     if (!window)
         return -ENOMEM;
-    *file = (struct open_file){.window = window, .fd = ipc_detach(box, 0)};
+    *file = (struct open_file){.window = window, .window_size = FILE_WINDOW, .fd = ipc_detach(box, 0)};
     return 0;
 }
 
 int file_close(struct open_file *f)
 {
     int rc = file_call(f, (struct file_request){.op = FILE_CLOSE}, NULL);
-    file_unmap(f->window);
+    file_unmap_window(f->window, f->window_size);
     pacha_sys_fd_close(f->fd);
     *f = (struct open_file){.fd = PACHA_NO_FD};
     return rc;
@@ -95,35 +109,43 @@ int file_session(int port, struct open_file *f)
 {
     if (file_reserve_fds(2))
         return -EMFILE;
-    return call(port, (struct file_request){.op = FILE_CONNECT}, NULL, f);
+    return call(port, (struct file_request){.op = FILE_CONNECT}, NULL, f, NULL);
 }
 
 int file_open(
     int port, const char *path, int flags, unsigned mode, int executable, struct open_file *f)
 {
+    return file_openat(port, 0, path, flags, mode, executable, f);
+}
+
+int file_openat(int port, uint64_t directory, const char *path, int flags, unsigned mode,
+                int executable, struct open_file *f)
+{
     size_t n = strnlen(path, FILE_PATH_MAX);
-    if (!n)
-        return -ENOENT;
-    if (n == FILE_PATH_MAX)
-        return -ENAMETOOLONG;
-    if (*path != '/')
-        return -ENOTSUP;
-    int rc = file_session(port, f);
-    if (rc)
-        return rc;
+    if (!n) return -ENOENT;
+    if (n == FILE_PATH_MAX) return -ENAMETOOLONG;
+    if (*path != '/' && !directory) return -ENOTSUP;
+    /* 実行イメージの連続読取りだけ大きい窓を使う。通常の open や
+     * dup で保有する各ファイルのメモリ予算は従来どおりにする。 */
+    if (file_reserve_fds(2)) return -EMFILE;
+    struct file_request connect = {.op = FILE_CONNECT, .length = executable ? FILE_IMAGE_WINDOW : 0};
+    int rc = call(port, connect, NULL, f, NULL);
+    if (rc) return rc;
     memcpy(f->window, path, n + 1);
-    struct file_request q = {
-        .op = executable ? FILE_EXEC : FILE_OPEN, .length = n + 1, .flags = flags, .mode = mode};
-    rc = file_call(f, q, NULL);
-    if (rc)
-        file_close(f);
+    struct file_request q = {.directory = directory,
+                             .op = executable ? FILE_EXEC : FILE_OPEN,
+                             .length = n + 1,
+                             .flags = flags,
+                             .mode = mode};
+    rc = call(f->fd, q, NULL, NULL, &f->handle);
+    if (rc) file_close(f);
     return rc;
 }
 
 long file_read(struct open_file *f, void *dst, size_t size, int64_t offset)
 {
-    if (size > FILE_WINDOW)
-        size = FILE_WINDOW;
+    if (size > f->window_size)
+        size = f->window_size;
     if (!size)
         return 0;
     struct file_request q = {.op = offset < 0 ? FILE_READ : FILE_PREAD,
@@ -172,7 +194,12 @@ int file_image(int port, const char *path, unsigned char **image, size_t *length
 /* 子にはこの呼出端だけを委譲する。管理端はrootに残す。 */
 int file_register_id(int manager, uint32_t subject, uint64_t *id)
 {
-    struct file_request request = {.op = FILE_REGISTER, .offset = subject};
+    return file_register_with(manager, subject, 0, id);
+}
+
+int file_register_with(int manager, uint32_t subject, unsigned rights, uint64_t *id)
+{
+    struct file_request request = {.op = FILE_REGISTER, .offset = subject, .flags = rights};
     struct pacha_message msg;
     ipc_message(&msg, &request, sizeof request);
     struct ipc_inbox box = IPC_INBOX_INIT;

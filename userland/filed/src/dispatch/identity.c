@@ -107,6 +107,12 @@ int filed_client_create(filed_runtime_t *rt,
     control.client = identity;
     kb2_fs_response_t response;
     status = filed_owner_control(rt, &control, bytes, size, &response);
+    /* 名前空間指定を認識しないストレージに通常の利用端を作らせない。 */
+    if (!status && control.length && response.handle != identity) {
+        kb2_fs_request_t drop = {.opcode = KB2_FILESYSTEM_OP_CLIENT_UNREGISTER, .client = identity};
+        filed_owner_control(rt, &drop, NULL, KB2_FILESYSTEM_REQUEST_SIZE, &response);
+        status = -EOPNOTSUPP;
+    }
     if (status) {
         (void)filed_close_fd(server);
         (void)filed_close_fd(caller);

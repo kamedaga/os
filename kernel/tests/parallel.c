@@ -264,8 +264,8 @@ static void *increment(void *arg)
 static void shared_event(struct participant *p)
 {
     pthread_t peers[CPUS];
-    struct pacha_alloc *a = (void *)access_page(&p->space, BASE, VM_WRITE);
-    *a = (struct pacha_alloc){{-1, 0, R_READ | R_WRITE | R_TRANSFER}, 0};
+    struct pacha_event_create *a = (void *)access_page(&p->space, BASE, VM_WRITE);
+    *a = (struct pacha_event_create){.create = {-1, 0, R_READ | R_WRITE | R_TRANSFER}};
     assert(local(p, PACHA_SYS_IO, PACHA_IO_EVENT, -1, BASE, sizeof *a) == 0);
     for (unsigned i = 0; i < CPUS; ++i) {
         if (i) {

@@ -597,7 +597,7 @@ recipes:
   build_native_device_contract:
     run: ["bash", "tests/build-native-device-contract.sh"]
     tools: ["bash"]
-    inputs: ["tests/build-native-device-contract.sh", "tests/native_device_contract.c", "userland/libpacha/include", "userland/libpacha/src/syscall.c", "userland/libipc/include", "userland/libcapsule/include", "userland/libcapsule/src"]
+    inputs: ["tests/build-native-device-contract.sh", "tests/native_device_contract.c", "userland/libpacha/include", "userland/libpacha/src/syscall.c", "userland/libipc/include"]
     outputs: [".artifacts/tests/native-host-primitives/native_device_contract.elf"]
   build_unix_native_contract:
     run: ["bash", "tests/build-unix-native-contract.sh"]

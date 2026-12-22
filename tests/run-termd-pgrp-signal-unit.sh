@@ -13,7 +13,6 @@ mkdir -p "$(dirname "$out")"
   -fdata-sections \
   -I_kobox/include \
   -I_kobox/src \
-  -Iuserland/libcapsule/include \
   -Iuserland/libpacha/include \
   tests/termd_pgrp_signal_unit.c \
   _kobox/src/linux_personality/linux_stubs.c \
