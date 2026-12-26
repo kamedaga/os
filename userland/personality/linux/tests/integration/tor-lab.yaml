@@ -1,0 +1,26 @@
+# tunnel は呼び出し側で用意する WireGuard の出口。
+# outside は試験用リレーへの通信だけを許可する。
+networks:
+  outside:
+    uplink: tunnel
+    allow: [10.90.0.1]
+  inside: {subnet: 10.73.0.0/24}
+capsules:
+  router:
+    resources: {memory: 96MiB}
+    network:
+      interfaces:
+        wan0: {connect: outside}
+        lan0:
+          connect: inside
+          address: 10.73.0.1/24
+          redirect: {tcp: 9040, 'udp:53': 5353}
+  socks:
+    network:
+      interfaces:
+        eth0: {connect: inside}
+  transparent:
+    network:
+      dns: 10.73.0.1
+      interfaces:
+        eth0: {connect: inside, gateway: 10.73.0.1}

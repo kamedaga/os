@@ -1,5 +1,6 @@
 #include "filed/platform.h"
 #pragma once
+#include "credentials.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <kobox2/filesystem.h>
@@ -29,6 +30,7 @@ struct filed_client {
     unsigned creation_mask;
     int policy_reader;
     int exec_reader;
+    char exec_context[FILE_CONTEXT_BYTES];
     uint64_t issuer;
     int inactive;
     int32_t pid;

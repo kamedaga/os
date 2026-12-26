@@ -226,7 +226,7 @@ def inspect_threads(log, cpus, devices, rounds):
     normal = [(i, r) for i, r in results if r != "-8"]
     count = 6 if cpus == 1 else 14 if cpus < 4 else 16
     drivers, killed = pci.drivers(devices)
-    count += drivers + 6 + cpus * ((rounds + 255) // 256)
+    count += drivers + 7 + cpus * ((rounds + 255) // 256)
     cancelled = (1 if cpus == 1 else 2) + killed + 1
     if (len(set(i for i, _ in results)) != len(results) or len(results) - len(normal) > cancelled or
             len(normal) != count or [r for _, r in normal].count("0") != count - 2 or

@@ -14,6 +14,15 @@ struct capsule_placement {
     int job, factory;
 };
 
+/* 同一 Task で不変の ELF を繰り返し起動する場合だけ使う。ゼロ初期化し、
+ * ELF と factory を固定して直列に使用する。FD は起動元 Task の終了まで保持する。 */
+struct capsule_image_cache {
+    const unsigned char *elf;
+    size_t size;
+    int factory;
+    int readonly[2];
+};
+
 /* ELF・名前・初期FDはspawnの間だけ借用する。親のFDは消費しない。
  * 子の自己TaskはFD 3に自動設定する。標準入出力を含め他は明示的に渡す。 */
 struct capsule_spec {
@@ -30,6 +39,7 @@ struct capsule_spec {
     struct pacha_initial_fd files[PACHA_BATCH - 1];
     size_t count;
     const struct capsule_placement *placement;
+    struct capsule_image_cache *image_cache;
     unsigned transfer_task; /* 親の監督用 FD を別の所有者へ引き渡す場合だけ指定する。 */
 };
 

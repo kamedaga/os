@@ -82,6 +82,10 @@ if (( resident_stress && !arena_lazy )); then
   echo '--resident-stress requires an opted-in lazy arena' >&2; exit 2
 fi
 mkdir -p "$(dirname "$out")"
+virgl=0
+if (( device && !usb_hid && !touchpad && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !power )); then
+  virgl=1
+fi
 sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/runtime_native.c" "$adapter/signal_native.c" "$adapter/entry.S"
   "$adapter/native.c" "$adapter/wait.c" "$adapter/fiber.S" "$adapter/machine.c" "$adapter/image.c" "$adapter/image_native.c" "$adapter/exception.c"
   "$adapter/boot.c" "$adapter/package.c" "$adapter/module_package.c"
@@ -89,12 +93,12 @@ sources=("$adapter/sandbox_main.c" "$adapter/runtime.c" "$adapter/runtime_native
   "$sandbox/boot/package.c" "$sandbox/boot/fixed_image.c" "$sandbox/arch/x86_64/elf.c"
   "$sandbox/machine/domain.c" "$sandbox/boot/core.c"
   "$protocol/src/closure_manifest.c" "$protocol/src/resource_grant.c" "$protocol/src/sha256.c")
-if (( !filesystem && !pty )); then sources+=("$repo_root/userland/libpacha/src/syscall.c"); fi
+if (( !filesystem && !pty && !net && !virgl )); then sources+=("$repo_root/userland/libpacha/src/syscall.c"); fi
 if (( vt )); then
   (( !usb_hid && !net && !amdgpu && !i915 && !audio && !block && !filesystem && !ps2 && !gates )) || exit 2
   sources[0]="$sandbox/boot/vt_native.c"
 fi
-if (( arena_lazy && !filesystem )); then
+if (( arena_lazy && !filesystem && !net && !virgl )); then
   sources+=("$repo_root/userland/libipc/src/ipc.c")
 fi
 link_inputs=()
@@ -114,7 +118,7 @@ fi
 if [[ "$cache_preflight" == 1 && "$amdgpu" != 1 ]]; then
   echo 'cache preflight requires the AMDGPU sandbox log profile' >&2; exit 2
 fi
-flags=(-DKB2_SHA256_X86_ACCEL -DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DPH_SANDBOX_DEVICE="$device" -DPH_SANDBOX_USB_HID="$usb_hid"
+flags=(-DPH_NATIVE_VIRGL="$virgl" -DKB2_SHA256_X86_ACCEL -DPH_RESIDENT_STRESS="$resident_stress" -DPH_ARENA_LAZY="$arena_lazy" -DPH_SANDBOX_DEVICE="$device" -DPH_SANDBOX_USB_HID="$usb_hid"
   -DPH_SANDBOX_AUDIO="$audio" -DPH_SANDBOX_NET="$net" -DPH_SANDBOX_AMDGPU="$amdgpu"
   -DPH_SANDBOX_WIFI="$wifi" -DPH_SANDBOX_I915="$i915"
   -DPH_SANDBOX_BLOCK="$block"
@@ -175,39 +179,9 @@ if [[ "$device" == 1 ]]; then
   elif [[ "$audio" == 1 ]]; then
     sources+=("$adapter/audio_service.c")
   elif [[ "$net" == 1 ]]; then
-    sources+=("$adapter/net_frame_service.c")
+    sources+=("$adapter/net_socket_service.c")
     if [[ "$wifi" == 1 ]]; then
-      sources+=("$adapter/firmware_bundle.c" "$adapter/entropy.c" "$repo_root/userland/libpacha/src/log.c")
-      bash "$repo_root/pack/scripts/build_kobox_userspace_support.sh"
-      support="$repo_root/.artifacts/kobox2-userspace-support"
-      supplicant="$repo_root/.artifacts/kobox2-wifi-production/userspace/wpa_supplicant"
-      test -f "$supplicant" || {
-        echo 'Build the verified Wi-Fi supplicant before its native sandbox' >&2; exit 1;
-      }
-      flags+=(-DPH_VM_USER_PROCESS=1)
-      for unit in wifi_host vm vm_process vm_syscall vm_context vm_execution vm_lpr vm_memory vm_clone exec_image exec_fault; do
-        sources+=("$adapter/$unit.c")
-      done
-      sources+=("$repo_root/userland/personality/linux/runtime/lpr_zpoline.c"
-        "$support/guardian_image.S" "$out.wifi-images.S")
-      link_inputs+=("$support/decoder.a")
-      extra_dependencies+=("$support/decoder.a" "$support/bootstrap.elf"
-        "$support/guardian.elf" "$supplicant"
-        "$repo_root/pack/scripts/build_kobox_userspace_support.sh")
-      cat > "$out.wifi-images.S" <<EOF
-.section .rodata.ph_wifi_images,"a",@progbits
-.balign 16
-.global ph_wifi_bootstrap_start, ph_wifi_bootstrap_end
-ph_wifi_bootstrap_start:
-.incbin "$support/bootstrap.elf"
-ph_wifi_bootstrap_end:
-.balign 16
-.global ph_wifi_program_start, ph_wifi_program_end
-ph_wifi_program_start:
-.incbin "$supplicant"
-ph_wifi_program_end:
-.section .note.GNU-stack,"",@progbits
-EOF
+      sources+=("$adapter/firmware_bundle.c" "$adapter/entropy.c")
     fi
   elif [[ "$amdgpu" == 1 || "$i915" == 1 ]]; then
     sources+=("$adapter/firmware_bundle.c" "$repo_root/userland/libpacha/src/log.c")
@@ -219,7 +193,7 @@ EOF
       "$protocol/src/virtqueue_memory.c" "$protocol/arch/x86_64/virtqueue_atomic.c"
       "$protocol/src/protocol.c")
   else
-    sources+=("$adapter/gpu_query.c" "$adapter/gpu_bar.c" "$sandbox/boot/drm_query.c"
+    sources+=("$adapter/gpu_query.c" "$adapter/gpu_view.c" "$adapter/pager_native.c" "$sandbox/boot/drm_query.c"
       "$adapter/gpu_session_service.c" "$gpud/gpu_sessions.c"
       "$protocol/src/gpu_session.c" "$adapter/gpu_queue.c"
       "$gpud/gpu_channel.c" "$protocol/src/virtqueue.c"

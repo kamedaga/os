@@ -185,10 +185,15 @@ bool pci_interrupt(unsigned vector)
     return true;
 }
 
+bool pci_service_pending(void)
+{
+    return __atomic_load_n(&pci_bus.pending, __ATOMIC_ACQUIRE) ||
+           __atomic_load_n(&draining, __ATOMIC_ACQUIRE);
+}
+
 void pci_service(void)
 {
-    if (!__atomic_load_n(&pci_bus.pending, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&draining, __ATOMIC_ACQUIRE))
+    if (!pci_service_pending())
         return;
     edit_begin(&graph);
     if (__atomic_exchange_n(&draining, false, __ATOMIC_ACQUIRE)) {

@@ -30,6 +30,10 @@ struct ph_fs_channel {
     kb2_vq_segment_t call_segments[2];
     kb2_vq_chain_t call_chain;
     struct ph_fs_pending *pending;
+    unsigned spin_ticks; /* Local TSC budget before arming a synchronous wait. */
+    /* Optional local preparation of a private split-read buffer. Runs once
+     * after publication, before reply validation. Must preserve its contents. */
+    void (*prepare_read)(const kb2_fs_request_t *, void *, size_t);
 };
 
 /* Caller zero-initializes inventory, which remains pinned from submit through collect, or

@@ -265,6 +265,17 @@ static int map_pages(struct ph_dma *dma, uint64_t iova, uint64_t offset,
     if (!pages && (offset >= cfg->ram_length || length > cfg->ram_length - offset))
         return -ERANGE;
 
+    /* 受信バッファは Linux が一度も読み書きせずに DMA に渡すことがある。
+     * MAP は未生成のページを固定できないので、ロック外で実体化する。 */
+    for (size_t i = 0; i < length / PH_PAGE_SIZE; ++i) {
+        uint64_t page = pages ? pages[i] : offset / PH_PAGE_SIZE + i;
+        if (page >= cfg->ram_length / PH_PAGE_SIZE) {
+            return -ERANGE;
+        }
+        const volatile unsigned char *ram = cfg->ram;
+        (void)ram[page * PH_PAGE_SIZE];
+    }
+
     dma_lock(dma);
     int error = 0;
     if (!dma->admitted) { error = -ENODEV; goto out; }
@@ -368,6 +379,12 @@ int ph_dma_init(struct ph_dma *dma, const struct ph_dma_config *config)
         !window.attributes || (window.start | window.bytes | window.attributes) % PH_PAGE_SIZE ||
         window.start > UINT64_MAX - window.bytes) return -ERANGE;
 
+    /* inspect は表現可能な上限を返す。全デバイスに最大長の変換表を
+     * 課金しないよう、指定のないドライバは従来と同じ量だけ要求する。 */
+    uint64_t bytes = config->window_bytes ? config->window_bytes : (64ull << 20);
+    if (bytes % PH_PAGE_SIZE) return -EINVAL;
+    if (bytes > window.bytes) bytes = window.bytes;
+
     /* Linuxの割込み禁止区間でFD表を拡張しないよう、起動時に枠を確保する。 */
     struct pacha_table_info table;
     uint64_t capacity = 0;
@@ -378,7 +395,7 @@ int ph_dma_init(struct ph_dma *dma, const struct ph_dma_config *config)
         rc = pacha_invoke(PACHA_SYS_FD, PACHA_FD_TABLE, -1, &capacity, sizeof capacity, &table, sizeof table);
         if (rc) return status(rc);
     }
-    struct pacha_alloc request = {{PACHA_NO_FD, 0, PACHA_R_DMA | PACHA_R_CONFIG}, window.bytes};
+    struct pacha_alloc request = {{PACHA_NO_FD, 0, PACHA_R_DMA | PACHA_R_CONFIG}, bytes};
     int pool = pacha_invoke(PACHA_SYS_DEVICE, PACHA_DEVICE_POOL, config->device_fd,
                             &request, sizeof request, NULL, 0);
     if (pool < 0) return status(pool);
@@ -388,12 +405,13 @@ int ph_dma_init(struct ph_dma *dma, const struct ph_dma_config *config)
         .batch_bytes = window.attributes,
         .host = {
             .size = sizeof(dma->host), .context = dma,
-            .aperture_start = window.start, .aperture_end = window.start + window.bytes - 1,
+            .aperture_start = window.start, .aperture_end = window.start + bytes - 1,
             .ram_size = config->ram_length, .coherent = 1,
             .enable = dma_enable, .map = dma_map, .map_page_list = dma_map_page_list,
             .unmap = dma_unmap,
         },
     };
+    dma->config.window_bytes = bytes;
     dma->config.aperture_start = dma->host.aperture_start;
     dma->config.aperture_end = dma->host.aperture_end;
     return 0;

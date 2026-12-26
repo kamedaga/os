@@ -33,8 +33,11 @@ static int clone_leaf(struct address_space *child, struct vm_entry *to,
 static int clone_table(struct address_space *child, struct vm_table *dest,
                        struct vm_table *src, unsigned level)
 {
-    for (unsigned i = 0; i < vm_slots(level); ++i) {
+    unsigned slots = vm_slots(level);
+    for (unsigned i = 0; i < slots; ++i) {
         const struct vm_entry *from = vm_at(src, i);
+        if (!(from->value & BRANCH) && !from->map)
+            continue;
         struct vm_entry *to = vm_at(dest, i);
         if (from->value & BRANCH) {
             int error = vm_table_new(child, &to->child);
@@ -44,8 +47,13 @@ static int clone_table(struct address_space *child, struct vm_table *dest,
             error = clone_table(child, to->child, from->child, level - 1);
             if (error)
                 return error;
-        } else if (from->map) {
+        } else {
             int error = clone_leaf(child, to, from);
+            if (!error && (to->value & (WRITABLE | DETACHED)) == WRITABLE) {
+                /* 失敗時の撤去が親の登録を外さないよう、子の登録後にだけ許可する。 */
+                to->value &= ~(uint64_t)WRITABLE;
+                error = vm_allow_write(child, dest, i);
+            }
             if (error)
                 return error;
         }
@@ -53,14 +61,29 @@ static int clone_table(struct address_space *child, struct vm_table *dest,
     return OK;
 }
 
-static void mark_cow(struct vm_table *table, unsigned level)
+/* 全予約が成功してから親子の保護を一緒に確定する。親は退避済みで子は
+ * 未実行。両者の論理配置は同一なので、未実体化の予約もそのまま引き継ぐ。 */
+static void publish_clone(struct address_space *parent, struct address_space *child,
+                          struct vm_table *src, struct vm_table *dest, unsigned level)
 {
-    for (unsigned i = 0; i < vm_slots(level); ++i) {
-        struct vm_entry *e = vm_at(table, i);
-        if (e->value & BRANCH)
-            mark_cow(e->child, level - 1);
-        else if (e->page && e->map->private && !e->page->writers)
-            e->value |= COW;
+    if (!level)
+        page_copy(dest->mapped, src->mapped, sizeof dest->mapped);
+    unsigned slots = vm_slots(level);
+    for (unsigned i = 0; i < slots; ++i) {
+        struct vm_entry *from = vm_at(src, i);
+        if (from->value & BRANCH) {
+            publish_clone(parent, child, from->child, vm_at(dest, i)->child, level - 1);
+        } else if (from->page) {
+            /* 書込み固定中のページは子に独立した実体を確保済み。 */
+            if (from->map->private && !from->page->writers && !(from->value & COW)) {
+                from->value |= COW;
+                vm_at(dest, i)->value |= COW;
+                vm_publish(parent, src, i);
+            }
+        } else {
+            continue;
+        }
+        vm_publish(child, dest, i);
     }
 }
 
@@ -82,18 +105,18 @@ int space_clone(struct address_space *parent, struct address_space *child)
         for (unsigned i = 0; i < 256; ++i)
             vm_clear_entry(child, vm_at(child->root, i));
     } else {
-        /* 子の全予約が成功するまで親の保護を変更しない。 */
-        mark_cow(parent->root, 3);
-        mark_cow(child->root, 3);
-        vm_finish_edit(child);
+        publish_clone(parent, child, parent->root, child->root, 3);
     }
-    vm_finish_edit(parent);
+    /* 子の割当て失敗時も、退避で外した親の最上位だけを復元する。 */
+    if (space_resume(parent))
+        __builtin_trap();
     return error;
 }
 
-static int fault_page(struct address_space *s, struct vm_entry *e, unsigned access,
-                      uint64_t *request)
+static int fault_page(struct address_space *s, struct vm_table *table, unsigned index,
+                      unsigned access, uint64_t *request)
 {
+    struct vm_entry *e = vm_at(table, index);
     if (e->map->mmio) {
         /* pageはNULLのままにし、user copy・pin・COWで装置を読み書きさせない。 */
         e->value |= MMIO_LEAF;
@@ -134,18 +157,26 @@ static int fault_page(struct address_space *s, struct vm_entry *e, unsigned acce
         e->page = copy;
         e->value = (e->value & ~(uint64_t)COW) | DETACHED | WRITABLE;
     } else if (record) {
-        if (!e->page) {
+        bool added = !e->page;
+        if (added) {
             int error = page_ref(record->page);
             if (error)
                 return error;
             e->page = record->page;
         }
         if (write) {
+            int error = vm_allow_write(s, table, index);
+            if (error) {
+                if (added) {
+                    page_drop(s->pool->ram, e->page);
+                    e->page = NULL;
+                }
+                return error;
+            }
             /* 書込み可能な変換を渡す前に、同じ実体を読む全Pagerに記録する。 */
             record->dirty = true;
             for (struct memory_record *r = record->page->shares; r; r = r->next_share)
                 r->dirty = true;
-            e->value |= WRITABLE;
         }
     }
     return OK;
@@ -158,7 +189,7 @@ static int fault_path(struct address_space *s, struct vm_table *table, unsigned 
     struct vm_entry *e = vm_at(table, i);
     int error;
     if (!level) {
-        error = fault_page(s, e, access, request);
+        error = fault_page(s, table, i, access, request);
     } else {
         bool expanded = !(e->value & BRANCH);
         if (expanded) {
@@ -178,7 +209,7 @@ static int fault_path(struct address_space *s, struct vm_table *table, unsigned 
 int space_fault(struct address_space *s, uint64_t va, unsigned access, uint64_t *request)
 {
     *request = 0;
-    if (va < PAGE_SIZE || va >= USER_END || !access || (access & ~ACCESS_BITS))
+    if (va >= USER_END || !access || (access & ~ACCESS_BITS))
         return INVALID;
     uint64_t span;
     struct vm_entry *e = vm_lookup(s, va, &span);
@@ -208,7 +239,7 @@ int space_pin(struct address_space *s, uint64_t va, bool write, struct page_pin 
 {
     if (s->frozen || pin->identity)
         return BUSY;
-    if (va < PAGE_SIZE || va >= USER_END)
+    if (va >= USER_END)
         return INVALID;
     uint64_t span;
     struct vm_entry *e = vm_lookup(s, va, &span);
@@ -230,7 +261,10 @@ bool space_local(const struct address_space *s, uint64_t va, uint64_t bytes, boo
     for (uint64_t at = page_base(va); at < va + bytes; at += PAGE_SIZE) {
         uint64_t span;
         const struct vm_entry *e = vm_lookup(s, at, &span);
-        if (!e->page || !e->map || e->map->memory || e->page->refs != 1 ||
+        /* 私有写像でも共有元を参照する間は編集側へ戻す。書込みで切り離した
+         * 後は匿名ページと同様、複製先との共有がないことも確認する。 */
+        if (!e->page || !e->map || (e->map->memory && !(e->value & DETACHED)) ||
+            e->page->refs != 1 ||
             (write && (!(e->value & WRITABLE) || (e->value & COW))))
             return false;
     }

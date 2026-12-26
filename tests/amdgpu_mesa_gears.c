@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* A bounded Linux DRM/GBM/EGL/GLES2 animation for an exclusive KMS session. */
+/* A Linux DRM/GBM/EGL/GLES2 animation for an exclusive KMS session. */
 #define _GNU_SOURCE
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -23,20 +23,20 @@
 #define MESA_GEARS_DRM_DRIVER "amdgpu"
 #endif
 
-enum { MAX_SCANOUT_BUFFERS = 8, DEFAULT_SECONDS = 60, MAX_SECONDS = 90,
-       GEAR_COUNT = 3, VERTICES_PER_SEGMENT = 24 };
+enum { MAX_SCANOUT_BUFFERS = 8, DEFAULT_SECONDS = 60, MAX_SECONDS = 90 };
+enum { GEAR_COUNT = 3, VERTICES_PER_SEGMENT = 24 };
 
 struct gear_vertex {
-    GLfloat position[3];
-    GLfloat normal[3];
+    float position[3];
+    float normal[3];
 };
 
 struct gear_mesh {
     struct gear_vertex *vertices;
-    GLsizei count;
-    GLfloat center[2];
-    GLfloat color[3];
-    GLfloat speed;
+    int count;
+    float center[2];
+    float color[3];
+    float speed;
 };
 
 struct scanout_buffer {
@@ -159,6 +159,17 @@ static int pipeline(struct gears *g)
             g->mode = connector->modes[0];
             found = 1;
         }
+        if (!strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu")) {
+            for (int i = 0; i < resources->count_crtcs && i < 32; ++i) {
+                if (!(crtc_mask & (1u << i))) continue;
+                g->crtc = resources->crtcs[i];
+                g->connector = connector->connector_id;
+                break;
+            }
+            drmModeFreeConnector(connector);
+            drmModeFreeResources(resources);
+            return g->crtc ? 0 : fail("connected-crtc");
+        }
         planes = drmModeGetPlaneResources(g->fd);
         if (!planes) found = 0;
         for (uint32_t p = 0; found && p < planes->count_planes && !g->plane; ++p) {
@@ -260,10 +271,10 @@ static float tooth_radius(unsigned step, float radius)
     /* Eight samples per tooth leave distinct root, flank and crown faces. */
     switch (step % 8) {
     case 2:
-    case 5: return radius * 1.055f;
+    case 5: return radius;
     case 3:
-    case 4: return radius * 1.12f;
-    default: return radius;
+    case 4: return radius + 0.05f;
+    default: return radius - 0.06f;
     }
 }
 
@@ -277,7 +288,7 @@ static int gear_mesh(struct gear_mesh *mesh, unsigned teeth, float radius,
     const float tau = 6.2831853071795864769f;
     mesh->vertices = calloc(segments * VERTICES_PER_SEGMENT,
                             sizeof(*mesh->vertices));
-    if (!mesh->vertices) return fail("gear-mesh-allocation");
+    if (!mesh->vertices) return -1;
     mesh->center[0] = x;
     mesh->center[1] = y;
     mesh->color[0] = red;
@@ -286,8 +297,9 @@ static int gear_mesh(struct gear_mesh *mesh, unsigned teeth, float radius,
     mesh->speed = speed;
     struct gear_vertex *next = mesh->vertices;
     for (unsigned step = 0; step < segments; ++step) {
-        float angle0 = tau * (float)step / (float)segments;
-        float angle1 = tau * (float)(step + 1) / (float)segments;
+        /* Center the first tooth on the positive X axis. */
+        float angle0 = tau * ((float)step - 3.5f) / (float)segments;
+        float angle1 = angle0 + tau / (float)segments;
         float c0 = cosf(angle0), s0 = sinf(angle0);
         float c1 = cosf(angle1), s1 = sinf(angle1);
         float outer0 = tooth_radius(step, radius);
@@ -310,19 +322,19 @@ static int gear_mesh(struct gear_mesh *mesh, unsigned teeth, float radius,
         quad(&next, i0b, i0f, i1f, i1b,
              -(c0+c1)*0.5f, -(s0+s1)*0.5f, 0);
     }
-    mesh->count = (GLsizei)(next - mesh->vertices);
+    mesh->count = (int)(next - mesh->vertices);
     return 0;
 }
 
-static int meshes(struct gears *g)
+static int gear_meshes(struct gear_mesh meshes[GEAR_COUNT])
 {
     /* Mirror the recognizable large red / two small green-blue layout and
      * inverse rotation ratio without depending on GLX or X11. */
-    if (gear_mesh(&g->meshes[0], 20, 0.95f, -0.75f, -0.50f,
+    if (gear_mesh(&meshes[0], 20, 1.00f, -0.46f, -0.48f,
                   0.86f, 0.12f, 0.09f, 1.0f) ||
-        gear_mesh(&g->meshes[1], 10, 0.50f, 0.70f, -0.50f,
+        gear_mesh(&meshes[1], 10, 0.50f, 1.04f, -0.48f,
                   0.13f, 0.72f, 0.20f, -2.0f) ||
-        gear_mesh(&g->meshes[2], 10, 0.50f, -0.75f, 0.95f,
+        gear_mesh(&meshes[2], 10, 0.50f, -0.46f, 1.02f,
                   0.16f, 0.35f, 0.95f, -2.0f)) return -1;
     return 0;
 }
@@ -346,7 +358,7 @@ static int program(struct gears *g)
         "  n=vec3(n.x,0.82*n.y-0.57*n.z,0.57*n.y+0.82*n.z);\n"
         "  lit_normal=n;\n"
         "  float depth=5.0-p.z;\n"
-        "  gl_Position=vec4(2.5*p.x/aspect,2.5*p.y,\n"
+        "  gl_Position=vec4(2.68*p.x/aspect,2.68*p.y,\n"
         "                   1.222222*depth-2.222222,depth);\n"
         "}\n";
     static const char fragment_source[] =
@@ -354,10 +366,10 @@ static int program(struct gears *g)
         "uniform vec3 color; varying vec3 lit_normal;\n"
         "void main() {\n"
         "  vec3 n=normalize(lit_normal);\n"
-        "  vec3 light=normalize(vec3(-0.45,0.72,0.75));\n"
+        "  vec3 light=normalize(vec3(0.24,0.22,1.0));\n"
         "  float diffuse=max(dot(n,light),0.0);\n"
         "  float spec=pow(max(dot(n,normalize(light+vec3(0,0,1))),0.0),24.0);\n"
-        "  gl_FragColor=vec4(color*(0.30+0.70*diffuse)+0.22*spec,1.0);\n"
+        "  gl_FragColor=vec4(color*(0.25+0.95*diffuse)+0.22*spec,1.0);\n"
         "}\n";
     GLuint vs = shader(GL_VERTEX_SHADER, vertex_source);
     GLuint fs = shader(GL_FRAGMENT_SHADER, fragment_source);
@@ -429,15 +441,23 @@ static int graphics(struct gears *g)
     fflush(stdout);
     /* Match the actual DRM driver and renderer. A loader retry in software
      * must never turn this physical-GPU verification into a false success. */
-    const bool intel = strcmp(MESA_GEARS_DRM_DRIVER, "i915") == 0;
-    if (!renderer || (intel ? !strcasestr(renderer, "intel") :
-                     (!strcasestr(renderer, "radeon") &&
-                      !strcasestr(renderer, "amdgpu"))) ||
-        strcasestr(renderer, "llvmpipe") || strcasestr(renderer, "softpipe") ||
-        strcasestr(renderer, "virgl") || strcasestr(renderer, "swrast") ||
-        strcasestr(renderer, "d3d12") || strcasestr(renderer, "zink"))
+    const bool virgl = !strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu");
+    if (!renderer || strcasestr(renderer, "llvmpipe") ||
+        strcasestr(renderer, "softpipe") || strcasestr(renderer, "swrast") ||
+        strcasestr(renderer, "zink") || strcasestr(renderer, "basic render driver"))
         return fail("hardware-renderer");
-    if (program(g) || meshes(g)) return -1;
+    if (virgl) {
+        if (strncasecmp(renderer, "virgl (D3D12 (", strlen("virgl (D3D12 (")))
+            return fail("virgl-d3d12-renderer");
+    } else {
+        bool intel = !strcmp(MESA_GEARS_DRM_DRIVER, "i915");
+        if (strcasestr(renderer, "virgl") || strcasestr(renderer, "d3d12") ||
+            (intel ? !strcasestr(renderer, "intel") :
+             (!strcasestr(renderer, "radeon") && !strcasestr(renderer, "amdgpu"))))
+            return fail("hardware-renderer");
+    }
+    if (program(g)) return -1;
+    if (gear_meshes(g->meshes)) return fail("gear-mesh-allocation");
     printf("MESA_GEARS_SCENE gears=3 geometry=extruded teeth=20,10,10 view=oblique depth=16\n");
     fflush(stdout);
     return 0;
@@ -520,7 +540,9 @@ static int framebuffer(struct gears *g, struct gbm_bo *bo, uint32_t *fb)
         return fail("gbm-plane-layout");
     }
     int result;
-    if (modifier == DRM_FORMAT_MOD_INVALID)
+    if (modifier == DRM_FORMAT_MOD_INVALID ||
+        (modifier == DRM_FORMAT_MOD_LINEAR &&
+         !strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu")))
         result = drmModeAddFB2(g->fd, gbm_bo_get_width(bo),
             gbm_bo_get_height(bo), DRM_FORMAT_XRGB8888, handles,
             pitches, offsets, fb, 0);
@@ -547,6 +569,18 @@ static int atomic_add(drmModeAtomicReqPtr request, uint32_t object,
 
 static int present(struct gears *g, uint32_t fb, int initial)
 {
+    if (!strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu")) {
+        int rc;
+        /* A pending flip owns the previous scanout until vblank. Keep both
+         * BOs locked while waiting for the next submission slot. */
+        for (int attempt = 0; ; ++attempt) {
+            rc = initial ? drmModeSetCrtc(g->fd, g->crtc, fb, 0, 0, &g->connector, 1, &g->mode)
+                         : drmModePageFlip(g->fd, g->crtc, fb, 0, NULL);
+            if (!rc || errno != EBUSY || attempt == 1000) break;
+            nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+        }
+        return rc ? fail("kms-present") : 0;
+    }
     drmModeAtomicReqPtr request = drmModeAtomicAlloc();
     if (!request) return fail("atomic-allocate");
     int ok = 0;
@@ -595,8 +629,9 @@ static int draw(struct gears *g, float seconds, int initial)
     glEnableVertexAttribArray(1);
     for (unsigned i = 0; i < GEAR_COUNT; ++i) {
         const struct gear_mesh *mesh = &g->meshes[i];
+        /* The right gear starts half a tooth out of phase. */
         glUniform1f(g->angle_uniform, seconds * mesh->speed +
-                    (i == 2 ? 0.26f : 0.0f));
+                    (i == 1 ? 0.31415927f : 0.0f));
         glUniform2fv(g->center_uniform, 1, mesh->center);
         glUniform3fv(g->color_uniform, 1, mesh->color);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE,
@@ -657,21 +692,25 @@ static void cleanup(struct gears *g)
 int main(int argc, char **argv)
 {
     unsigned seconds = DEFAULT_SECONDS;
-    if (argc == 3 && strcmp(argv[1], "--seconds") == 0) {
+    if (!strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu"))
+        setenv("MESA_SHADER_CACHE_DISABLE", "true", 0);
+    bool loop = argc == 2 && !strcmp(argv[1], "--loop");
+    if (loop) seconds = 0;
+    else if (argc == 3 && strcmp(argv[1], "--seconds") == 0) {
         char *end = NULL;
         unsigned long parsed = strtoul(argv[2], &end, 10);
         if (!end || *end || parsed < 1 || parsed > MAX_SECONDS) {
-            fputs("usage: mesa-gears [--seconds 1..90]\n", stderr);
+            fputs("usage: mesa-gears [--seconds 1..90 | --loop]\n", stderr);
             return 2;
         }
         seconds = (unsigned)parsed;
     } else if (argc != 1) {
-        fputs("usage: mesa-gears [--seconds 1..90]\n", stderr);
+        fputs("usage: mesa-gears [--seconds 1..90 | --loop]\n", stderr);
         return 2;
     }
     struct gears g = {.fd = -1, .display = EGL_NO_DISPLAY,
         .context = EGL_NO_CONTEXT, .surface = EGL_NO_SURFACE};
-    printf("MESA_GEARS_BEGIN seconds=%u node=/dev/dri/card0 api=GBM/EGL/GLES2/KMS-atomic\n",
+    printf("MESA_GEARS_BEGIN seconds=%u node=/dev/dri/card0 api=GBM/EGL/GLES2/KMS\n",
            seconds);
     fflush(stdout);
     int result = 1;
@@ -687,7 +726,9 @@ int main(int argc, char **argv)
         goto done;
     }
     drmFreeVersion(version);
-    if (drmSetClientCap(g.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) ||
+    if (!strcmp(MESA_GEARS_DRM_DRIVER, "virtio_gpu")) {
+        if (drmSetMaster(g.fd)) { (void)fail("set-master"); goto done; }
+    } else if (drmSetClientCap(g.fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) ||
         drmSetClientCap(g.fd, DRM_CLIENT_CAP_ATOMIC, 1)) {
         (void)fail("atomic-client-cap");
         goto done;
@@ -701,7 +742,7 @@ int main(int argc, char **argv)
     unsigned frames = 1;
     uint64_t last_report = start;
     unsigned last_report_frames = 0;
-    while (monotonic_ns() - start < (uint64_t)seconds * 1000000000ull) {
+    while (loop || monotonic_ns() - start < (uint64_t)seconds * 1000000000ull) {
         uint64_t now = monotonic_ns();
         if (draw(&g, (float)(now - start) / 1000000000.0f, 0)) goto done;
         ++frames;

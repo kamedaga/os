@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount the PachaOS EFI system partition
+Requires=pacha-esp-check.service
+After=pacha-esp-check.service
+
+[Mount]
+What=pacha-esp
+Where=/boot/efi
+Type=vfat
+Options=umask=0077,nosuid,nodev

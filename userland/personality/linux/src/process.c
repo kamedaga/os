@@ -1,5 +1,7 @@
 #define _GNU_SOURCE
+#include "seccomp.h"
 #include "descriptors.h"
+#include "../../../filed/include/filed/wire.h"
 #include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
@@ -9,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <sys/times.h>
 #include <unistd.h>
 #include <pacha/channel.h>
 
@@ -37,6 +40,29 @@ static int call_supervisor(struct pacha_message *msg, struct lprs_response *out)
     return reply.result;
 }
 
+int set_session_hostname(const char *name, size_t length)
+{
+    if (length > 64) return -EINVAL;
+    if (!guest_accessible(name, length, PACHA_VM_READ)) return -EFAULT;
+    struct pacha_alloc alloc = {{-1, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER}, 4096};
+    int fd = pacha_sys_memory_create(alloc);
+    if (fd < 0) return -ENOMEM;
+    char *page = (void *)file_map_window(fd, 4096);
+    if (!page) {
+        pacha_sys_fd_close(fd);
+        return -ENOMEM;
+    }
+    if (length) memcpy(page, name, length);
+    file_unmap_window(page, 4096);
+    struct lprs_request req = {LPRS_SETHOSTNAME, 0, length};
+    struct pacha_message msg;
+    ipc_message(&msg, &req, sizeof req);
+    ipc_attach(&msg, fd, PACHA_R_READ | PACHA_R_WRITE);
+    int rc = call_supervisor(&msg, NULL);
+    pacha_sys_fd_close(fd);
+    return rc;
+}
+
 int job_query(int op, int target, int value, struct lprs_response *reply)
 {
     struct lprs_request req = {op, target, value};
@@ -63,11 +89,31 @@ int consume_signal(uint64_t mask, int *sender)
     return sig;
 }
 
+static int child_files;
+
+static int prepare_child_files(void)
+{
+    struct lprs_request request = {.op = LPRS_FORK_FILES};
+    struct pacha_message msg;
+    ipc_message(&msg, &request, sizeof request);
+    struct ipc_inbox box = IPC_INBOX_INIT;
+    struct lprs_response reply = {.result = -EIO};
+    struct pacha_receive limit = {sizeof reply, 1, PACHA_FOREVER};
+    child_files = -1;
+    if (!ipc_call(job_port(), &msg, limit, &box) && box.delivery.message.size == sizeof reply) {
+        memcpy(&reply, box.delivery.message.data, sizeof reply);
+        if (!reply.result && box.delivery.message.count) child_files = ipc_detach(&box, 0);
+    }
+    ipc_release(&box);
+    return reply.result;
+}
+
 static int *child_set_tid;
 static int *child_clear_tid;
 
 static _Noreturn void child_start(int assigned)
 {
+    if (__pacha_files_child()) _Exit(127);
     worker_port = -1;
     unlock_all();
     pid = assigned;
@@ -84,6 +130,7 @@ static _Noreturn void child_start(int assigned)
         thread_call(&set);
     }
     files_split(1);
+    credentials_fork_port(child_files);
     enter_linux(child_context);
 }
 
@@ -126,9 +173,13 @@ static int register_child(int task, int pidfd)
 
 static int start_child(int task, int *pidfd)
 {
-    struct pacha_system_info info;
-    if (pacha_sys_system_info(&info) || !info.cpus || info.cpus > 64 * PACHA_BATCH) {
-        return -EAGAIN;
+    static uint32_t cached_cpus;
+    if (!cached_cpus) {
+        struct pacha_system_info info;
+        if (pacha_sys_system_info(&info) || !info.cpus || info.cpus > 64 * PACHA_BATCH) {
+            return -EAGAIN;
+        }
+        cached_cpus = info.cpus;
     }
     uint64_t cpus[PACHA_BATCH];
     memset(cpus, 255, sizeof cpus);
@@ -136,7 +187,7 @@ static int start_child(int task, int *pidfd)
         .create = {PACHA_NO_FD, 0, PACHA_R_START | PACHA_R_CONTEXT},
         .entry = (uintptr_t)child_start,
         .stack = (uintptr_t)child_stack + sizeof child_stack - 8,
-        .affinity = {(uintptr_t)cpus, (info.cpus + 63) / 64}};
+        .affinity = {(uintptr_t)cpus, (cached_cpus + 63) / 64}};
     int fd = pacha_sys_thread_create(task, thread);
     if (fd < 0) {
         return -EAGAIN;
@@ -178,20 +229,23 @@ static long fork_with_tid(registers *r, int *set, int *clear, int *pidfd)
     child_set_tid = set;
     child_clear_tid = clear;
 
-    int rc = files_prepare();
-    if (rc) {
-        return rc;
-    }
+    int rc = prepare_child_files();
+    if (rc) return rc;
+    rc = files_prepare(child_files);
+    if (rc) goto cancel;
     if (ipc_pair(4, LPRS_CLIENT, LPRS_PORT_RIGHTS | PACHA_R_TRANSFER, &child_port)) {
         files_split(0);
-        return -EMFILE;
+        rc = -EMFILE;
+        goto cancel;
     }
     child_context = *r;
     child_context.rax = 0;
     struct pacha_create create = {PACHA_NO_FD, 0,
                                   PACHA_R_SPAWN | PACHA_R_INSPECT | PACHA_R_TRANSFER |
                                       PACHA_R_WAIT | PACHA_R_CONTROL | PACHA_R_SIGNAL};
+    __pacha_files_before_clone();
     struct capsule_task task = {pacha_sys_task_clone(PACHA_LIBC_SELF, create)};
+    __pacha_files_after_clone();
     files_split(0);
     pacha_sys_fd_close(child_port.first);
     int child = task.task < 0 ? -EAGAIN : start_child(task.task, pidfd);
@@ -202,17 +256,20 @@ static long fork_with_tid(registers *r, int *set, int *clear, int *pidfd)
         }
         capsule_task_close(&task);
     }
-    return child;
+    if (child > 0) {
+        if (child_files >= 0) pacha_sys_fd_close(child_files);
+        return child;
+    }
+    rc = child;
+cancel:
+    if (child_files >= 0) pacha_sys_fd_close(child_files);
+    job_call(LPRS_FORK_FILES, 1, 0);
+    return rc;
 }
 
 static long fork_task(registers *r)
 {
     return fork_with_tid(r, NULL, NULL, NULL);
-}
-
-int job_notices(void)
-{
-    return supervisor;
 }
 
 int job_port(void)
@@ -233,13 +290,13 @@ int register_thread(int *port)
 
     struct pacha_pair pair;
     int error =
-        ipc_pair(1, PACHA_R_CALL | PACHA_R_DUP, LPRS_PORT_RIGHTS | PACHA_R_TRANSFER, &pair);
+        ipc_pair(1, LPRS_CLIENT | PACHA_R_DUP, LPRS_PORT_RIGHTS | PACHA_R_TRANSFER, &pair);
     if (error) {
         return -EAGAIN;
     }
 
     /* 別の Thread が fork しても、親の操作端は子に渡さない。 */
-    struct pacha_dup options = {0, PACHA_NO_INHERIT, PACHA_R_CALL};
+    struct pacha_dup options = {0, PACHA_NO_INHERIT, LPRS_CLIENT};
     int local = pacha_sys_fd_dup(pair.first, options);
     pacha_sys_fd_close(pair.first);
     if (local < 0) {
@@ -276,7 +333,7 @@ int job_wait(uint64_t notices, uint64_t deadline)
     if (deadline) {
         runtime_unlock();
     }
-    int rc = ipc_take(supervisor, notices, deadline, &bits);
+    int rc = ipc_take(job_port(), notices, deadline, &bits);
     if (deadline) {
         runtime_lock();
     }
@@ -289,9 +346,13 @@ int job_wait(uint64_t notices, uint64_t deadline)
 void job_clear(void)
 {
     job_wait(UINT64_MAX, 0);
+    monitor_cgroups();
 }
 int job_interrupted(void)
 {
+    if (lpr_interrupts_clear()) {
+        return 0;
+    }
     return job_call(LPRS_CHECK, 0, 0);
 }
 
@@ -300,7 +361,7 @@ static struct timeval cpu_time(uint64_t ns)
     return (struct timeval){ns / 1000000000, (ns % 1000000000) / 1000};
 }
 
-static int open_pidfd(int target, unsigned flags)
+int open_pidfd(int target, unsigned flags)
 {
     if (target <= 0 || flags & ~O_NONBLOCK) {
         return -EINVAL;
@@ -545,6 +606,7 @@ long clone_process(registers *r, uint64_t flags, uint64_t signal, uint64_t stack
 {
     const unsigned supported = CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID |
                                CLONE_SETTLS | CLONE_PIDFD | CLONE_VM | CLONE_VFORK;
+    if (requests_namespace(flags)) return -EPERM;
     if (signal != SIGCHLD || (flags & ~supported)) {
         return -ENOSYS;
     }
@@ -611,6 +673,22 @@ long process_call(registers *r)
         }
         return job_call(LPRS_KILL, s->token, b);
     }
+    case SYS_times: {
+        /* x86_64 の USER_HZ は /proc/stat と同じ 100。 */
+        const uint64_t tick_ns = 10000000;
+        if (a) {
+            if (!guest_accessible((void *)a, sizeof(struct tms), PACHA_VM_WRITE)) return -EFAULT;
+            struct pacha_task_info info;
+            if (pacha_sys_task_inspect(PACHA_LIBC_SELF, &info)) return -EIO;
+            *(struct tms *)a = (struct tms){
+                .tms_utime = info.user_ns / tick_ns,
+                .tms_stime = info.kernel_ns / tick_ns,
+                .tms_cutime = child_user / tick_ns,
+                .tms_cstime = child_kernel / tick_ns,
+            };
+        }
+        return monotonic_ns() / tick_ns;
+    }
     case SYS_getrusage:
         return usage(a, (void *)b);
     case SYS_getpid:
@@ -634,7 +712,22 @@ long process_call(registers *r)
         return job_call(LPRS_GETSID, a, 0);
     case SYS_setsid:
         return job_call(LPRS_SETSID, 0, 0);
+    case SYS_seccomp:
+        return seccomp_call(a, b, (void *)c);
     case SYS_prctl:
+        if (a == PR_SET_NAME || a == PR_GET_NAME)
+            return thread_name((char *)b, a == PR_SET_NAME);
+        if (a == PR_SET_SECCOMP) return seccomp_prctl(b, (void *)c);
+        if (a == PR_GET_SECCOMP) return seccomp_mode();
+        if (a == PR_SET_PDEATHSIG)
+            return (unsigned long)b > 64 ? -EINVAL : job_call(LPRS_SET_PDEATHSIG, b, 0);
+        if (a == PR_GET_PDEATHSIG) {
+            if (!guest_accessible((void *)b, sizeof(int), PACHA_VM_WRITE)) return -EFAULT;
+            int sig = job_call(LPRS_GET_PDEATHSIG, 0, 0);
+            if (sig < 0) return sig;
+            *(int *)b = sig;
+            return 0;
+        }
         if (a == PR_SET_CHILD_SUBREAPER) {
             return job_call(LPRS_SUBREAPER, b, 0);
         }

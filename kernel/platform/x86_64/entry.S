@@ -167,6 +167,34 @@ syscall_entry:
     call user_syscall
     ud2
 
+.macro restore_general
+    mov 40(%rdi), %rax
+    mov 48(%rdi), %rbx
+    mov 64(%rdi), %rdx
+    mov 80(%rdi), %rsi
+    mov 88(%rdi), %rbp
+    mov 96(%rdi), %r8
+    mov 104(%rdi), %r9
+    mov 112(%rdi), %r10
+    mov 128(%rdi), %r12
+    mov 136(%rdi), %r13
+    mov 144(%rdi), %r14
+    mov 152(%rdi), %r15
+.endm
+
+.global syscall_return
+syscall_return:
+    /* 同一 syscall の直帰専用。RCX と R11 には valid_context が検査した
+     * 下半分の RIP と RFLAGS を使う。SYSRET の #GP を避けるため、
+     * 未検査の汎用レジスタから復帰先を復元してはならない。 */
+    mov 0(%rdi), %rcx
+    mov 16(%rdi), %r11
+    restore_general
+    mov 8(%rdi), %rsp
+    mov 72(%rdi), %rdi
+    swapgs
+    sysretq
+
 .global user_return
 user_return:
     /* 初回と再開で同じIRETフレームを使う。特権レベルと選択子は固定。
@@ -176,20 +204,9 @@ user_return:
     pushq 16(%rdi)
     pushq $0x23
     pushq 0(%rdi)
-    mov 40(%rdi), %rax
-    mov 48(%rdi), %rbx
     mov 56(%rdi), %rcx
-    mov 64(%rdi), %rdx
-    mov 80(%rdi), %rsi
-    mov 88(%rdi), %rbp
-    mov 96(%rdi), %r8
-    mov 104(%rdi), %r9
-    mov 112(%rdi), %r10
     mov 120(%rdi), %r11
-    mov 128(%rdi), %r12
-    mov 136(%rdi), %r13
-    mov 144(%rdi), %r14
-    mov 152(%rdi), %r15
+    restore_general
     mov 72(%rdi), %rdi
     swapgs
     iretq

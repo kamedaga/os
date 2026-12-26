@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "seccomp.h"
 #include <fcntl.h>
 #include "virtual.h"
 #include "../../../filed/include/filed/wire.h"
@@ -10,9 +11,7 @@ static size_t page_bytes(size_t length)
     return (length + 4095) & ~(size_t)4095;
 }
 
-/* 渡した領域に対する書き込みは送信前に終える。 */
-static int send_input(int op, int target, const void *data, size_t length,
-                      struct ipc_inbox *box, struct pacha_receive limit)
+static int allocate_input(size_t length, void **window)
 {
     if (reserve_handles(3)) {
         return -EMFILE;
@@ -29,15 +28,18 @@ static int send_input(int op, int target, const void *data, size_t length,
         return -ENOMEM;
     }
 
-    void *window = file_map_window(fd, bytes);
-    if (!window) {
+    *window = file_map_window(fd, bytes);
+    if (!*window) {
         pacha_sys_fd_close(fd);
         return -ENOMEM;
     }
 
-    memcpy(window, data, length);
-    file_unmap_window(window, bytes);
+    return fd;
+}
 
+/* 書込み窓を外した後、監督側には読取り権だけを渡す。FD はここで消費する。 */
+static int send_input(int op, int target, int fd, struct ipc_inbox *box, struct pacha_receive limit)
+{
     struct lprs_request request = {.op = op, .target = target};
     struct pacha_message msg;
     ipc_message(&msg, &request, sizeof request);
@@ -52,30 +54,51 @@ static int send_input(int op, int target, const void *data, size_t length,
 int __pacha_files_offer(int, struct file_ticket *);
 
 int exec_image(const char *path, int dir, unsigned flags, int interpreter,
-               struct lprs_load_result *image, const void **view)
+               struct lprs_load_result *image, const void **view, int *file_fd, int *rx_fd,
+               int *ld_file_fd, int *ld_rx_fd)
 {
+    if (file_fd) *file_fd = -1;
+    if (rx_fd) *rx_fd = -1;
+    if (ld_file_fd) *ld_file_fd = -1;
+    if (ld_rx_fd) *ld_rx_fd = -1;
     size_t length = strnlen(path, FILE_PATH_MAX);
     if (length == FILE_PATH_MAX) {
         return -ENAMETOOLONG;
     }
 
     struct ipc_inbox box = IPC_INBOX_INIT;
-    struct pacha_receive limit = {sizeof *image, 1, PACHA_FOREVER};
+    struct pacha_receive limit = {sizeof *image, 4, PACHA_FOREVER};
 
-    struct lprs_image_path input = {.flags = flags};
-    memcpy(input.name, path, length + 1);
-    if (*path != '/' && dir != AT_FDCWD) {
-        int native = native_file(dir);
-        if (native < 3) {
-            return -EBADF;
+    int error;
+    if (*path == '/' && length + 1 <= sizeof(((struct lprs_path *)0)->path)) {
+        struct lprs_path inline_req = {
+            .request = {.op = LPRS_LOAD_IMAGE, .target = interpreter, .value = (int32_t)flags},
+        };
+        memcpy(inline_req.path, path, length + 1);
+        struct pacha_message msg;
+        ipc_message(&msg, &inline_req, sizeof inline_req);
+        error = ipc_call(job_port(), &msg, limit, &box) ? -EIO : 0;
+    } else {
+        struct lprs_image_path input = {.flags = flags};
+        memcpy(input.name, path, length + 1);
+        if (*path != '/' && dir != AT_FDCWD) {
+            int native = native_file(dir);
+            if (native < 3) {
+                return -EBADF;
+            }
+            error = __pacha_files_offer(native, &input.directory);
+            if (error) {
+                return error;
+            }
         }
-        int error = __pacha_files_offer(native, &input.directory);
-        if (error) {
-            return error;
-        }
+
+        void *window;
+        int fd = allocate_input(sizeof input, &window);
+        if (fd < 0) return fd;
+        memcpy(window, &input, sizeof input);
+        file_unmap_window(window, page_bytes(sizeof input));
+        error = send_input(LPRS_LOAD_IMAGE, interpreter, fd, &box, limit);
     }
-
-    int error = send_input(LPRS_LOAD_IMAGE, interpreter, &input, sizeof input, &box, limit);
     const struct pacha_message *reply = &box.delivery.message;
 
     if (!error && reply->size != sizeof *image) {
@@ -87,7 +110,8 @@ int exec_image(const char *path, int dir, unsigned flags, int interpreter,
         error = image->result;
     }
 
-    if (!error && (reply->count != 1 || reply->rights[0] != PACHA_R_READ)) {
+    if (!error && ((reply->count != 1 && reply->count != 2 && reply->count != 4) ||
+                   reply->rights[0] != PACHA_R_READ)) {
         error = -EPROTO;
     }
 
@@ -95,6 +119,18 @@ int exec_image(const char *path, int dir, unsigned flags, int interpreter,
         *view = file_readonly_window(reply->fd[0], page_bytes(image->size));
         if (!*view) {
             error = -ENOMEM;
+        } else {
+            if (file_fd) *file_fd = ipc_detach(&box, 0);
+            if (rx_fd && (reply->count == 2 || reply->count == 4) &&
+                reply->rights[1] == (PACHA_R_READ | PACHA_R_MAP_EXEC)) {
+                *rx_fd = ipc_detach(&box, 1);
+            }
+            if (ld_file_fd && ld_rx_fd && reply->count == 4 &&
+                reply->rights[2] == PACHA_R_READ &&
+                reply->rights[3] == (PACHA_R_READ | PACHA_R_MAP_EXEC)) {
+                *ld_file_fd = ipc_detach(&box, 2);
+                *ld_rx_fd = ipc_detach(&box, 3);
+            }
         }
     }
 
@@ -131,10 +167,12 @@ static int append_strings(char *const list[], struct lprs_arguments *args, unsig
 
 int exec_replace(const char *path, char *const argv[], char *const env[])
 {
-    struct lprs_arguments *args = calloc(1, sizeof *args);
-    if (!args) {
-        return -ENOMEM;
-    }
+    /* ゼロ初期化済みの送信領域に直接詰め、文字列と継承 FD の間の
+     * 未使用ページには触れない。 */
+    void *window;
+    int fd = allocate_input(sizeof(struct lprs_arguments), &window);
+    if (fd < 0) return fd;
+    struct lprs_arguments *args = window;
 
     strcpy(args->path, path);
     strcpy(args->cwd, working_directory());
@@ -147,6 +185,7 @@ int exec_replace(const char *path, char *const argv[], char *const env[])
         error = append_strings(env, args, &args->envc, &used);
     }
 
+    if (!error) error = seccomp_pack(args, &used);
     if (!error) {
         error = pack_exec_files(args, used);
     }
@@ -155,11 +194,12 @@ int exec_replace(const char *path, char *const argv[], char *const env[])
     struct lprs_response response;
     struct pacha_receive limit = {sizeof response, 0, PACHA_FOREVER};
 
-    if (!error) {
-        error = send_input(LPRS_REPLACE_IMAGE, 0, args, sizeof *args, &box, limit);
+    file_unmap_window(window, page_bytes(sizeof *args));
+    if (error) {
+        pacha_sys_fd_close(fd);
+        return error;
     }
-
-    free(args);
+    error = send_input(LPRS_REPLACE_IMAGE, 0, fd, &box, limit);
 
     /* 成功した場合、旧 Task はこの呼出しから復帰しない。 */
     if (!error && box.delivery.message.size == sizeof response) {
@@ -203,8 +243,11 @@ int resume_exec(registers *context)
         cursor = nul + 1;
     }
 
+    if (args->seccomp_bytes > (size_t)(end - cursor)) return -EINVAL;
+    int error = seccomp_restore(cursor, args->seccomp_bytes);
+    if (error) return error;
     restore_limits(args);
-    int error = restore_exec_files(args);
+    error = restore_exec_files(args);
     if (error) {
         return error;
     }

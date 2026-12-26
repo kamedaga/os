@@ -74,11 +74,11 @@ tests/wp.sh
 | orders.c | 休眠、退避完了、FD置換、取消、IRQ、期限の180通り。登録途中の割込み、停止中の通知、再購読と古いタイマー |
 | channels.c | 端点の課金巻戻し、配送前後の取消、返信権失効、FDの一括公開、Pipe折返し、周期超過、requeueとPI、4スレッドの排他 |
 | channel_races.c | 返信と期限、登録と通知の同時実行を各300回。ThreadSanitizerでも確認 |
-| syscall.c | 99操作の不正長と主対象指定、権限縮小、監視中のFD再利用、別CPUからの重み変更、待機と終了、資源返却 |
+| syscall.c | 103操作の不正長と主対象指定、共有写像の寿命、権限縮小、監視中のFD再利用、別CPUからの重み変更、待機と終了、資源返却 |
 | parallel.c | 4並列で実行選択とCPU間移動を500回競合させ、同じFactoryから4 Taskで2,000回のFD生成・複製・通信・回収を実行。2組のTask間で返信と休眠を合計1,000回競合させ、待機完了と再投入が一度だけであることを検査 |
 | Zig・GCC | ホスト試験、ASan・UBSan、x86_64 freestandingライブラリのビルドが成功 |
 | device.c | 装置の排他取得と課金、派生FD、圧縮されたMMIOの展開、割込みの確認・飽和・再開、停止未確認時の隔離 |
-| Frama-C 33.0 WP | 対象56関数の683件を証明。契約は実装か宣言の直前に記載。詳細は生成先のwp/proof.log |
+| Frama-C 33.0 WP | 対象57関数の690件を証明。契約は実装か宣言の直前に記載。詳細は生成先のwp/proof.log |
 
 WPの対象は世代更新、予算の残量判定・加減算・確定、権限の部分集合、終了結果の読取り、
 待機の完了権、移動時の加算上限、CPU実行権の返却、次の割込期限に加え、Buddyのブロック長、Slabの返却位置、実ページの参照追加と固定、固定状態の判定、仮想範囲の上限、COW時の書込み禁止、書戻し後のDirty判定を含む。Phase 3ではIPCの容量判定、返信権の切離し、通知消費、Pipeの転送量、PI依存の各段の判定、ロック取得順を追加した。Phase 4ではユーザー番地範囲と操作番号の上位ビット検査を追加した。
@@ -139,6 +139,9 @@ Phase 7では実行候補、停止条件、量子満了による再選択と移�
   共有時は供給元と全共有先からの再変更を追跡し、外部参照がある間は通常のdetachを拒否する。
   貸出中は元側での再取得や破棄をBUSYにする。切断後の欠落ページはIOで失敗し、同じ範囲への再接続を許す。
   書戻しは全別名の書込みを止めてから固定済みの出力領域にコピーする。
+  [shared_aliases](pager.c) では同一ページの複数写像、子への複製、移動、解除、保護変更、
+  私有コピー、CPU 退避後の再試行、課金失敗時の登録の巻戻しを確認する。
+  [Python 起動計測](../../userland/personality/linux/tests/integration/cli_bench/python-rmap.md) に共有供給での全走査削減の結果を記録した。
 
 ### 検証の境界
 
@@ -202,8 +205,8 @@ thread.createは開始権を含める。CPU集合の長さは呼出元と同じ�
 
 ### 実装の接続状況
 
-14入口99操作すべての検査表がある。下表の件数はコアで処理する経路がある操作を数えた。
-コアの87操作とx86_64で処理する12操作を合わせ、99操作に処理経路がある。
+14入口103操作すべての検査表がある。下表の件数はコアで処理する経路がある操作を数えた。
+コアの89操作とx86_64で処理する14操作を合わせ、103操作に処理経路がある。
 全引数の組合せを実行した件数や、実機で成功した件数を意味しない。
 
 | 入口 | コア接続 | 実行環境に渡す処理・制約 |
@@ -213,11 +216,11 @@ thread.createは開始権を含める。CPU集合の長さは呼出元と同じ�
 | io | 4/4 | Pipe・Event・Timerを接続。直列出力は実行環境で処理 |
 | job | 3/3 | 階層作成、直下の状態照会、一括終了とEXITED通知 |
 | task | 5/8 | replaceの確定、signalの配送、barrierの同期はx86_64で処理 |
-| thread | 9/13 | tls、yield、signal、signal_stateはx86_64で処理。保存文脈の操作は新規または停止中のBlockedが対象 |
+| thread | 9/15 | enter、tls、yield、signal、signal_state、signal_deferはx86_64で処理。保存文脈の操作は新規または停止中のBlockedが対象 |
 | wait | 6/6 | onceは再走査、bindは通知元から準備完了列へ直接登録 |
 | ipc | 9/9 | 即値送信・返信も通常と同じ権限検査を通る |
 | futex | 6/6 | updateは比較交換。PIの番号は入口側のThread識別値と照合 |
-| memory | 9/9 | adviseは私有内容の再生成 |
+| memory | 11/11 | keyは保護キーの変更、adviseは私有内容の再生成、write_mappedは書込み可能な共有写像の有無の照会 |
 | pager | 8/8 | receiveの保留は要求生成後に再検査する |
 | device | 13/13 | 列挙、取得、照会、設定読取り・ポート操作、MMIO、DMAバッファ・pool・写像・切替、IRQの取得・配送・確認、停止 |
 | time | 4/5 | pageと実時計はx86_64で処理。タイマーの内部期限は単調時刻 |
@@ -236,7 +239,7 @@ system.log_readは試験専用の関数を接続し、短い出力で残りの�
   復帰しない終了時はsys_abortで固定を解除し、退避完了後にsys_collectで回収を進める。
 - Event の全量消費と 1 件消費、短いバッファでの残数保持を検査する。Pipe の未読データと対端切断、IPC 端点の切断を単発待機と永続購読の両方で確認する。
 - 永続購読で33件の分割取得、FD再利用、課金失敗、LT・ET・ONESHOT、排他通知、複数待機と取消を検査する。別スレッドからの通知とnextの競合も300回検査する。
-- 全99操作で長さ異常と主対象の有無の誤りを検査した。通常経路では実際のVMページを使い、
+- 全103操作で長さ異常と主対象の有無の誤りを検査した。通常経路では実際のVMページを使い、
   出力の2ページ目の固定失敗後も要求が残ること、返信後の受信期限切れで結果ビットが残ること、
   生成失敗後にFDと課金が戻ること、終了する待機者の参照が回収まで残ることを確認した。
 - Phase 4までのQEMUの試験対象はページテーブル操作。複数CPUからの同時システムコールはPhase 7で検査する。
@@ -349,6 +352,18 @@ IPC終了後に戻った低位の空きだけで全転送が完了する場合�
 - IOPL指定と範囲外RIPはcontext操作で拒否される。WPで有効な文脈のRIP・RSP・FS/GSの範囲、
   IOPL 0とIF有効を確認した。アセンブリとCPUの挙動はQEMU試験で確認した。
 
+### シグナルによる待機取消の制御
+
+- [Ring 3 試験](../../userland/boot_smoke/runtime.c) で、親が返信権を受け取ってから子を停止し、Task 宛てに信号を送った。既定では CALL が CANCELLED、IPC 保留時は返信データと信号値の両方を確認した。未定義ビットの指定は INVALID となり、直前の保留設定を維持した。TCG の max・qemu64 の各 1・2・4 CPU と max,-fsgsbase の 2 CPU で通過した。
+- [Linux の待機試験](../../userland/personality/linux/tests/integration/signal_wait.c) は周期的な SIGALRM と Supervisor への getppid 2,000 回を重ね、応答と信号配送を確認した。FUTEX_WAIT、FUTEX_WAIT_BITSET、poll の各待機で EINTR とハンドラ実行を確認した。待機直前の特定の命令境界への割り込みは強制していない。
+- KVM の host・host,-fsgsbase で CLI 試験を各 31 件実行し、終了時のページ回収を確認した。実機は未検証。[性能測定](../../userland/native/tests/primitives/README.md) は FSGSBASE 有効時の値。
+
+### FSGSBASE
+
+- [例外復帰試験](../../userland/boot_smoke/runtime.c) で非正準 GS を拒否した後に同じフレームで正常復帰した。対応 CPU では FS に上位正準範囲の先頭、GS に末尾を設定して例外を発生させ、復帰後に両基底を照合した。TCG の max と qemu64 で各 1・2・4 CPU、max,-fsgsbase で 2 CPU を確認した。
+- [Linux CLI 試験](../../userland/personality/linux/tests/integration/cli_test.py) は KVM の host と host,-fsgsbase で各 30 件通過。[専用試験](../../userland/personality/linux/tests/integration/fsgsbase.c) でゲストの FS 変更と復帰、GS を 0 にした子の終了値、非対応 CPU の代替経路を検査した。実機と、対応状況の異なる CPU が混在する環境は未検証。
+- [性能測定](../../userland/native/tests/primitives/README.md) は同一構成で変更前後を各 3 回起動した。
+
 ### PagerとTaskのメモリバリア
 
 - [Ring 3試験](../../userland/boot_smoke/pager.c)で、要求を受信してから別Threadが供給した値を
@@ -368,13 +383,24 @@ IPC終了後に戻った低位の空きだけで全転送が完了する場合�
 ### 実行権と寿命
 
 [SYSCALL入口](../platform/x86_64/entry.S)は割込み禁止で実行CPUのカーネルスタックに切り替える。
-[実行環境](../platform/x86_64/user.c)はユーザー空間のCR3を離れてからCコアを呼ぶ。
+[実行環境](../platform/x86_64/user.c)は[参加条件](../../pacha_docs/kernel/smp.md#並行実行と資源の寿命)を満たす間だけ元のCR3を維持する。
+同じThreadへの直帰では、汎用レジスタのみで動作するカーネルがSIMDとTLSを保持する。
+SYSRETQの復帰先とフラグには検査済みのRIP・RFLAGSを使う。単一ステップ時はIRETQを使う。
 SYSCALLの継続に必要な文脈と拡張状態はThread生成時にFactoryへ課金し、待機中も保持する。
 結果待ちのThreadはPARKで実行権を返す。起床後はスケジューラが選んだThreadだけが
 sys_resumeを実行し、検査済みの文脈にIRETQで戻る。終了時は待機と固定を取り消し、
 最後の参照が外れてから実行領域を返す。ユーザーABIの番号とレイアウトは変更していない。
 
 拡張状態はx87・SSEと対応CPUのAVXまでを有効にし、レジスタ試験ではXMMを照合した。
+
+直帰導入後、QEMU の max・qemu64 で各 1・2・4 CPU、max で 2 CPU の INTx と 4 CPU の計 16,384 往復を確認した。
+ホストの test、ASan・UBSan、KVM の CLI 統合試験 29 件も通過した。
+[ネイティブ計測](../../userland/native/tests/primitives/README.md#サービスのない最小ゲスト) は KVM の値で、実機と AVX 上位レーンの保持は未検証。
+
+[単一端点の待機](syscall.c) で登録と通知を300回競合させ、期限切れ、取消、別番号の閉鎖、監視番号の置換、メッセージ受信可能と相手の切断を確認した。
+短い返信待ちの導入後は 2・4・8 CPU で各 CPU 4,096 往復、8 CPU は 2 回連続で通過した。
+8 CPU の初回は最後の子Taskと8本のThreadが同時に使うFD枠が足りず、Thread作成が LIMIT になったため、試験側が必要数を事前に確保するようにした。
+起動試験は max と qemu64 の各 1・2・4 CPU に加えて 2 CPU の INTx と起動時の例外試験を実行した。
 
 ## Phase 7　SMP・割込み・クロック
 

@@ -5,8 +5,9 @@ repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 source_tree="$repo_root/kobox2/linux-sandbox"
 canonical="${GPUD_CANONICAL_BUILD:-$repo_root/.artifacts/kobox2-client-exec-canonical}"
 provider="${GPUD_PROVIDER_BUILD:-$repo_root/.artifacts/kobox2-client-native-module-provider}"
-runtime="$repo_root/.artifacts/gpud-production-runtime"
-modules="$repo_root/.artifacts/gpud-production-modules"
+output="${KOBOX_GPU_BUILD:-$repo_root/.artifacts}"
+runtime="$output/gpud-production-runtime"
+modules="$output/gpud-production-modules"
 for required in "$canonical/vmlinux.a"; do
   if [[ ! -f "$required" ]]; then
     echo "Missing canonical Linux input: $required" >&2

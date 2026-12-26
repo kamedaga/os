@@ -3,6 +3,7 @@
 #include "vm_internal.h"
 
 extern void user_bases(uint64_t *, bool);
+extern _Noreturn void syscall_return(const struct pacha_context *);
 extern _Noreturn void user_return(const struct pacha_context *);
 extern void user_fault(uint64_t id, uint64_t vector, uint64_t code, uint64_t ip, uint64_t address);
 
@@ -61,6 +62,26 @@ static int64_t machine(struct sys_context *c)
         return signal_call(c);
     if (c->regs.rax != PACHA_SYS_THREAD)
         return IO;
+    if (c->regs.rdi == PACHA_THREAD_SIGNAL_DEFER) {
+        ((struct execution *)c)->signals.defer = c->in.value.value;
+        return OK;
+    }
+    if (c->regs.rdi == PACHA_THREAD_ENTER) {
+        struct execution *state = (struct execution *)c;
+        if (!pku_enabled)
+            return DENIED;
+        if (state->signals.frame)
+            return BUSY;
+        /* 配送時に native 権限を戻すため、ゲスト指定のスタックには置けない。 */
+        if (state->signals.settings.handler && !state->signals.settings.restore)
+            return INVALID;
+        state->domain = (struct domain){
+            .handler = c->in.domain.handler, .gs = current()->context.gs,
+            .pkru = 1, .caller_pkru = state->domain.pkru,
+        };
+        current()->context = c->in.domain.context;
+        return SYS_RESTORED;
+    }
     if (c->regs.rdi == PACHA_THREAD_TLS) {
         current()->context.fs = c->in.tls.fs;
         current()->context.gs = c->in.tls.gs;
@@ -75,27 +96,28 @@ _Noreturn void return_to_user(void)
     here()->events |= RAN_USER;
     xstate((struct execution *)n->execution, false);
     user_bases(&n->context.fs, false);
+    if (pku_enabled) {
+        uint32_t pkru = ((struct execution *)n->execution)->domain.pkru;
+        __asm__ volatile("wrpkru" : : "a"(pkru), "c"(0), "d"(0) : "memory");
+    }
     user_return(&n->context);
 }
 
-static struct sys_context *capture(struct pacha_context *frame, uint64_t irq)
+static void save_user(struct sys_node *n, struct pacha_context *frame)
 {
-    uint64_t boundary = now();
-    struct local *p = here();
-    struct cpu *cpu = p->cpu;
-    struct sys_node *n = current();
-    struct sys_context *c = n->execution;
-    /* RUNNINGの所属と実行領域は元CPUが実行権を返すまで残る。TLBを
-     * 先に離脱するので、変更元の排他やIPIの到着を待つ循環が生じない。 */
-    space_depart(n->thread.task->space);
-    /* IRQの前半はグラフや実行キューの排他に入る前にEOIまで進める。
-     * INTxのマスク時だけ、IFを落としたままIOAPICの選択レジスタを排他する。 */
-    if (irq && !kernel_irq(irq))
-        user_stop(INVALID);
-    xstate((struct execution *)c, true);
+    xstate((struct execution *)n->execution, true);
+    if (pku_enabled) {
+        struct execution *state = (struct execution *)n->execution;
+        uint32_t high;
+        __asm__ volatile("rdpkru" : "=a"(state->domain.pkru), "=d"(high) : "c"(0));
+    }
     user_bases(&frame->fs, true);
     n->context = *frame;
-    enter();
+}
+
+static uint64_t account_entry(uint64_t boundary, bool irq)
+{
+    struct cpu *cpu = here()->cpu;
     struct lock_guard queue;
     guard_take(&queue, &cpu->queue_lock, LOCK_CPU, cpu->id);
     /* 同時に重みが変更された場合、旧重みで精算済みの時間を二度加算しない。 */
@@ -109,8 +131,22 @@ static struct sys_context *capture(struct pacha_context *frame, uint64_t irq)
         check(sched_account(cpu, boundary, false));
     }
     guard_drop(&queue);
+    return boundary;
+}
+
+static void capture(struct pacha_context *frame, uint64_t irq)
+{
+    uint64_t boundary = now();
+    struct sys_node *n = current();
+    space_depart(n->thread.task->space);
+    /* IRQの前半はグラフや実行キューの排他に入る前にEOIまで進める。
+     * INTxのマスク時だけ、IFを落としたままIOAPICの選択レジスタを排他する。 */
+    if (irq && !kernel_irq(irq))
+        user_stop(INVALID);
+    save_user(n, frame);
+    enter();
+    account_entry(boundary, irq != 0);
     leave();
-    return c;
 }
 
 static void apply(struct sys_context *c, int64_t result)
@@ -125,14 +161,17 @@ static void apply(struct sys_context *c, int64_t result)
 
 /* 生成・終了や権限移動のない通信は、Task単位のFD表と端点だけで進める。
  * 入力を検査した結果、別の表にも触れる場合は副作用の発生前に取り直す。 */
-static void invoke(struct sys_context *c, const struct pacha_regs *regs)
+static int64_t parallel_call(struct sys_context *c, const struct pacha_regs *regs)
 {
-    enter();
-    c->now = now();
     int64_t result = sys_parallel(c, regs);
     if ((result >= 0 || result == SYS_PENDING) && c->regs.rax == PACHA_SYS_IPC &&
         c->regs.rdi >= PACHA_IPC_SEND)
         here()->events |= IPC_LOCAL;
+    return result;
+}
+
+static void finish_call(struct sys_context *c, const struct pacha_regs *regs, int64_t result)
+{
     leave();
     flush_kicks();
     if (result == SYS_RELOCK || c->reap) {
@@ -158,13 +197,41 @@ static void invoke(struct sys_context *c, const struct pacha_regs *regs)
 
 void resume_call(struct sys_context *c)
 {
-    invoke(c, NULL);
+    enter();
+    c->now = now();
+    finish_call(c, NULL, parallel_call(c, NULL));
 }
 
 _Noreturn void user_syscall(struct pacha_context *frame)
 {
-    struct sys_context *c = capture(frame, 0);
+    uint64_t boundary = now();
     struct sys_node *n = current();
+    struct sys_context *c = n->execution;
+    struct execution *state = (struct execution *)c;
+    if (state->domain.handler) {
+        /* WRPKRU や GS の変更では native 権限に戻れない。退避した RCX/R11 は
+         * ハンドラに渡し、実際の復帰先と GS は ENTER 時のものだけを使う。 */
+        space_depart(n->thread.task->space);
+        save_user(n, frame);
+        n->context.rip = state->domain.handler;
+        n->context.gs = state->domain.gs;
+        n->context.rflags = 0x202;
+        state->domain = (struct domain){.pkru = state->domain.caller_pkru};
+        enter();
+        account_entry(boundary, false);
+        leave();
+        schedule();
+    }
+    /* 編集者はCR3離脱を待ち得る。元の空間に残る間は参加を一度だけ試し、
+     * 失敗した場合は待つ前に離脱する。TLS変更は保存済みの文脈へ書き込む。 */
+    bool resident = !(frame->rax == PACHA_SYS_THREAD && frame->rdi == PACHA_THREAD_TLS) &&
+                    parallel_try_enter(&graph, here()->cpu->id);
+    if (!resident) {
+        space_depart(n->thread.task->space);
+        save_user(n, frame);
+        enter();
+    }
+    c->now = account_entry(boundary, false);
     c->runtime = boot_runtime();
     c->thread = &n->thread;
     c->thread_id = n->id;
@@ -173,7 +240,26 @@ _Noreturn void user_syscall(struct pacha_context *frame)
     c->weight_limit = n->max_weight;
     struct pacha_regs regs = {frame->rax, frame->rdi, frame->rsi, frame->rdx,
                               frame->r10, frame->r8, frame->r9};
-    invoke(c, &regs);
+    int64_t result = parallel_call(c, &regs);
+    if (resident) {
+        /* カーネルは汎用レジスタだけを使い、FSと交換前のGSも変更しない。
+         * 同一Threadへ直帰するときだけ実レジスタをそのまま引き継ぐ。
+         * 編集・休眠・信号配送へ進む場合は参加を解く前に必ず退避する。 */
+        bool yield = result == OK && regs.rax == PACHA_SYS_THREAD && regs.rdi == PACHA_THREAD_YIELD;
+        if (result != SYS_RELOCK && result != SYS_PENDING && result != SYS_RESTORED &&
+            result != SYS_EXITED && !c->reap && valid_context(frame) && continue_user(n, yield)) {
+            frame->rax = result;
+            leave();
+            flush_kicks();
+            /* 単一ステップ時は例外の発生位置を通常復帰と揃える。 */
+            if (frame->rflags & 0x100)
+                user_return(frame);
+            syscall_return(frame);
+        }
+        space_depart(n->thread.task->space);
+        save_user(n, frame);
+    }
+    finish_call(c, &regs, result);
     schedule();
 }
 

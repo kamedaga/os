@@ -44,6 +44,21 @@ static int configure_storage(const struct ph_bootfs *archive, struct ph_sandbox_
     if (rc) return rc;
     if (!storage_root_uuid_valid(config->root_uuid) || !storage_root_uuid_valid(config->root_partuuid))
         return -EINVAL;
+    /* Only the trusted BootFS can select a second partition. Older images
+     * without an ESP record retain their root-only storage policy. */
+    rc = record(archive, "/etc/pacha/esp-partuuid", config->esp_partuuid,
+                sizeof config->esp_partuuid);
+    if (rc == -ENOENT) {
+        rc = record(archive, "/etc/pacha/esp-check-partuuid", config->esp_partuuid,
+                    sizeof config->esp_partuuid);
+        if (!rc) config->userspace_esp = 1;
+    }
+    if (rc != -ENOENT) {
+        if (rc) return rc;
+        if (!storage_root_uuid_valid(config->esp_partuuid) ||
+            !memcmp(config->root_partuuid, config->esp_partuuid, sizeof config->esp_partuuid))
+            return -EINVAL;
+    }
     const unsigned char *type;
     size_t length;
     rc = ph_bootfs_find(archive, "/etc/pacha/root-fstype", &type, &length);

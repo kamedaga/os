@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "virtual.h"
+#include "unix.h"
 #include <stdlib.h>
 #include <sys/epoll.h>
 
@@ -77,6 +78,10 @@ static int configure(struct description *q, struct interest *i, unsigned events)
 void epoll_fork(struct description *q)
 {
     q->handle = -1;
+    q->wake_tx = -1;
+    q->wake_rx = -1;
+    q->waiters = 0;
+    q->wake_pending = 0;
     for (struct interest *i = q->direct; i; i = i->next) {
         i->watch = -1;
         i->restored = i->active;
@@ -88,11 +93,35 @@ static int arm(struct description *q)
     if (q->handle >= 0) {
         return 0;
     }
-    int set = subscription();
+    if (reserve_handles(3)) {
+        return -EMFILE;
+    }
+    /* epoll FD は共有するが、Supervisor の通知端は待機する Thread ごとに異なる。 */
+    int set = subscription(-1);
     if (set < 0) {
         return set;
     }
+    struct pacha_pair wake;
+    if (ipc_pair(1, PACHA_R_SEND, PACHA_R_RECV | PACHA_R_WAIT, &wake)) {
+        pacha_sys_fd_close(set);
+        return -EMFILE;
+    }
+    struct pacha_watch_control bell = {
+        .operation = PACHA_WATCH_ADD,
+        .fd = wake.second,
+        .conditions = PACHA_READABLE | PACHA_PEER_CLOSED,
+    };
+    if (pacha_sys_wait_control(set, bell)) {
+        pacha_sys_fd_close(wake.first);
+        pacha_sys_fd_close(wake.second);
+        pacha_sys_fd_close(set);
+        return -ENOMEM;
+    }
     q->handle = set;
+    q->wake_tx = wake.first;
+    q->wake_rx = wake.second;
+    q->waiters = 0;
+    q->wake_pending = 0;
     int rc = 0;
     for (struct interest *i = q->direct; i && !rc; i = i->next) {
         if (!i->disabled) {
@@ -108,8 +137,12 @@ static int arm(struct description *q)
         for (struct interest *i = q->direct; i; i = i->next) {
             detach(q, i);
         }
+        pacha_sys_fd_close(wake.first);
+        pacha_sys_fd_close(wake.second);
         pacha_sys_fd_close(set);
         q->handle = -1;
+        q->wake_tx = -1;
+        q->wake_rx = -1;
     }
     return rc;
 }
@@ -137,12 +170,92 @@ void update_queue(struct description *q, struct description *s, int closing)
                 continue;
             }
             if (i->source == s && i->active) {
-                i->active &= sample(s, i->index, i->active);
+                i->active &= peek_ready(s, i->index, i->active);
                 i->restored &= i->active;
             }
             link = &i->next;
         }
     }
+}
+
+/* 子のイベントは子の epoll_wait だけが消費する。外側には読み取り可能か
+ * どうかだけを伝える。登録時にも復元時にも循環を拒否する。 */
+static bool nested_loop(struct description *q, struct description *parent, unsigned depth)
+{
+    if (q == parent || depth > 4) return true;
+    for (struct interest *i = q->local; i; i = i->next)
+        if (i->source && i->source->kind == QUEUE && nested_loop(i->source, parent, depth + 1))
+            return true;
+    return false;
+}
+
+/* 先読みはこの走査中の連続したソケットだけ。ET、ONESHOT、出力上限の
+ * 判定は各登録に到達してから行い、未使用の状態は次の走査に持ち越さない。 */
+struct socket_scan {
+    unsigned next, count;
+    int16_t ready[UNIX_POLL_MAX];
+};
+
+static unsigned interest_ready(struct interest *i, struct socket_scan *scan, bool peek)
+{
+    if (!i->source || i->source->kind != LOCAL_SOCKET)
+        return peek ? peek_ready(i->source, i->index, i->event.events)
+                    : sample(i->source, i->index, i->event.events);
+    if (scan->next == scan->count) {
+        int32_t ids[UNIX_POLL_MAX];
+        scan->next = scan->count = 0;
+        for (struct interest *p = i; p && scan->count < UNIX_POLL_MAX; p = p->next) {
+            if (p->disabled) continue;
+            if (!p->source || p->source->kind != LOCAL_SOCKET) break;
+            ids[scan->count++] = p->source->token;
+        }
+        unix_poll(ids, scan->count, scan->ready);
+    }
+    return unix_mask(scan->ready[scan->next++], i->event.events);
+}
+
+int epoll_readable(struct description *q)
+{
+    struct interest *lists[] = {q->direct, q->local};
+    for (unsigned k = 0; k < 2; ++k) {
+        struct socket_scan scan = {0};
+        for (struct interest *i = lists[k]; i; i = i->next) {
+            if (i->disabled) continue;
+            unsigned got = interest_ready(i, &scan, true);
+            if (i->event.events & EPOLLET) got &= ~i->active;
+            if (got) return POLLIN;
+        }
+    }
+    return 0;
+}
+
+/* native の購読そのものは監視対象にできない。外側が待つ間は末端の
+ * FD にも購読して起床し、子の現在の関心集合を再確認する。 */
+int epoll_subscribe(int set, struct description *q)
+{
+    struct interest *lists[] = {q->direct, q->local};
+    for (unsigned k = 0; k < 2; ++k) {
+        for (struct interest *i = lists[k]; i; i = i->next) {
+            if (i->disabled) continue;
+            int rc;
+            if (k == 0) {
+                /* 外側が同じ FD を直接監視している時は cookie を上書きしない。 */
+                unsigned mask = stream_conditions(i->source, i->event.events);
+                if (!mask) continue;
+                struct pacha_watch_control add = {
+                    .operation = PACHA_WATCH_ADD, .fd = i->source->handle,
+                    .conditions = mask, .flags = PACHA_EDGE,
+                };
+                rc = pacha_sys_wait_control(set, add);
+                if (rc == PACHA_BUSY) continue;
+                if (rc) return -ENOMEM;
+            } else {
+                rc = attach(set, i->source, i->index, i->event.events, PACHA_EDGE);
+                if (rc) return rc;
+            }
+        }
+    }
+    return 0;
 }
 
 static int control(struct description *q, int op, int fd, struct epoll_event *event)
@@ -154,14 +267,16 @@ static int control(struct description *q, int op, int fd, struct epoll_event *ev
     if (!s && (native_file(fd) >= 3 || !launch_info()->terminal)) {
         return -EPERM;
     }
-    if (s && (s->kind == MEMFILE || (s->file && s->file->device != DEV_TTY))) {
+    /* DRM の仮想ノードはイベント用パイプを poll と同じ経路で監視する。 */
+    if (s && (s->kind == MEMFILE || (s->file && !s->drm && !s->file->mounts && !s->file->hostname))) {
         return -EPERM;
     }
-    if (s == q || (s && s->kind == QUEUE)) {
-        return -EINVAL;
-    }
+    if (s == q) return -EINVAL;
+    if (op == EPOLL_CTL_ADD && s && s->kind == QUEUE && nested_loop(s, q, 1))
+        return -ELOOP;
     int direct =
-        s && !s->file && s->kind != SIGNALS && s->kind != FIFO && s->kind != LOCAL_SOCKET;
+        s && !s->file && s->kind != QUEUE && s->kind != SIGNALS && s->kind != FIFO && s->kind != TERMINAL &&
+        s->kind != LOCAL_SOCKET && s->kind != NETWORK_SOCKET && s->kind != NETWORK_TUN;
     struct interest **link = direct ? &q->direct : &q->local;
     while (*link && ((*link)->source != s || (*link)->index != fd)) {
         link = &(*link)->next;
@@ -211,6 +326,12 @@ static int control(struct description *q, int op, int fd, struct epoll_event *ev
     i->active = 0;
     i->restored = 0;
     *link = i;
+    /* 別スレッドが待機中のローカル監視対象を追加・再武装した場合、
+     * 既に読み取り可能でも新たな変化通知は来ないため待機者を引き戻す。 */
+    if (!direct && q->waiters > 0 && q->wake_tx >= 0) {
+        q->wake_pending = 1;
+        ipc_notify(q->wake_tx, 1);
+    }
     return 0;
 }
 
@@ -219,6 +340,7 @@ static int control(struct description *q, int op, int fd, struct epoll_event *ev
 static int collect_local(struct description *q, struct epoll_event *out, int limit)
 {
     int count = 0;
+    struct socket_scan scan = {0};
     struct interest **link = &q->local;
     while (*link && count < limit) {
         struct interest *i = *link;
@@ -226,7 +348,7 @@ static int collect_local(struct description *q, struct epoll_event *out, int lim
         if (i->disabled) {
             continue;
         }
-        unsigned got = sample(i->source, i->index, i->event.events);
+        unsigned got = interest_ready(i, &scan, false);
         if (i->event.events & EPOLLET) {
             unsigned previous = i->active;
             i->active = got;
@@ -258,12 +380,31 @@ static int collect_direct(struct description *q, struct epoll_event *out, int li
     if (limit > PACHA_BATCH) {
         limit = PACHA_BATCH;
     }
+    if (!end && !q->direct) {
+        return 0;
+    }
+    /* 状態照会中の通知も端点に残る。待機中だけ自分の端点を購読し、
+     * 他の Thread の wait4 や vfork が待つ通知は取り出さない。 */
+    struct pacha_watch_control notices = {
+        .operation = PACHA_WATCH_ADD, .fd = job_port(),
+        .conditions = PACHA_READABLE | PACHA_PEER_CLOSED,
+    };
     if (end) {
+        if (pacha_sys_wait_control(q->handle, notices)) return -ENOMEM;
+        ++q->waiters;
         runtime_unlock();
     }
     int n = pacha_sys_wait_next(q->handle, (struct pacha_value){end}, batch, limit);
     if (end) {
         runtime_lock();
+        --q->waiters;
+        if (q->wake_pending && q->wake_rx >= 0) {
+            uint64_t bits = 0;
+            ipc_take(q->wake_rx, 1, 0, &bits);
+            q->wake_pending = 0;
+        }
+        struct pacha_watch_control del = {.operation = PACHA_WATCH_DEL, .fd = notices.fd};
+        if (pacha_sys_wait_control(q->handle, del)) return -EIO;
     }
     if (n == PACHA_AGAIN || n == PACHA_TIMEOUT) {
         return 0;
@@ -288,7 +429,15 @@ static int collect_direct(struct description *q, struct epoll_event *out, int li
                 continue;
             }
         }
-        unsigned events = stream_events(i->source, batch[k].events);
+        unsigned events;
+        if (i->source && i->source->kind == INPUT_DEVICE) {
+            events = input_ready(i->source, i->event.events);
+            if (!events) {
+                continue;
+            }
+        } else {
+            events = stream_events(i->source, batch[k].events);
+        }
         if (i->event.events & EPOLLET) {
             /* 再登録時に既に報告した状態が通知されても重ねて返さない。 */
             i->active |= events;
@@ -315,10 +464,10 @@ static long operate(struct description *q, registers *r, uint64_t end)
     }
     int limit = r->rdx;
     struct epoll_event *out = (void *)r->rsi;
-    if (limit <= 0) {
+    if (limit <= 0 || (unsigned)limit > INT32_MAX / sizeof *out) {
         return -EINVAL;
     }
-    if (!out) {
+    if (!guest_accessible(out, limit * sizeof *out, PACHA_VM_WRITE)) {
         return -EFAULT;
     }
     for (;;) {
@@ -345,14 +494,32 @@ static long operate(struct description *q, registers *r, uint64_t end)
                 return local;
             }
         }
-        if (n == -EAGAIN) {
-            continue;
-        }
-        if (!end) {
+        /* Supervisor の再照会通知自体は Linux のイベントではない。
+         * 通知が続いても期限を守り、再照会の前に他の Thread にも
+         * 排他区間に入る機会を与える。 */
+        if (!end || (end != PACHA_FOREVER && monotonic_ns() >= end)) {
+            /* maxevents が 1 のとき、再照会通知の直後に実イベントが
+             * 並んでいることがある。期限後の追加照会は一度に限る。 */
+            if (n == -EAGAIN) {
+                n = collect_direct(q, out, limit, 0);
+                if (n > 0) q->local_first = 1;
+                if (n != -EAGAIN) return n;
+            }
             return 0;
         }
         if (job_interrupted()) {
             return -EINTR;
+        }
+        if (n == -EAGAIN) {
+            runtime_unlock();
+            runtime_lock();
+            continue;
+        }
+        /* 登録済みの子に後から追加された監視先も、待機の前に購読する。 */
+        for (struct interest *i = q->local; i; i = i->next) {
+            if (i->disabled || !i->source || i->source->kind != QUEUE) continue;
+            rc = epoll_subscribe(q->handle, i->source);
+            if (rc) return rc;
         }
         n = collect_direct(q, out, limit, end);
         if (n == -EAGAIN) {
@@ -421,6 +588,8 @@ int restore_interest(const struct lprs_inherited *entry)
         return 0;
     }
 
+    if (source && source->kind == QUEUE && (!entry->kind || nested_loop(source, queue, 1)))
+        return -ELOOP;
     struct interest *watch = calloc(1, sizeof *watch);
     if (!watch) {
         return -ENOMEM;
@@ -436,7 +605,7 @@ int restore_interest(const struct lprs_inherited *entry)
     watch->disabled = entry->disabled;
     watch->active = entry->active;
     if (!entry->kind && entry->active) {
-        watch->restored = entry->active & sample(source, entry->source, entry->active);
+        watch->restored = entry->active & peek_ready(source, entry->source, entry->active);
     }
 
     struct interest **list = entry->kind ? &queue->local : &queue->direct;

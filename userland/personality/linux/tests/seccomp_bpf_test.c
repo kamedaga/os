@@ -186,6 +186,8 @@ static enum outcome kernel_run(const struct lpr_seccomp_insn *prog, uint32_t len
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
+        /* Expected SIGSYS deaths must not wait for a host crash-reporting service. */
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)) _exit(90);
         struct sigaction action = {.sa_sigaction = on_sigsys, .sa_flags = SA_SIGINFO};
         if (sigaction(SIGSYS, &action, NULL) || prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(90);
         struct sock_fprog fprog = {.len = (unsigned short)len, .filter = (struct sock_filter *)prog};

@@ -23,6 +23,14 @@ int main(int argc, char **argv)
     CHECK(getpid() > 1 && getppid() == 1);
     if (first) CHECK(getpid() == 2);
     CHECK(library_pid() == getpid());
+    /* 実行中の命令を直接読み、同じ長さの call *%rax への変換を確認する。 */
+    long pid;
+    unsigned opcode;
+    __asm__ volatile("1: syscall; movzwl 1b(%%rip),%1"
+                     : "=a"(pid), "=r"(opcode) : "0"((long)SYS_getpid)
+                     : "rcx", "r11", "memory", "cc");
+    CHECK(opcode == 0xd0ff && pid == getpid());
+    CHECK(mprotect(NULL, 4096, PROT_WRITE | PROT_READ) < 0 && errno == EACCES);
     CHECK(signal(SIGUSR1, handler) != SIG_ERR);
     CHECK(!raise(SIGUSR1) && caught == SIGUSR1);
     int word = 1;

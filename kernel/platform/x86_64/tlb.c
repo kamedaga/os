@@ -4,10 +4,15 @@
  * activeは参加区間内で公開し、離脱時だけは排他の取得より前に消す。 */
 static uint32_t draining_all;
 
+bool space_available(const struct address_space *s)
+{
+    return !draining_all && !s->draining && !s->frozen;
+}
+
 bool space_admit(struct address_space *s)
 {
     struct local *p = here();
-    if (draining_all || s->draining)
+    if (!space_available(s))
         return false;
     check(space_enter(s, p->cpu->id));
     __atomic_store_n(&p->active, s, __ATOMIC_RELEASE);
@@ -107,7 +112,7 @@ int drain_call(struct sys_context *c, const struct pacha_regs *r)
                   (op == PACHA_PAGER_SUPPLY || op == PACHA_PAGER_WRITEBACK_BEGIN ||
                    op == PACHA_PAGER_DETACH));
     bool mapping = group == PACHA_SYS_MEMORY && op >= PACHA_MEMORY_MAP &&
-                   op <= PACHA_MEMORY_ADVISE && op != PACHA_MEMORY_QUERY;
+                   op <= PACHA_MEMORY_KEY && op != PACHA_MEMORY_QUERY;
     if (!mapping && !alias) {
         if (copy || group == PACHA_SYS_FUTEX || (group == PACHA_SYS_IO && op == PACHA_IO_READ) ||
             (group == PACHA_SYS_TASK && op == PACHA_TASK_CLONE))

@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "filed/snapshot_cache.h"
 #ifdef FILED_SUBSCRIPTION
-#include "filed/wire.h"
+#include <errno.h>
+#include "dispatch/rx.h"
 #else
 #include "filed/pager.h"
 #include <pacha/ipc.h>
@@ -22,6 +23,7 @@ struct filed_snapshot_entry {
     uint64_t offset, length;
     pacha_fd_t fd;
     struct filed_pager_record *pager;
+    struct page_store *pages;
     int rx;
 };
 
@@ -61,10 +63,16 @@ static uint64_t entry_charge(const struct filed_snapshot_entry *e)
 
 static void refresh_bytes(filed_snapshot_cache_t *cache)
 {
+#ifdef FILED_SUBSCRIPTION
+    /* スナップショットの課金は挿入から削除まで固定。常駐量が変わる
+     * pager を保持する構成だけ、一覧から再計算する。 */
+    (void)cache;
+#else
     uint64_t bytes = 0;
     for (struct filed_snapshot_entry *e = cache->first; e; e = e->next)
         bytes += entry_charge(e);
     cache->bytes = bytes;
+#endif
 }
 
 /* Mix both identity components before masking; device numbers and sequential
@@ -117,7 +125,14 @@ static void remove_entry(filed_snapshot_cache_t *cache, struct filed_snapshot_en
     }
     cache->bytes -= entry_charge(e);
     --cache->count;
-    (void)filed_close_fd(e->fd);
+#ifdef FILED_SUBSCRIPTION
+    if (e->pager)
+        rx_evict(e->pager);
+    if (e->pages)
+        page_store_release(e->pages);
+#endif
+    if (!e->pages)
+        (void)filed_close_fd(e->fd);
     free(e);
 }
 
@@ -193,6 +208,21 @@ void filed_snapshot_cache_observe(filed_snapshot_cache_t *cache,
     }
 }
 
+static void promote(filed_snapshot_cache_t *cache, struct filed_snapshot_entry *e)
+{
+    if (e != cache->first) {
+        e->previous->next = e->next;
+        if (e->next)
+            e->next->previous = e->previous;
+        else
+            cache->last = e->previous;
+        e->previous = NULL;
+        e->next = cache->first;
+        cache->first->previous = e;
+        cache->first = e;
+    }
+}
+
 int filed_snapshot_cache_get_variant(filed_snapshot_cache_t *cache,
                                      const filed_storage_stat_t *stat,
                                      uint64_t offset,
@@ -208,10 +238,11 @@ int filed_snapshot_cache_get_variant(filed_snapshot_cache_t *cache,
         ++cache->evictions;
         remove_entry(cache, cache->last);
     }
-    const uint64_t allowed = cache_rights;
 #ifdef FILED_SUBSCRIPTION
+    const uint64_t allowed = cache_rights | (rx ? PACHA_R_MAP_EXEC : 0);
     const uint64_t required = allowed;
 #else
+    const uint64_t allowed = cache_rights;
     const uint64_t required = allowed & ~(uint64_t)PACHA_FD_RIGHT_MAP_EXEC;
 #endif
     if (rights & ~allowed || (rights & required) != required)
@@ -222,7 +253,10 @@ int filed_snapshot_cache_get_variant(filed_snapshot_cache_t *cache,
     }
     struct filed_snapshot_inode *inode = find_inode(cache, stat);
     for (struct filed_snapshot_entry *e = inode ? inode->first : NULL; e; e = e->inode_next) {
-        if (e->rx != rx || e->stat.inode_generation != stat->inode_generation ||
+        /* 検査は範囲の境界にも依存する。部分一致を認めるのは生データだけ。 */
+        if (rx && (offset != e->offset || length != e->length))
+            continue;
+        if (e->pages || e->rx != rx || e->stat.inode_generation != stat->inode_generation ||
             e->stat.change_cookie != stat->change_cookie || e->stat.size != stat->size ||
             offset < e->offset || offset - e->offset > e->length ||
             length > e->length - (offset - e->offset))
@@ -230,17 +264,7 @@ int filed_snapshot_cache_get_variant(filed_snapshot_cache_t *cache,
         long copy = duplicate(e->fd, rights);
         if (copy < 0)
             return (int)copy;
-        if (e != cache->first) {
-            e->previous->next = e->next;
-            if (e->next)
-                e->next->previous = e->previous;
-            else
-                cache->last = e->previous;
-            e->previous = NULL;
-            e->next = cache->first;
-            cache->first->previous = e;
-            cache->first = e;
-        }
+        promote(cache, e);
         *fd = (pacha_fd_t)copy;
         *vmo_offset = offset - e->offset;
         if (pager)
@@ -264,13 +288,15 @@ int filed_snapshot_cache_get(filed_snapshot_cache_t *cache,
         cache, stat, offset, length, rights, 0, fd, vmo_offset, NULL);
 }
 
-static void cache_put(filed_snapshot_cache_t *cache,
-                      const filed_storage_stat_t *stat,
-                      uint64_t offset,
-                      uint64_t length,
-                      pacha_fd_t source,
-                      struct filed_pager_record *pager,
-                      int rx)
+static struct filed_snapshot_entry *
+cache_put(filed_snapshot_cache_t *cache,
+          const filed_storage_stat_t *stat,
+          uint64_t offset,
+          uint64_t length,
+          pacha_fd_t source,
+          struct filed_pager_record *pager,
+          int rx,
+          struct page_store *pages)
 {
     refresh_bytes(cache);
     uint64_t charge = charge_bytes(pager, length);
@@ -281,14 +307,21 @@ static void cache_put(filed_snapshot_cache_t *cache,
      * Eager independent byte snapshots do not retain a source and remain safe. */
     if (!stat->snapshot_valid || !stat->nlink || !length || charge > cache->limit ||
         (pager && stat->memory_backed))
-        return;
+        return NULL;
     struct filed_snapshot_entry *e = malloc(sizeof(*e));
     if (!e)
-        return;
-    long copy = duplicate(source, cache_rights);
+        return NULL;
+    uint64_t rights = cache_rights;
+#ifdef FILED_SUBSCRIPTION
+    if (rx)
+        rights |= PACHA_R_MAP_EXEC;
+#endif
+    /* Sparse backing stays private to FileD. Its page store owns the FD,
+     * so it must never be duplicated as a complete client snapshot. */
+    long copy = pages ? source : duplicate(source, rights);
     if (copy < 0) {
         free(e);
-        return;
+        return NULL;
     }
     /* Account the complete VMO, including zero EOF padding. A containment
      * hit does not charge a second copy. Bound metadata/FDs as well as RAM. */
@@ -304,9 +337,10 @@ static void cache_put(filed_snapshot_cache_t *cache,
     if (!inode) {
         inode = malloc(sizeof(*inode));
         if (!inode) {
-            (void)filed_close_fd((pacha_fd_t)copy);
+            if (!pages)
+                (void)filed_close_fd((pacha_fd_t)copy);
             free(e);
-            return;
+            return NULL;
         }
         size_t bucket = inode_bucket(stat->filesystem, stat->inode);
         *inode = (struct filed_snapshot_inode){
@@ -318,6 +352,7 @@ static void cache_put(filed_snapshot_cache_t *cache,
                                        .length = length,
                                        .fd = (pacha_fd_t)copy,
                                        .pager = pager,
+                                       .pages = pages,
                                        .rx = rx,
                                        .next = cache->first,
                                        .owner = inode,
@@ -332,6 +367,7 @@ static void cache_put(filed_snapshot_cache_t *cache,
     cache->first = e;
     cache->bytes += charge;
     ++cache->count;
+    return e;
 }
 
 void filed_snapshot_cache_put(filed_snapshot_cache_t *cache,
@@ -340,7 +376,7 @@ void filed_snapshot_cache_put(filed_snapshot_cache_t *cache,
                               uint64_t length,
                               pacha_fd_t source)
 {
-    cache_put(cache, stat, offset, length, source, NULL, 0);
+    cache_put(cache, stat, offset, length, source, NULL, 0, NULL);
 }
 
 void filed_snapshot_cache_put_variant(filed_snapshot_cache_t *cache,
@@ -350,10 +386,10 @@ void filed_snapshot_cache_put_variant(filed_snapshot_cache_t *cache,
                                       pacha_fd_t source,
                                       int rx)
 {
-    cache_put(cache, stat, offset, length, source, NULL, rx);
+    cache_put(cache, stat, offset, length, source, NULL, rx, NULL);
 }
 
-void filed_snapshot_cache_put_pager(filed_snapshot_cache_t *cache,
+int filed_snapshot_cache_put_pager(filed_snapshot_cache_t *cache,
                                     const filed_storage_stat_t *stat,
                                     uint64_t offset,
                                     uint64_t length,
@@ -361,7 +397,7 @@ void filed_snapshot_cache_put_pager(filed_snapshot_cache_t *cache,
                                     struct filed_pager_record *pager,
                                     int rx)
 {
-    cache_put(cache, stat, offset, length, source, pager, rx);
+    return cache_put(cache, stat, offset, length, source, pager, rx, NULL) != NULL;
 }
 
 uint64_t filed_snapshot_cache_resident_bytes(filed_snapshot_cache_t *cache)
@@ -369,3 +405,30 @@ uint64_t filed_snapshot_cache_resident_bytes(filed_snapshot_cache_t *cache)
     refresh_bytes(cache);
     return cache->bytes;
 }
+
+#ifdef FILED_SUBSCRIPTION
+/* The caller has observed the current generation and opened the executable
+ * under its own credentials. Reuse only bytes from that exact image. */
+struct page_store *exec_pages_get(filed_snapshot_cache_t *cache, const filed_storage_stat_t *stat,
+                                  uint64_t offset, uint64_t length)
+{
+    struct filed_snapshot_inode *inode = find_inode(cache, stat);
+    for (struct filed_snapshot_entry *e = inode ? inode->first : NULL; e; e = e->inode_next) {
+        if (e->pages && e->offset == offset && e->length == length &&
+            e->stat.inode_generation == stat->inode_generation &&
+            e->stat.change_cookie == stat->change_cookie && e->stat.size == stat->size) {
+            promote(cache, e);
+            ++e->pages->refs;
+            return e->pages;
+        }
+    }
+    return NULL;
+}
+
+void exec_pages_put(filed_snapshot_cache_t *cache, const filed_storage_stat_t *stat,
+                    uint64_t offset, uint64_t length, struct page_store *pages)
+{
+    if (cache_put(cache, stat, offset, length, pages->fd, NULL, 0, pages))
+        ++pages->refs;
+}
+#endif

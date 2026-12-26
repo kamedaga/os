@@ -60,10 +60,11 @@ bool iommu_prepare(bool coherent) { return coherent; }
 void iommu_clean(const void *address, size_t bytes) { assert(address && bytes == sizeof tables[0]); }
 void iommu_post(struct iommu *unit, const struct descriptor *q, unsigned count)
 {
-    (void)unit;
-    (void)q;
-    (void)count;
-    __builtin_trap();
+    /* 葉だけを更新する場合も、対象 DID の読み書きの排出と
+     * フェンス付き完了が同じキューにこの順で並ぶ。 */
+    assert(unit == installed[1] && count == 2);
+    assert(q[0].lo == 0x700e2 && !q[0].hi);
+    assert(q[1].lo == (UINT64_C(37) << 32 | 0x65) && q[1].hi == unit->completion);
 }
 
 void iommu_install(struct iommu *unit, unsigned i, unsigned domains)
@@ -86,10 +87,13 @@ int main(void)
     }
     for (unsigned i = 0; i < 2; ++i) {
         regs[i].pair[CAP / 8] = (UINT64_C(3) << 54) | (1 << 9);
+        if (i)
+            regs[i].pair[CAP / 8] |= 1 << 7;
         regs[i].pair[ECAP / 8] = 11;
         struct remap_plan plan = {.address = (uintptr_t)&regs[i]};
         assert(remap_init(0, &plan, (uintptr_t)&tables[i], i));
         assert(remap_ready() && installed[i] && installed[i] == functions[i].iommu);
+        assert(installed[i]->add_without_invalidation == !i);
         assert(regs[i].pair[ROOT / 8] == (uintptr_t)&tables[i]);
         const struct descriptor *ir = tables[i].interrupts;
         assert(ir[i].hi == ((1 << 18) | (0x28 + i)) && !ir[1 - i].lo);
@@ -100,6 +104,8 @@ int main(void)
         if (!i)
             assert(!remap_intx_ready(0));
     }
+    functions[1].domain_id = 7;
+    installed[1]->publish(&functions[1], 0, 37, true);
     /* 担当不明、表の変更、互換形式の再有効化では従来形式に戻さない。 */
     dest = 123;
     assert(!remap_destination(2, &dest) && dest == 123);
@@ -108,5 +114,18 @@ int main(void)
     regs[0].pair[IRTA / 8] ^= PAGE_SIZE;
     regs[1].word[STATUS / 4] |= 1 << 23;
     assert(!remap_intx_ready(0) && remap_intx_ready(1));
+    /* RWBF が立つ場合と、報告漏れのあるブリッジの両方で
+     * 新規追加時の無効化が必要になる。 */
+    for (unsigned i = 0; i < 2; ++i) {
+        installed[0] = functions[0].iommu = NULL;
+        functions[2].slot.info.start = i ? 0x2a408086 : 0;
+        __builtin_memset(&regs[0], 0, sizeof regs[0]);
+        __builtin_memset(&tables[0], 0, sizeof tables[0]);
+        regs[0].pair[CAP / 8] = (UINT64_C(3) << 54) | (1 << 9) | (i ? 0 : 1 << 4);
+        regs[0].pair[ECAP / 8] = 11;
+        struct remap_plan plan = {.address = (uintptr_t)&regs[0]};
+        assert(remap_init(0, &plan, (uintptr_t)&tables[0], 0));
+        assert(installed[0] && !installed[0]->add_without_invalidation);
+    }
     puts("VT-d independent DMA and IOAPIC routing tests passed");
 }

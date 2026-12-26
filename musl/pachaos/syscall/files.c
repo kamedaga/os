@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 
 /* 表の参照を外した後も進行中の操作が端点を保持する。表のロックは
@@ -18,11 +19,15 @@ struct descriptor {
     pthread_mutex_t window;
     size_t refs;
     int closing;
+    int key;
     uint64_t owner;
 };
+enum { VIRTUAL_FD_BASE = 0x100000 };
 static pthread_mutex_t table_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct descriptor **files;
 static size_t capacity;
+static struct descriptor **vfiles;
+static size_t vcapacity;
 static unsigned creation_mask = 0022;
 
 /* LPR のシステムコール排他区間内で切り替える。FD 番号は再利用されるため、
@@ -30,10 +35,44 @@ static unsigned creation_mask = 0022;
 static uint64_t current_owner = 1;
 static int use_shared_mask;
 
+static int materialize(struct descriptor *d)
+{
+    if (d->file.fd >= 0) return 0;
+    struct open_file f;
+    int rc = file_adopt(__pacha_files_port, d->file.handle, &f);
+    if (!rc) d->file = f;
+    return rc;
+}
+
+static int release(struct descriptor *d);
+
+/* 監督 Task は資格情報の変更と同時に旧登録を失効させる。
+ * 軽量ハンドルはその前に file_rebind 可能な端点へ移す。 */
+int __pacha_files_prepare_change(void)
+{
+    pthread_mutex_lock(&table_lock);
+    for (size_t i = 0; i < vcapacity; ++i) {
+        struct descriptor *d = vfiles[i];
+        if (!d || d->closing || d->owner != current_owner || d->file.fd >= 0) continue;
+        ++d->refs;
+        pthread_mutex_unlock(&table_lock);
+        pthread_mutex_lock(&d->window);
+        int error = materialize(d);
+        pthread_mutex_unlock(&d->window);
+        release(d);
+        if (error) return error;
+        pthread_mutex_lock(&table_lock);
+    }
+    pthread_mutex_unlock(&table_lock);
+    return 0;
+}
+
 void __pacha_files_select(int port, uint64_t owner, unsigned mask)
 {
     extern void __pacha_files_disconnect(void);
     if (current_owner != owner) {
+        /* スレッド切替では旧登録がまだ有効な間に引き継ぐ。 */
+        if (__pacha_files_prepare_change()) _Exit(126);
         __pacha_files_disconnect();
         __pacha_files_port = port;
         current_owner = owner;
@@ -48,6 +87,10 @@ static int bind_current(struct descriptor *descriptor)
 {
     if (!use_shared_mask || descriptor->owner == current_owner) {
         return 0;
+    }
+
+    if (descriptor->file.fd < 0) {
+        return -EACCES;
     }
 
     int error = file_rebind(&descriptor->file, __pacha_files_port);
@@ -83,7 +126,13 @@ static long descriptor_io(struct open_file *file, kb2_fs_request_t q, const void
 static struct descriptor *acquire(int fd, int closing, int *retired)
 {
     pthread_mutex_lock(&table_lock);
-    struct descriptor *d = (unsigned)fd < capacity ? files[fd] : NULL;
+    struct descriptor *d = NULL;
+    if (fd >= VIRTUAL_FD_BASE) {
+        size_t idx = (size_t)(fd - VIRTUAL_FD_BASE);
+        if (idx < vcapacity) d = vfiles[idx];
+    } else if ((unsigned)fd < capacity) {
+        d = files[fd];
+    }
     if (d && d->closing) {
         if (retired) *retired = 1;
         d = NULL;
@@ -104,11 +153,23 @@ static int release(struct descriptor *d)
     int last = !--d->refs;
     pthread_mutex_unlock(&table_lock);
     if (!last) return 0;
-    int fd = d->file.fd;
-    int rc = file_close(&d->file);
+    int key = d->key;
+    int rc;
+    if (d->file.fd >= 0) {
+        rc = file_close(&d->file);
+    } else {
+        rc = (int)__pacha_exchange(
+            (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_CLOSE, .handle = d->file.handle},
+            NULL, 0, NULL, 0);
+    }
     pthread_mutex_lock(&table_lock);
     /* close直後に同じ番号が再発行された場合は新しい登録を残す。 */
-    if (files[fd] == d) files[fd] = NULL;
+    if (key >= VIRTUAL_FD_BASE) {
+        size_t idx = (size_t)(key - VIRTUAL_FD_BASE);
+        if (idx < vcapacity && vfiles[idx] == d) vfiles[idx] = NULL;
+    } else if ((unsigned)key < capacity && files[key] == d) {
+        files[key] = NULL;
+    }
     pthread_mutex_unlock(&table_lock);
     pthread_mutex_destroy(&d->window);
     free(d);
@@ -120,6 +181,7 @@ static long remember(struct open_file f, uint64_t owner)
     struct descriptor *d = calloc(1, sizeof *d);
     if (!d) goto failed;
     d->file = f;
+    d->key = f.fd;
     d->owner = owner;
     d->refs = 1;
     pthread_mutex_init(&d->window, NULL);
@@ -145,6 +207,95 @@ static long remember(struct open_file f, uint64_t owner)
 failed:
     file_close(&f);
     return -ENOMEM;
+}
+
+static long remember_virtual(uint64_t handle, uint64_t owner)
+{
+    struct descriptor *d = calloc(1, sizeof *d);
+    if (!d) goto failed;
+    d->file = (struct open_file){.fd = PACHA_NO_FD, .handle = handle};
+    d->owner = owner;
+    d->refs = 1;
+    pthread_mutex_init(&d->window, NULL);
+    pthread_mutex_lock(&table_lock);
+    size_t idx = vcapacity;
+    for (size_t i = 0; i < vcapacity; ++i) {
+        if (!vfiles[i]) { idx = i; break; }
+    }
+    if (idx == vcapacity) {
+        size_t n = vcapacity ? vcapacity * 2 : 32;
+        struct descriptor **next = realloc(vfiles, n * sizeof *vfiles);
+        if (!next) {
+            pthread_mutex_unlock(&table_lock);
+            pthread_mutex_destroy(&d->window);
+            free(d);
+            goto failed;
+        }
+        memset(next + vcapacity, 0, (n - vcapacity) * sizeof *next);
+        vfiles = next;
+        vcapacity = n;
+    }
+    d->key = VIRTUAL_FD_BASE + (int)idx;
+    vfiles[idx] = d;
+    pthread_mutex_unlock(&table_lock);
+    return d->key;
+failed:
+    (void)__pacha_exchange(
+        (kb2_fs_request_t){.opcode = KB2_FILESYSTEM_OP_CLOSE, .handle = handle},
+        NULL, 0, NULL, 0);
+    return -ENOMEM;
+}
+
+static long open_path_direct(int dir, const char *path, unsigned flags, unsigned mode)
+{
+    if (!path) return -EFAULT;
+    if (!*path) return -ENOENT;
+    if (flags & O_PATH) {
+        flags &= O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY;
+        mode = 0;
+    }
+    size_t n = strnlen(path, FILE_PATH_MAX);
+    if (n == FILE_PATH_MAX) return -ENAMETOOLONG;
+
+    uint64_t dir_handle = 0;
+    struct descriptor *parent = NULL;
+    char prefixed[FILE_PATH_MAX];
+    const char *send_path = path;
+    size_t send_len = n + 1;
+
+    if (*path != '/') {
+        if (dir == AT_FDCWD) {
+            if (n + 2 > FILE_PATH_MAX) return -ENAMETOOLONG;
+            prefixed[0] = '/';
+            memcpy(prefixed + 1, path, n + 1);
+            send_path = prefixed;
+            send_len = n + 2;
+        } else {
+            parent = acquire(dir, 0, NULL);
+            if (!parent) return -EBADF;
+            int rc = bind_current(parent);
+            if (!rc && parent->owner != current_owner) rc = -EACCES;
+            if (rc) {
+                release(parent);
+                return rc;
+            }
+            dir_handle = parent->file.handle;
+        }
+    }
+
+    kb2_fs_request_t q = {
+        .opcode = KB2_FILESYSTEM_OP_OPENAT2,
+        .handle = dir_handle,
+        .flags = flags,
+        .mode = ((flags & O_CREAT) || (flags & O_TMPFILE) == O_TMPFILE) ? (mode & 07777) : 0,
+        .umask = creation_mask,
+        .path = {KB2_FILESYSTEM_REQUEST_SIZE, send_len},
+    };
+    uint64_t handle = 0;
+    long rc = __pacha_exchange_open(q, send_path, send_len, &handle);
+    if (parent) release(parent);
+    if (rc < 0) return rc;
+    return remember_virtual(handle, current_owner);
 }
 
 static int open_path(int dir, const char *path, unsigned flags, unsigned mode,
@@ -186,6 +337,59 @@ static int open_path(int dir, const char *path, unsigned flags, unsigned mode,
     }
 
     release(parent);
+    return rc;
+}
+
+static void stat_from_statx(const uint8_t *x, struct stat *out)
+{
+    uint32_t blksize, nlink, uid, gid, rmajor, rminor, major, minor;
+    uint16_t mode;
+    uint64_t ino, size, blocks;
+    int64_t atime_s, ctime_s, mtime_s;
+    uint32_t atime_ns, ctime_ns, mtime_ns;
+    memcpy(&blksize, x + KB2_FILESYSTEM_STATX_BLKSIZE_OFFSET, sizeof blksize);
+    memcpy(&nlink, x + KB2_FILESYSTEM_STATX_NLINK_OFFSET, sizeof nlink);
+    memcpy(&uid, x + KB2_FILESYSTEM_STATX_UID_OFFSET, sizeof uid);
+    memcpy(&gid, x + KB2_FILESYSTEM_STATX_GID_OFFSET, sizeof gid);
+    memcpy(&mode, x + KB2_FILESYSTEM_STATX_MODE_OFFSET, sizeof mode);
+    memcpy(&ino, x + KB2_FILESYSTEM_STATX_INO_OFFSET, sizeof ino);
+    memcpy(&size, x + KB2_FILESYSTEM_STATX_SIZE_OFFSET, sizeof size);
+    memcpy(&blocks, x + KB2_FILESYSTEM_STATX_BLOCKS_OFFSET, sizeof blocks);
+    memcpy(&atime_s, x + KB2_FILESYSTEM_STATX_ATIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_SECONDS_OFFSET, sizeof atime_s);
+    memcpy(&atime_ns, x + KB2_FILESYSTEM_STATX_ATIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_NANOSECONDS_OFFSET, sizeof atime_ns);
+    memcpy(&ctime_s, x + KB2_FILESYSTEM_STATX_CTIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_SECONDS_OFFSET, sizeof ctime_s);
+    memcpy(&ctime_ns, x + KB2_FILESYSTEM_STATX_CTIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_NANOSECONDS_OFFSET, sizeof ctime_ns);
+    memcpy(&mtime_s, x + KB2_FILESYSTEM_STATX_MTIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_SECONDS_OFFSET, sizeof mtime_s);
+    memcpy(&mtime_ns, x + KB2_FILESYSTEM_STATX_MTIME_OFFSET + KB2_FILESYSTEM_STATX_TIMESTAMP_NANOSECONDS_OFFSET, sizeof mtime_ns);
+    memcpy(&rmajor, x + KB2_FILESYSTEM_STATX_RDEV_MAJOR_OFFSET, sizeof rmajor);
+    memcpy(&rminor, x + KB2_FILESYSTEM_STATX_RDEV_MINOR_OFFSET, sizeof rminor);
+    memcpy(&major, x + KB2_FILESYSTEM_STATX_DEV_MAJOR_OFFSET, sizeof major);
+    memcpy(&minor, x + KB2_FILESYSTEM_STATX_DEV_MINOR_OFFSET, sizeof minor);
+    *out = (struct stat){
+        .st_dev = makedev(major, minor),
+        .st_ino = ino,
+        .st_mode = mode,
+        .st_nlink = nlink,
+        .st_uid = uid,
+        .st_gid = gid,
+        .st_rdev = makedev(rmajor, rminor),
+        .st_size = (off_t)size,
+        .st_blksize = blksize,
+        .st_blocks = (blkcnt_t)blocks,
+        .st_atim = {atime_s, atime_ns},
+        .st_mtim = {mtime_s, mtime_ns},
+        .st_ctim = {ctime_s, ctime_ns},
+    };
+}
+
+static long metadata(long n, int dir, const char *path, long c, long d, long e);
+
+static long stat_direct(int dir, const char *path, int flags, struct stat *out)
+{
+    if (!path || !out) return -EFAULT;
+    uint8_t x[KB2_FILESYSTEM_STATX_SIZE];
+    long rc = metadata(SYS_statx, dir, path, flags, 0x7ff, (long)x);
+    if (!rc) stat_from_statx(x, out);
     return rc;
 }
 
@@ -233,8 +437,19 @@ static int encode_path(struct path_args *args, kb2_fs_request_t *q, unsigned ind
         if (index && q->opcode != KB2_FILESYSTEM_OP_SYMLINKAT) q->second_handle = d->file.handle;
         else q->handle = d->file.handle;
     }
-    if (!path || !*path) return q->flags & AT_EMPTY_PATH ||
-        (!path && q->opcode == KB2_FILESYSTEM_OP_UTIMENSAT) ? 0 : -ENOENT;
+    if (!path || !*path) {
+        /* linkat(fd, "", ..., AT_EMPTY_PATH) names the inode held by fd.
+         * FileD uses a zero-length span for a missing path, so send the
+         * terminating NUL explicitly. The destination must always be named. */
+        if (q->opcode == KB2_FILESYSTEM_OP_LINKAT) {
+            if (index || !path || !(q->flags & AT_EMPTY_PATH)) return -ENOENT;
+            q->path = (kb2_fs_span_t){KB2_FILESYSTEM_REQUEST_SIZE + args->used, 1};
+            args->bytes[args->used++] = 0;
+            return 0;
+        }
+        return q->flags & AT_EMPTY_PATH ||
+            (!path && q->opcode == KB2_FILESYSTEM_OP_UTIMENSAT) ? 0 : -ENOENT;
+    }
     size_t root = relative && dir == AT_FDCWD;
     size_t n = root + strnlen(path, FILE_PATH_MAX) + 1;
     if (n > FILE_PATH_MAX) return -ENAMETOOLONG;
@@ -314,19 +529,61 @@ static long metadata(long n, int dir, const char *path, long c, long d, long e)
     return path_exchange(q, dir, path, 0, NULL, times, out, out ? KB2_FILESYSTEM_STATX_SIZE : 0);
 }
 
+static long transfer_once(struct open_file *file, unsigned op, void *buf, size_t length, long offset)
+{
+    kb2_fs_request_t q = {
+        .opcode = op,
+        .handle = file->handle,
+        .offset = offset,
+        .length = length,
+    };
+    long rc;
+    if (op == KB2_FILESYSTEM_OP_WRITE || op == KB2_FILESYSTEM_OP_PWRITE) {
+        q.data = (kb2_fs_span_t){KB2_FILESYSTEM_REQUEST_SIZE, length};
+        rc = descriptor_io(file, q, buf, length, NULL, 0);
+    } else {
+        rc = descriptor_io(file, q, NULL, 0, buf, length);
+    }
+    return rc > (long)length ? -EPROTO : rc;
+}
+
+/* 共有窓の境界は呼出側には見せない。実際に短い書き込みが起きた場合や
+ * 途中で失敗した場合は、完了した分だけを返す。送信済みの範囲は再送しない。 */
 static long transfer(struct open_file *file, unsigned op, void *buf, size_t length, long offset)
 {
     if (offset < 0) return -EINVAL;
     if (!length) return 0;
     if (!buf) return -EFAULT;
-    int write = op == KB2_FILESYSTEM_OP_WRITE || op == KB2_FILESYSTEM_OP_PWRITE;
-    size_t limit = FILE_WINDOW - KB2_FILESYSTEM_REQUEST_SIZE;
-    if (length > limit) length = limit;
-    kb2_fs_request_t q = {.opcode = op, .handle = file->handle, .offset = offset, .length = length};
-    if (write) q.data = (kb2_fs_span_t){KB2_FILESYSTEM_REQUEST_SIZE, length};
-    long rc = write ? descriptor_io(file, q, buf, length, NULL, 0)
-                    : descriptor_io(file, q, NULL, 0, buf, length);
-    return rc > (long)length ? -EPROTO : rc;
+    if (length > INT64_MAX) return -EINVAL;
+
+    const size_t limit = FILE_WINDOW - KB2_FILESYSTEM_REQUEST_SIZE;
+    /* 追加の読み取りは新たにブロックし得る。ディレクトリも一応答ずつ返す。 */
+    if (op != KB2_FILESYSTEM_OP_WRITE && op != KB2_FILESYSTEM_OP_PWRITE) {
+        /* 同じ資格情報の専用キューでは通常端点の共有窓を経由しない。 */
+        size_t room = limit;
+        if ((op == KB2_FILESYSTEM_OP_READ || op == KB2_FILESYSTEM_OP_PREAD) &&
+            ((struct descriptor *)file)->owner == current_owner)
+            room = 64 * 1024;
+        return transfer_once(file, op, buf, length < room ? length : room, offset);
+    }
+
+    size_t done = 0;
+    while (done < length) {
+        size_t bytes = length - done;
+        if (bytes > limit) bytes = limit;
+
+        long n = transfer_once(file, op, (unsigned char *)buf + done, bytes, offset);
+        if (n < 0) return done ? (long)done : n;
+        done += n;
+        if ((size_t)n < bytes) break;
+
+        /* write の位置は VFS が進める。pwrite の位置だけをここで進める。 */
+        if (op == KB2_FILESYSTEM_OP_PWRITE) {
+            if (n > INT64_MAX - offset) break;
+            offset += n;
+        }
+    }
+    return done;
 }
 
 static long vector_io(struct open_file *file, struct iovec *v, long count, unsigned op)
@@ -348,8 +605,10 @@ static long operate(struct descriptor *d, long n, long a, long b, long c, long f
     kb2_fs_request_t q = {.handle = file->handle};
     switch (n) {
     case SYS_dup: {
+        int rc = materialize(d);
+        if (rc) return rc;
         struct open_file copy;
-        int rc = file_dup(file, &copy);
+        rc = file_dup(file, &copy);
         return rc ? rc : remember(copy, d->owner);
     }
     case SYS_read: return transfer(file, KB2_FILESYSTEM_OP_READ, (void *)b, c, 0);
@@ -359,7 +618,20 @@ static long operate(struct descriptor *d, long n, long a, long b, long c, long f
     case SYS_getdents64: return transfer(file, KB2_FILESYSTEM_OP_GETDENTS64, (void *)b, c, 0);
     case SYS_readv: return vector_io(file, (void *)b, c, KB2_FILESYSTEM_OP_READ);
     case SYS_writev: return vector_io(file, (void *)b, c, KB2_FILESYSTEM_OP_WRITE);
-    case SYS_fstat: return attributes(file, (void *)b);
+    case SYS_fstat: {
+        if (!b) return -EFAULT;
+        if (d->owner == current_owner) {
+            uint8_t x[KB2_FILESYSTEM_STATX_SIZE];
+            q.opcode = KB2_FILESYSTEM_OP_STATX;
+            q.flags = AT_EMPTY_PATH;
+            q.mask = 0x7ff;
+            long rc = descriptor_io(file, q, NULL, 0, x, sizeof x);
+            if (!rc) stat_from_statx(x, (struct stat *)b);
+            return rc;
+        }
+        int rc = materialize(d);
+        return rc ? rc : attributes(file, (void *)b);
+    }
     case SYS_fcntl:
         if (b != F_GETFL && b != F_SETFL) return -EOPNOTSUPP;
         q.opcode = KB2_FILESYSTEM_OP_FCNTL;
@@ -395,7 +667,12 @@ static long operate(struct descriptor *d, long n, long a, long b, long c, long f
         q.opcode = KB2_FILESYSTEM_OP_FTRUNCATE;
         q.offset = b;
         break;
-    case SYS_mmap: return __pacha_file_map(file, a, b, c, fourth, offset);
+    case SYS_mmap: {
+        if (d->file.fd < 0 && d->owner == current_owner && (fourth & MAP_TYPE) == MAP_PRIVATE)
+            return __pacha_file_map_handle(__pacha_files_port, d->file.handle, a, b, c, fourth, offset);
+        int rc = materialize(d);
+        return rc ? rc : __pacha_file_map(file, a, b, c, fourth, offset);
+    }
     default: return -ENOSYS;
     }
     return descriptor_io(file, q, NULL, 0, NULL, 0);
@@ -415,6 +692,13 @@ int __pachaos_files(long n, long a, long b, long c, long d, long e, long f, long
     switch (n) {
     case SYS_open:
     case SYS_openat: {
+        if (use_shared_mask) {
+            long fd = open_path_direct(a, (void *)b, c, d);
+            if (fd != -ENOTSUP) {
+                *value = fd;
+                return 1;
+            }
+        }
         int rc = open_path(a, (void *)b, c, d, &file);
         *value = rc ? rc : remember(file, current_owner);
         return 1;
@@ -428,10 +712,7 @@ int __pachaos_files(long n, long a, long b, long c, long d, long e, long f, long
             break;
         }
         if (d & ~AT_SYMLINK_NOFOLLOW) return 0;
-        int flags = O_PATH | (d & AT_SYMLINK_NOFOLLOW ? O_NOFOLLOW : 0);
-        int rc = open_path(a, (void *)b, flags, 0, &file);
-        *value = rc ? rc : attributes(&file, (void *)c);
-        if (!rc) file_close(&file);
+        *value = stat_direct(a, (const char *)b, d, (struct stat *)c);
         return 1;
     }
     case SYS_readlink:
@@ -523,6 +804,12 @@ int __pachaos_files(long n, long a, long b, long c, long d, long e, long f, long
     }
     if (n == SYS_close) {
         *value = release(desc);
+    } else if ((n == SYS_pread64 || n == SYS_pwrite64) &&
+               desc->file.fd < 0 && desc->owner == current_owner) {
+        /* 軽量仮想 FD のオフセット明示 I/O は共有窓を使わずスレッド別
+         * Direct Queue へ直接流せるため、FD 単位の窓ロックを省く。 */
+        *value = operate(desc, n, a, b, c, d, f);
+        release(desc);
     } else {
         pthread_mutex_lock(&desc->window);
         *value = bind_current(desc);
@@ -541,9 +828,16 @@ void __pacha_files_detach(int fd)
 {
     struct descriptor *d = acquire(fd, 1, NULL);
     if (!d) return;
-    files[fd] = NULL;
-    file_unmap(d->file.window);
-    pacha_sys_fd_close(fd);
+    if (fd >= VIRTUAL_FD_BASE) {
+        size_t idx = (size_t)(fd - VIRTUAL_FD_BASE);
+        if (idx < vcapacity && vfiles[idx] == d) vfiles[idx] = NULL;
+    } else if ((unsigned)fd < capacity && files[fd] == d) {
+        files[fd] = NULL;
+    }
+    if (d->file.fd >= 0) {
+        file_unmap(d->file.window);
+        pacha_sys_fd_close(d->file.fd);
+    }
     pthread_mutex_destroy(&d->window);
     free(d);
 }
@@ -573,10 +867,13 @@ int __pacha_files_offer(int fd, struct file_ticket *ticket)
     }
 
     pthread_mutex_lock(&d->window);
-    struct file_request request = {.op = FILE_OFFER};
-    int error = file_call(&d->file, request, NULL);
+    int error = materialize(d);
     if (!error) {
-        memcpy(ticket, d->file.window, sizeof *ticket);
+        struct file_request request = {.op = FILE_OFFER};
+        error = file_call(&d->file, request, NULL);
+        if (!error) {
+            memcpy(ticket, d->file.window, sizeof *ticket);
+        }
     }
 
     pthread_mutex_unlock(&d->window);
@@ -590,18 +887,22 @@ int __pacha_files_export(int fd, struct ipc_inbox *box, uint64_t *handle)
     if (!d) return -EBADF;
     int rc = bind_current(d);
     if (!rc) {
-        rc = file_export(&d->file, box, handle);
+        pthread_mutex_lock(&d->window);
+        rc = materialize(d);
+        if (!rc) {
+            rc = file_export(&d->file, box, handle);
+        }
+        pthread_mutex_unlock(&d->window);
     }
     release(d);
     return rc;
 }
 
-int __pacha_files_import(struct ipc_inbox *box, uint64_t handle, int peek)
+static int import_file(struct ipc_inbox *box, uint64_t handle, int peek, uint64_t owner)
 {
     struct open_file file;
     int rc = file_import(box, &file);
     if (rc) return rc;
-    /* 送信者と受信者の資格情報が異なり得る。操作は受け取った端点に限定する。 */
     file.handle = handle;
     if (peek) {
         /* キュー上の端点に FILE_CLOSE を送ると本受信が壊れる。
@@ -613,5 +914,39 @@ int __pacha_files_import(struct ipc_inbox *box, uint64_t handle, int peek)
         if (rc) return rc;
         file = copy;
     }
-    return remember(file, 0);
+    return remember(file, owner);
+}
+
+int __pacha_files_import(struct ipc_inbox *box, uint64_t handle, int peek)
+{
+    /* SCM_RIGHTS の送信者と受信者は別の登録を使い得る。 */
+    return import_file(box, handle, peek, 0);
+}
+
+/* FileD が受信側の登録へ複製した端点だけが対象。 */
+int __pacha_files_inherit(struct ipc_inbox *box, uint64_t handle, uint64_t owner)
+{
+    return import_file(box, handle, 0, owner);
+}
+
+/* ハンドルの再登録と実行許可の照会を同じ窓の排他内で行う。 */
+int __pacha_file_code(int fd, long offset, size_t length)
+{
+    struct descriptor *d = acquire(fd, 0, NULL);
+    if (!d)
+        return -EBADF;
+
+    pthread_mutex_lock(&d->window);
+    int rc = bind_current(d);
+    if (!rc && d->file.fd < 0 && d->owner == current_owner)
+        rc = file_code_handle(__pacha_files_port, d->file.handle, offset, length);
+    else {
+        if (!rc)
+            rc = materialize(d);
+        if (!rc)
+            rc = file_code(&d->file, offset, length);
+    }
+    pthread_mutex_unlock(&d->window);
+    release(d);
+    return rc;
 }

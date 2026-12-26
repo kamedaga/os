@@ -28,6 +28,7 @@ uint64_t rtc_timestamp(uint8_t mode, const uint8_t fields[6]);
 uint32_t apic_countdown(uint64_t ns, uint64_t rate);
 void clock_parameters(uint64_t *, uint64_t *);
 uint64_t now(void);
+void clock_enable(void);
 void clock_arm(uint64_t deadline);
 void send_ipi(uint32_t index, unsigned vector);
 bool kernel_irq(uint64_t vector);

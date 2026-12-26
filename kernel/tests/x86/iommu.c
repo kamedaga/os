@@ -9,7 +9,11 @@
 struct pci_function functions[DEVICE_SLOTS];
 struct device_bus pci_bus = {.count = 2};
 static _Alignas(PAGE_SIZE) struct descriptor queue[256];
-static _Alignas(PAGE_SIZE) uint64_t word, tables[34][512];
+enum {
+    entries = PAGE_SIZE / sizeof(uint64_t),
+    leaf_count = entries - DMA_BASE / (entries * PAGE_SIZE),
+};
+static _Alignas(PAGE_SIZE) uint64_t word, tables[2 + leaf_count][entries];
 static volatile uint64_t head = 4080, tail = 4080;
 static uint64_t time_ns, root;
 static unsigned token, reports;
@@ -74,14 +78,17 @@ static void check_pages(const struct dma_ops *ops)
         .range = {2 * DMA_BASE - PAGE_SIZE, 2 * PAGE_SIZE},
         .mapping = {.count = 2, .pins = pins, .direction = PACHA_FROM_DEVICE},
     };
-    struct dma_domain domain = {.limit = DMA_LIMIT, .maps = &d, .tables = tables};
-    assert(ops->bytes(&functions[0].slot, DMA_LIMIT) == sizeof tables);
+    struct dma_domain domain = {.limit = ops->window_bytes, .maps = &d, .tables = tables};
+    assert(DMA_BASE + ops->window_bytes == (UINT64_C(1) << 30));
+    assert(ops->bytes(&functions[0].slot, ops->window_bytes) == sizeof tables);
     assert(ops->bytes(&functions[0].slot, PAGE_SIZE) == 3 * PAGE_SIZE);
     memset(tables, 0xff, sizeof tables);
     assert(change(0, &domain, 1) == AGAIN && tail == 0 && queue[255].lo == 2);
     assert(root == (uintptr_t)tables);
+    uint64_t directory_flags = (UINT64_C(3) << 61) | (1 << 9) | 1;
+    assert(tables[1][entries - 1] == ((uintptr_t)tables[1 + leaf_count] | directory_flags));
     uint64_t flags = (UINT64_C(2) << 61) | 1;
-    for (unsigned i = 0; i < 32 * 512; ++i) {
+    for (unsigned i = 0; i < ops->window_bytes / PAGE_SIZE; ++i) {
         uint64_t expected = i == 511 ? flags | ram.physical :
                             i == 512 ? flags | (ram.physical + 2 * PAGE_SIZE) : 0;
         assert(tables[2 + i / 512][i % 512] == expected);
@@ -94,10 +101,11 @@ static void check_pages(const struct dma_ops *ops)
     word = token;
     assert(change(0, &domain, 1) == OK);
     assert(ops->master(&functions[0].slot, true) == OK && functions[0].dma_on);
-    /* 既存の境界を跨ぐ写像は追加・撤去の途中も維持する。 */
+    /* pool末尾の追加・撤去中も既存の境界を跨ぐ写像は維持する。 */
+    const unsigned last = ops->window_bytes / PAGE_SIZE - 1;
     d.mapping.published = true;
     struct device extra = {
-        .range = {DMA_BASE, PAGE_SIZE},
+        .range = {DMA_BASE + ops->window_bytes - PAGE_SIZE, PAGE_SIZE},
         .mapping = {.count = 1, .pins = pins, .direction = PACHA_FROM_DEVICE},
     };
     d.mapping.next = &extra;
@@ -106,7 +114,7 @@ static void check_pages(const struct dma_ops *ops)
         domain.removing = i ? &extra : NULL;
         assert(change(0, &domain, 10 + i) == AGAIN);
         assert(functions[0].dma_on && !functions[0].blocked);
-        assert(tables[2][0] == (i ? 0 : (flags | ram.physical)));
+        assert(tables[2 + last / entries][last % entries] == (i ? 0 : (flags | ram.physical)));
         assert(tables[2][511] == (flags | ram.physical));
         assert(tables[3][0] == (flags | (ram.physical + 2 * PAGE_SIZE)));
         head = tail;
@@ -154,10 +162,29 @@ static void secondary_context(struct iommu unit)
     word = token;
     head = tail;
     assert(change(1, &domain, 5) == OK);
-    assert(change(1, NULL, 6) == AGAIN);
+    assert(s->dma->master(s, true) == OK);
+    domain.state = DMA_ON;
+    d.mapping.published = true;
+    struct device extra = {
+        .range = {DMA_BASE + PAGE_SIZE, PAGE_SIZE},
+        .mapping = {.count = 1, .pins = &pin, .direction = PACHA_TO_DEVICE},
+    };
+    d.mapping.next = &extra;
+    unit.add_without_invalidation = true;
+    uint64_t previous = tail;
+    assert(change(1, &domain, 6) == OK && tail == previous);
+    assert(tables[4][1] == tables[4][0]);
+    extra.mapping.published = true;
+    domain.removing = &extra;
+    assert(change(1, &domain, 7) == AGAIN && tail != previous && !tables[4][1]);
+    word = token;
+    assert(change(1, &domain, 7) == AGAIN);
+    head = tail;
+    assert(change(1, &domain, 7) == OK);
+    assert(change(1, NULL, 8) == AGAIN);
     word = token;
     head = tail;
-    assert(change(1, NULL, 6) == OK && s->dma->master(s, false) == OK);
+    assert(change(1, NULL, 8) == OK && s->dma->master(s, false) == OK);
 }
 
 static void independent_queues(void)

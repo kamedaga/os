@@ -366,16 +366,21 @@ static _Noreturn void client(int endpoint)
     finish(0);
 }
 
+static void reserve_fds(unsigned count)
+{
+    struct pacha_table_info table;
+    struct pacha_value capacity = {0};
+    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
+    capacity.value = table.capacity - table.free + count;
+    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
+}
+
 static void conversations(void)
 {
     unsigned pairs = cpu_count() >= 4 ? 2 : 1;
     /* 各組が端点二つ、Thread二つ、返信先のFD一つを同時に使う。
      * 起動時の管理FDの数に依存せず、clone用の一枠も先に確保する。 */
-    struct pacha_table_info table;
-    struct pacha_value capacity = {0};
-    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
-    capacity.value = table.capacity - table.free + 1 + 5 * pairs;
-    REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_TABLE, NONE, INPUT(capacity), OUTPUT(table)) == 0);
+    reserve_fds(1 + 5 * pairs);
 
     struct pacha_pair ends[2];
     int servers[2], clients[2];
@@ -459,6 +464,9 @@ static void stress(void)
     REQUIRE(invoke(PACHA_SYS_IPC, PACHA_IPC_PAIR, NONE, INPUT(create), OUTPUT(ends)) == 0);
     load->endpoint = ends.first;
     load->marker = 0;
+    /* 最後のThread作成時は全員のThread FDと最後の子Task FDが共存する。
+     * 受信中はその子Taskの枠を返信FDに再利用できる。 */
+    reserve_fds(cpus + 1);
     for (unsigned left = STRESS_ROUNDS; left; left -= load->rounds) {
         load->rounds = left < GROUP_ROUNDS ? left : GROUP_ROUNDS;
         int threads[MAX_WORKERS];

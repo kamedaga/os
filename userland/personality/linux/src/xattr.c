@@ -12,13 +12,14 @@ int __pacha_file_handle(int, uint64_t *);
 long __pacha_exchange(kb2_fs_request_t, const void *, size_t, void *, size_t);
 
 enum { NAME_BYTES = 256, VALUE_BYTES = 65536 };
-enum { STORAGE, CONTROLLING_TTY, PTY_SLAVE };
+enum { STORAGE, TERMINAL_ATTRIBUTE };
 
 /* x86_64 では各操作の syscall が path, lpath, fd の順に並ぶ。 */
 static const unsigned operations[] = {FS_XATTR_SET, FS_XATTR_GET, FS_XATTR_LIST,
                                       FS_XATTR_REMOVE};
 
-static int target(registers *r, kb2_fs_request_t *request, char *path)
+static int target(registers *r, kb2_fs_request_t *request, char *path,
+                  struct terminal_ref *tty)
 {
     switch (r->rax) {
     case SYS_flistxattr:
@@ -27,11 +28,13 @@ static int target(registers *r, kb2_fs_request_t *request, char *path)
     case SYS_fremovexattr: {
         int native = native_file(r->rdi);
         struct description *s = description_for(r->rdi);
-        if (s && s->file && s->file->device == DEV_TTY) {
-            return PTY_SLAVE;
+        if (s && s->kind == TERMINAL) {
+            *tty = s->state->terminal;
+            return TERMINAL_ATTRIBUTE;
         }
         if (!s && native >= 0 && native < 3 && launch_info()->terminal) {
-            return PTY_SLAVE;
+            tty->number = 0;
+            return TERMINAL_ATTRIBUTE;
         }
         if (native < 3) {
             return file_identity(r->rdi) ? -EOPNOTSUPP : -EBADF;
@@ -57,11 +60,11 @@ static int target(registers *r, kb2_fs_request_t *request, char *path)
     }
 
     int error = resolve_path(AT_FDCWD, name, path);
-    if (error > 0 && !strcmp(path, PTY_SLAVE_PATH)) {
-        return launch_info()->terminal ? PTY_SLAVE : -ENOENT;
-    }
-    if (error > 0 && !strcmp(path, "/dev/tty")) {
-        return CONTROLLING_TTY;
+    if (error > 0) {
+        tty->number = terminal_number(path);
+        if (tty->number >= 0 || !strcmp(path, "/dev/tty")) {
+            return TERMINAL_ATTRIBUTE;
+        }
     }
     if (error) {
         return error < 0 ? error : -EOPNOTSUPP;
@@ -98,7 +101,8 @@ long linux_xattr(registers *r)
     };
 
     char path[4096];
-    int destination = target(r, &request, path);
+    struct terminal_ref tty = {0};
+    int destination = target(r, &request, path, &tty);
     if (destination < 0) {
         return destination;
     }
@@ -138,7 +142,7 @@ long linux_xattr(registers *r)
     }
 
     if (destination != STORAGE) {
-        return tty_xattr(op, destination == CONTROLLING_TTY, attr, value, size, r->r8);
+        return tty_xattr(op, &tty, attr, value, size, r->r8);
     }
 
     request.length = size;

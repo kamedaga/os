@@ -234,8 +234,14 @@ def interactive(expect, send, log):
     send(b"\x1dq")
 
 
+# UART にはシェルの出力とカーネルの終了通知が混ざる。終了通知が
+# マーカーを分断した場合だけ、元の出力をつないで照合する。
+THREAD_EXIT = re.compile(rb"\[\d+\.\d+\] Thread \d+ exited result=-?\d+\r?\n")
+
+
 def check(proc, scenario=interactive):
     log = bytearray()
+    raw = bytearray()
     cursor = 0
 
     def expect(marker):
@@ -248,7 +254,9 @@ def check(proc, scenario=interactive):
             data = os.read(proc.stdout.fileno(), 4096)
             if not data:
                 raise RuntimeError(f"Console closed before {marker!r}")
+            raw.extend(data)
             log.extend(data)
+            log[cursor:] = THREAD_EXIT.sub(b"", log[cursor:])
         cursor = log.index(marker, cursor) + len(marker)
 
     def send(data):
@@ -270,7 +278,7 @@ def check(proc, scenario=interactive):
                  b"BUG: Dentry", b"WARNING: CPU:", b"[storage] Call Trace:", b"filed: service failed")):
             raise RuntimeError("Unexpected console failure")
     except Exception:
-        sys.stderr.buffer.write(log[-4096:])
+        sys.stderr.buffer.write(raw[-4096:])
         raise
 
 

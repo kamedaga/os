@@ -307,7 +307,7 @@ static int inspect(struct sys_context *c, const struct device_slot *s)
     else if (i == PACHA_DMA_INFO)
         c->out.resource = (struct pacha_resource){
             .id = s->info.id, .kind = PACHA_DMA_WINDOW, .start = DMA_BASE,
-            .bytes = s->dma ? DMA_LIMIT : 0, .attributes = DMA_BATCH_BYTES,
+            .bytes = s->dma ? s->dma->window_bytes : 0, .attributes = DMA_BATCH_BYTES,
         };
     else if (i < 6 && s->bars[i].bytes)
         c->out.resource = s->bars[i];

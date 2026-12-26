@@ -74,7 +74,7 @@ int pacha_ipc_reply(pacha_fd_t fd,const struct pacha_ipc_msg *message)
     if (opcode==KB2_FILESYSTEM_OP_FILE_VMO) {
         if (expect_result<0) assert(!message->fd_count && !observed.handle);
         else {
-            assert(message->fd_count==1 && observed.handle==4096);
+            assert(message->fd_count==1 && observed.handle==0);
             assert(message->fds[0].fd==90+cache_dups && message->fds[0].rights==cache_rights);
             assert(!(message->fds[0].rights&PACHA_FD_RIGHT_MAP_WRITE));
         }
@@ -199,7 +199,7 @@ int main(void)
     cache_reply_test=1;cache_flags=FILED_FILE_VMO_EXEC|FILED_FILE_VMO_WRITE;
     opcode=KB2_FILESYSTEM_OP_FILE_VMO;reply_error=0;expect_result=4096;
     runtime.snapshots.limit=8192;runtime.snapshots.generation=runtime.storage_generation;
-    filed_snapshot_cache_put_variant(&runtime.snapshots,&cache_stat,0,8192,90,1);
+    filed_snapshot_cache_put_variant(&runtime.snapshots,&cache_stat,4096,4096,90,1);
     assert(runtime.snapshots.count==1 && cache_dups==1);
     cache_rights=base|PACHA_FD_RIGHT_MAP_EXEC;
     encode_request();assert(!filed_receive(&runtime,60));
@@ -213,7 +213,7 @@ int main(void)
     assert(cache_dups==3 && cache_closes[2]==1 && !cache_closes[0]);
     filed_snapshot_cache_clear(&runtime.snapshots);pacha_fd_close(92);
     assert(cache_closes[0]==1 && cache_closes[1]==1 && cache_closes[2]==1);
-    puts("filed cached FILE_VMO reply: containment offset, per-call noexec, no MAP_WRITE/unchecked EXEC, failed MOVE cleanup: PASS");
+    puts("filed cached FILE_VMO reply: exact executable range, per-call noexec, no MAP_WRITE/unchecked EXEC, failed MOVE cleanup: PASS");
     cache_reply_test=0;idle_test=1;
     filed_runtime_t idle={.storage_generation=1,.client_endpoint_fd=60,.unix_path_fd=-1};
     idle.snapshots.limit=4096;
@@ -252,7 +252,7 @@ int filed_storage_snapshot_pread(filed_runtime_t *rt,uint64_t handle,uint64_t of
 int pacha_fd_table(uint64_t minimum,struct pacha_fd_table_info *out)
 { assert(!minimum && idle_test);*out=(struct pacha_fd_table_info){.capacity=512,.maximum=4096,.free_slots=256};return 0; }
 
-/* relay.c asks for it only when building a FILE_VMO, which this test never does. */
+/* An exact cache hit must not build a new FILE_VMO. */
 int filed_storage_memory_backed(filed_runtime_t *rt,uint64_t handle)
 { (void)rt; (void)handle; abort(); }
 /* SERVICE_BIND for the backlight is not exercised here. */

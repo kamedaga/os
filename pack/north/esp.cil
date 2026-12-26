@@ -1,0 +1,8 @@
+; North の起動時にストレージが /run/pacha-esp に公開する検査用の二つの属性。
+(type esp_check_t)
+(roletype object_r esp_check_t)
+(context esp_check_context (system_u object_r esp_check_t (low low)))
+(genfscon sysfs /kernel/kobox_esp esp_check_context)
+(allow clients esp_check_t (dir (read search getattr open)))
+(allow clients esp_check_t (file (read write getattr open)))
+(allow clients esp_check_t (filesystem (getattr)))

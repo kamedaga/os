@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 long ph_map_queue(int fd, size_t bytes);
+size_t ph_machine_ram(void);
 int ph_ram_create(size_t size);
 long ph_window_reserve(uintptr_t requested, size_t size);
 long ph_window_reset(uintptr_t address, size_t size);

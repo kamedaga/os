@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "seccomp.h"
 #include "descriptors.h"
 #include <pthread.h>
 #include <sched.h>
@@ -11,6 +12,7 @@
  * 混ぜない。親の TID は exec 後も変わらず、fork した子には新たに割り当てる。 */
 struct worker {
     registers start;
+    struct seccomp_state *seccomp;
     int tid, port;
     struct file_table *files;
     struct local_credentials *credentials;
@@ -18,7 +20,10 @@ struct worker {
     uint64_t mask;
 };
 
-static pthread_mutex_t runtime = PTHREAD_MUTEX_INITIALIZER;
+/* poll で読み出し可能な FD を監視する側が直ちに再入すると、読み出す側が
+ * いつまでも排他区間に入れない。到着順に通し、待機中は CPU を返す。 */
+static uint32_t next_ticket, serving;
+static uint32_t turn_seq[16];
 static unsigned live = 1;
 static _Thread_local int tid;
 static _Thread_local int *clear_tid;
@@ -78,13 +83,30 @@ void thread_exec(void)
 
 void runtime_lock(void)
 {
-    pthread_mutex_lock(&runtime);
+    /* 待機者は 1 Thread に 1 枚だけで、同時に 2^32 枚は存在しない。
+     * 番号ごとの待機スロットに分けることで、解放時に次の順番の Thread だけを起こす。 */
+    uint32_t ticket = __atomic_fetch_add(&next_ticket, 1, __ATOMIC_SEQ_CST);
+    uint32_t *slot = &turn_seq[ticket & 15];
+    for (;;) {
+        uint32_t seq = __atomic_load_n(slot, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&serving, __ATOMIC_SEQ_CST) == ticket) break;
+        struct pacha_futex_wait wait = {(uintptr_t)slot, PACHA_FOREVER, seq, 0};
+        int rc = pacha_sys_futex_wait(wait);
+        if (rc && rc != PACHA_AGAIN && rc != PACHA_CANCELLED) sched_yield();
+    }
     credentials_select();
 }
 
 void runtime_unlock(void)
 {
-    pthread_mutex_unlock(&runtime);
+    /* serving 更新後に次番号の待機スロットを更新して起こす。待機側の seq 読取りと
+     * serving 確認の順序と対になるため、未登録の待機者も取りこぼさない。 */
+    uint32_t next = __atomic_add_fetch(&serving, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&next_ticket, __ATOMIC_SEQ_CST) != next) {
+        uint32_t *slot = &turn_seq[next & 15];
+        __atomic_add_fetch(slot, 1, __ATOMIC_SEQ_CST);
+        pacha_sys_futex_wake((struct pacha_wake){(uintptr_t)slot, INT32_MAX, 0});
+    }
 }
 
 int thread_id(void)
@@ -100,9 +122,11 @@ int single_thread(void)
 void thread_after_fork(void)
 {
     /* 親は FD 表を固定して clone する。親側のロック所有者は子にはいない。 */
-    runtime = (pthread_mutex_t)PTHREAD_MUTEX_INITIALIZER;
+    next_ticket = serving = 0;
+    memset(turn_seq, 0, sizeof turn_seq);
     live = 1;
     tid = 0;
+    seccomp_after_fork();
     credentials_after_fork();
     files_after_fork();
     thread_exec();
@@ -113,17 +137,18 @@ static void *start_worker(void *arg)
     struct worker child = *(struct worker *)arg;
     free(arg);
     tid = child.tid;
+    seccomp_enter_thread(child.seccomp);
     files_enter(child.files);
     thread_port(child.port);
     credentials_enter(child.credentials);
     clear_tid = child.clear;
     signal_swap(child.mask, NULL);
     /* ゲストは exit 直前に自分のスタックを解除できる。native のスタックに
-     * 戻ってから例外用スタックを返し、pthread 自身の終了処理に任せる。 */
+     * 戻ってからLPRの呼出用・例外用スタックを返し、pthread 自身の終了処理に任せる。 */
     if (!setjmp(finish)) {
         enter_linux(child.start);
     }
-    release_trap_stack();
+    release_linux_stacks();
     return NULL;
 }
 
@@ -133,6 +158,7 @@ static long clone_thread(registers *r, const registers *original)
     const unsigned optional = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID |
                               CLONE_CHILD_CLEARTID | CLONE_SYSVSEM | CLONE_DETACHED;
     unsigned long flags = r->rdi;
+    if (requests_namespace(flags)) return -EPERM;
     if ((flags & required) != required || !r->rsi) {
         return -EINVAL;
     }
@@ -178,9 +204,11 @@ static long clone_thread(registers *r, const registers *original)
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t native;
-    int rc = pthread_create(&native, &attr, start_worker, w);
+    w->seccomp = seccomp_clone(id);
+    int rc = w->seccomp ? pthread_create(&native, &attr, start_worker, w) : ENOMEM;
     pthread_attr_destroy(&attr);
     if (rc) {
+        if (w->seccomp) seccomp_drop(w->seccomp);
         job_call(LPRS_THREAD_EXIT, id, 0);
         pacha_sys_fd_close(w->port);
         files_leave(w->files);
@@ -203,6 +231,8 @@ static long clone_thread(registers *r, const registers *original)
 
 static _Noreturn void leave_thread(int status)
 {
+    /* longjmpで呼出用スタックを離れる前に、失効する配送先を解除する。 */
+    disable_linux_signals();
     release_robust();
     if (clear_tid) {
         __atomic_store_n(clear_tid, 0, __ATOMIC_RELEASE);
@@ -217,12 +247,18 @@ static _Noreturn void leave_thread(int status)
     if (tid) {
         pacha_sys_fd_close(job_port());
     }
+    seccomp_drop(NULL);
     credentials_enter(NULL);
     runtime_unlock();
     if (tid) {
         longjmp(finish, 1);
     }
     pthread_exit(NULL);
+}
+
+_Noreturn void seccomp_kill_thread(int sig)
+{
+    leave_thread(-sig);
 }
 
 /* clone3 はスタックの下端と長さ、clone は初期 RSP を受け取る。
@@ -301,7 +337,7 @@ long thread_call(registers *r)
 long linux_futex(registers *r)
 {
     enum {
-        WAKE = 1,
+        WAIT = 0, WAKE = 1,
         REQUEUE = 3,
         CMP_REQUEUE = 4,
         WAIT_BITSET = 9,
@@ -333,48 +369,37 @@ long linux_futex(registers *r)
         }
         return result < 0 ? -EINVAL : result;
     }
-    if ((op & ~REALTIME) == WAIT_BITSET || op == WAKE_BITSET) {
-        if (!(unsigned)r->r9) {
-            return -EINVAL;
-        }
-        if ((unsigned)r->r9 != UINT32_MAX) {
-            return -ENOSYS;
-        }
-        if (op == WAKE_BITSET) {
-            op = WAKE;
-        } else {
-            uint64_t end = PACHA_FOREVER;
-            if (r->r10) {
-                if (to_ns(*(struct timespec *)r->r10, &end)) {
-                    return -EINVAL;
-                }
-                if (op & REALTIME) {
-                    struct pacha_time now;
-                    if (pacha_sys_time_read((struct pacha_value){PACHA_REALTIME}, &now)) {
-                        return -EIO;
-                    }
-                    end = end <= now.ns ? 1 : monotonic_ns() + (end - now.ns);
-                }
-                if (!end) {
-                    end = 1;
-                }
+    if (op == WAKE_BITSET || (op & ~REALTIME) == WAIT_BITSET) {
+        if (!(unsigned)r->r9) return -EINVAL;
+        if ((unsigned)r->r9 != UINT32_MAX) return -ENOSYS;
+        if (op == WAKE_BITSET) op = WAKE;
+    }
+    if (op == WAIT || (op & ~REALTIME) == WAIT_BITSET) {
+        uint64_t end = PACHA_FOREVER;
+        if (r->r10) {
+            if (to_ns(*(struct timespec *)r->r10, &end)) return -EINVAL;
+            if (op & REALTIME) {
+                struct pacha_time now;
+                if (pacha_sys_time_read((struct pacha_value){PACHA_REALTIME}, &now))
+                    return -EIO;
+                end = end > now.ns ? end - now.ns : 0;
             }
-            struct pacha_futex_wait w = {r->rdi, end, r->rdx, 0};
-            runtime_unlock();
-            result = pacha_sys_futex_wait(w);
-            runtime_lock();
-            switch (result) {
-            case PACHA_AGAIN:
-                return -EAGAIN;
-            case PACHA_TIMEOUT:
-                return -ETIMEDOUT;
-            case PACHA_CANCELLED:
-                return -EINTR;
-            case PACHA_FAULT:
-                return -EFAULT;
-            default:
-                return result < 0 ? -EINVAL : result;
+            if (op == WAIT || (op & REALTIME)) {
+                if (__builtin_add_overflow(monotonic_ns(), end, &end) || end == PACHA_FOREVER)
+                    return -EOVERFLOW;
             }
+            if (!end) end = 1;
+        }
+        struct pacha_futex_wait w = {r->rdi, end, r->rdx, 0};
+        runtime_unlock();
+        result = interruptible_futex_wait(w);
+        runtime_lock();
+        switch (result) {
+        case PACHA_AGAIN: return -EAGAIN;
+        case PACHA_TIMEOUT: return -ETIMEDOUT;
+        case PACHA_CANCELLED: return -EINTR;
+        case PACHA_FAULT: return -EFAULT;
+        default: return result < 0 ? -EINVAL : result;
         }
     }
     runtime_unlock();

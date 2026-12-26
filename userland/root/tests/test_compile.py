@@ -16,6 +16,25 @@ class Profiles(unittest.TestCase):
             path.write_text('[service.a]\nimage="test.c"\n' + body)
             return parse(path)
 
+    def test_virtio_input_owner(self):
+        owner = 'virtio_input=true\n'
+        self.profile(owner + 'provides=[{name="events",fd=5,capacity=8,rights=["RECV","WAIT"]}]')
+        for invalid in ('virtio_input=1', owner + 'self=["SPAWN"]', owner + 'gpu=true',
+                        owner + '[service.b]\nimage="test.c"\n' + owner,
+                        *(owner + f'provides=[{{name="events",fd={fd},capacity=8,rights=["RECV"]}}]'
+                          for fd in (13, 14))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.profile(invalid)
+
+    def test_gpu_owner(self):
+        owner = 'self=["SPAWN"]\ngpu=true\n'
+        self.profile(owner + '[service.net]\nimage="test.c"\nself=["SPAWN"]\nnetwork=true')
+        for invalid in ('gpu=true', 'gpu=1', owner + 'storage=true', owner + 'network=true',
+                        owner + '[service.b]\nimage="test.c"\n' + owner,
+                        owner + 'provides=[{name="drm",fd=12,capacity=4,rights=["RECV"]}]'):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.profile(invalid)
+
     def test_order(self):
         plan = self.profile('after=["z"]\n[service.z]\nimage="test.c"')
         self.assertEqual(list(plan.order), ["z", "a"])

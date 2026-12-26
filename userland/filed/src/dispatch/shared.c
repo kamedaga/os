@@ -56,7 +56,15 @@ int filed_shared(filed_runtime_t *rt,
             rt->storage_generation = 0;
             rc = -EPROTO;
         } else {
-            struct file_response answer = {0};
+            struct file_response answer = {.info.size = q.length};
+            if (q.op == FILE_SNAPSHOT) {
+                /* EOF を含むページの残りは Linux のページキャッシュがゼロにする。
+                 * その次のページから先は呼出元の匿名メモリにする。 */
+                uint64_t size = response.result;
+                uint64_t available = size > (uint64_t)q.offset ? size - q.offset : 0;
+                if (available < q.length)
+                    answer.info.size = (available + 4095) & ~UINT64_C(4095);
+            }
             struct pacha_message message;
             ipc_message(&message, &answer, sizeof answer);
             ipc_attach(&message, view.fds[0].fd, rights);

@@ -19,9 +19,17 @@ if args.mode in ("root", "storage", "supervisor"):
     flags.append("-DINITIAL_SUPERVISOR")
 if args.mode == "storage":
     flags.append("-DINITIAL_STORAGE")
+    if os.environ.get("PACHA_BOOT_NETWORK") == "1":
+        flags.append("-DINITIAL_NETWORK")
+    if os.environ.get("PACHA_BOOT_INPUT") == "1":
+        flags.append("-DINITIAL_INPUT")
+    if os.environ.get("PACHA_BOOT_GPU") == "1":
+        flags.append("-DINITIAL_GPU")
     if os.environ.get("PACHA_BOOT_PCI_SERIAL") == "1":
         flags.append("-DINITIAL_SERIAL_INPUT")
         extra.append(here / "serial_input.c")
+    elif os.environ.get("PACHA_BOOT_PCI_SERIAL") == "null":
+        flags.append("-DINITIAL_NULL_INPUT")
 if args.mode == "root":
     flags.append("-DINITIAL_ROOT")
 

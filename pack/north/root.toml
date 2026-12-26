@@ -1,0 +1,51 @@
+stop_when_ready = true
+
+[service.filed]
+image = "../../.artifacts/phase3-root/filed.elf"
+self = ["SPAWN"]
+storage = true
+ready_timeout_ms = 30000
+provides = [{name="files", file_manager=true, fd=7, rights=["RECV","WAIT"], capacity=8}]
+
+[service.termd]
+image = "/sbin/termd.elf"
+loader = "filed.files"
+self = ["SPAWN"]
+ready_timeout_ms = 15000
+provides = [{name="ptmx", fd=5, rights=["RECV","WAIT"], capacity=8}]
+
+[service.netd]
+image = "../../.artifacts/phase3-root/netd.elf"
+self = ["SPAWN"]
+network = true
+ready_timeout_ms = 30000
+provides = [{name="network", fd=7, rights=["RECV","WAIT"], capacity=16}]
+
+[service.gpud]
+image = "../../.artifacts/phase3-root/gpud.elf"
+self = ["SPAWN"]
+gpu = true
+ready_timeout_ms = 60000
+provides = [{ name = "render", fd = 7, rights = ["RECV","WAIT"], capacity = 8 },
+            { name = "primary", fd = 8, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.sessiond]
+image = "/sbin/sessiond.elf"
+loader = "filed.files"
+ready_timeout_ms = 15000
+self = ["SPAWN"]
+# North の 1 GiB に加え、監督役と shell などのために 128 MiB を残す。
+sessions = {bytes=134217728, pages=294912}
+provides = [{name="control", fd=7, rights=["RECV","WAIT"], capacity=8}]
+uses = [{from="netd.network",fd=13,rights=["CALL","TRANSFER","INSPECT"]},
+        {from="gpud.primary",fd=15,rights=["CALL","TRANSFER","INSPECT"]},
+        {from="gpud.render",fd=16,rights=["CALL","TRANSFER","INSPECT"]},
+        {from="filed.files",file_rights=["POLICY"],fd=12,rights=["CALL","TRANSFER"]},
+        {from="termd.ptmx",fd=8,rights=["CALL","TRANSFER"]},
+        {from="filed.files",file_rights=["SETATTR","RENAME","GETDENTS","IDENTITY","REMOVE"],fd=9,rights=["CALL","TRANSFER"]}]
+
+[service.desktop]
+image = "../../userland/capsule/desktop.c"
+uses = [{from="sessiond.control",fd=5,rights=["CALL"]},
+        {from="termd.ptmx",fd=6,rights=["CALL"]}]
+ready_timeout_ms = 86400000

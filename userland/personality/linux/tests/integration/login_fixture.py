@@ -126,8 +126,8 @@ def install(tree):
     install_switching(tree)
     accounts(etc)
     (etc / "login.defs").write_text(
-        "ENV_PATH PATH=/bin:/usr/bin\n"
-        "ENV_SUPATH PATH=/bin:/usr/bin\n"
+        "ENV_PATH PATH=/bin:/usr/bin:/sbin:/usr/sbin\n"
+        "ENV_SUPATH PATH=/bin:/usr/bin:/sbin:/usr/sbin\n"
         "TTYGROUP tty\nTTYPERM 0600\n"
         "LOGIN_RETRIES 4\nLOGIN_TIMEOUT 120\n"
     )
@@ -135,7 +135,7 @@ def install(tree):
     policy = etc / "selinux/kobox"
     (policy / "contexts").mkdir(parents=True, exist_ok=True)
     (etc / "selinux/config").write_text("SELINUX=enforcing\nSELINUXTYPE=kobox\n")
-    (policy / "seusers").write_text("guest:system_u\n")
+    (policy / "seusers").write_text("guest:system_u\ntester:system_u\n")
     (policy / "contexts/default_contexts").write_text("system_r:login_t system_r:workload_t\n")
     for name in ("var/run/utmp", "var/log/wtmp", "var/log/btmp", "var/log/lastlog"):
         (tree / name).touch()
@@ -148,6 +148,8 @@ def ownership(tree):
         owner = {"/home/guest": 1000, "/home/tester": 1002}.get(name, 0)
         yield f"set_inode_field {name} uid {owner}"
         yield f"set_inode_field {name} gid {owner}"
+        if path.is_symlink():
+            continue
         if path.is_dir():
             yield f"set_inode_field {name} mode 040755"
         elif path.name != "shadow":

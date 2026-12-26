@@ -1,0 +1,12 @@
+; 受信と認証を担う SSH サーバーには Capsule 管理端を公開しない。
+(type sshd_t)
+(typeattributeset clients (sshd_t))
+(typeattributeset network_subjects (sshd_t))
+(allow sshd_t self (process (getcap setcap)))
+(allow sshd_t shadow_t (file (getattr open read)))
+(allow sshd_t pty_t (chr_file (open read write ioctl getattr setattr)))
+(allow sshd_t shell_exec_t (file (open read getattr map execute)))
+(typetransition sshd_t shell_exec_t process workload_t)
+(allow sshd_t workload_t (process (transition signal sigkill sigstop signull)))
+(allow workload_t sshd_t (fd (use)))
+(allow workload_t sshd_t (process (sigchld)))

@@ -14,6 +14,15 @@ source_tree="$repo_root/kobox2/linux-sandbox"
 jobs="${JOBS:-${PACGO_BUILD_JOBS:-2}}"
 canonical="$repo_root/.artifacts/kobox2-network-production-canonical"
 output="$repo_root/.artifacts/kobox2-network-production"
+profiles="$source_tree/kobox/manifest/profiles"
+profile="$profiles/network.json"
+configs=("$profiles/network.config")
+if [[ "${1:-}" == --hwsim ]]; then
+    canonical="$repo_root/.artifacts/kobox2-network-hwsim-canonical"
+    output="$repo_root/.artifacts/kobox2-network-hwsim"
+    profile="$profiles/network-hwsim.json"
+    configs+=("$profiles/network-hwsim.config")
+fi
 
 if [[ -n "${CAPOS_LINUX_LLVM18_BIN:-}" ]]; then
     PATH="$CAPOS_LINUX_LLVM18_BIN:$PATH"
@@ -28,7 +37,6 @@ fi
 mkdir -p "$canonical" "$output"
 kbuild_kconfig="$(python3 "$source_tree/kobox/boot/prepare_kconfig.py" \
     --source-tree "$source_tree" --build-dir "$canonical")"
-profile="$source_tree/kobox/manifest/profiles/network.json"
 expected_config_digest="$(sed -n 's/.*"config_sha256": "\([0-9a-f]*\)".*/\1/p' "$profile")"
 if [[ ! "$expected_config_digest" =~ ^[0-9a-f]{64}$ ]]; then
     echo 'network profile has no valid config digest' >&2
@@ -49,13 +57,13 @@ if [[ "$current_config_digest" != "$expected_config_digest" ||
       "$recorded_compiler" != "$compiler_version" ||
       "$source_tree/kobox/task/config" -nt "$canonical/.config" ||
       "$source_tree/kobox/boot/config" -nt "$canonical/.config" ||
-      "$source_tree/kobox/manifest/profiles/network.config" -nt "$canonical/.config" ]]; then
+      "${configs[0]}" -nt "$canonical/.config" || "${configs[-1]}" -nt "$canonical/.config" ]]; then
     make -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 \
         KBUILD_KCONFIG="$kbuild_kconfig" tinyconfig
     "$source_tree/scripts/kconfig/merge_config.sh" -m -r -O "$canonical" \
         "$canonical/.config" "$source_tree/kobox/task/config" \
         "$source_tree/kobox/boot/config" \
-        "$source_tree/kobox/manifest/profiles/network.config"
+        "${configs[@]}"
     make -C "$source_tree" O="$canonical" ARCH=x86 LLVM=-18 \
         KBUILD_KCONFIG="$kbuild_kconfig" olddefconfig
 fi

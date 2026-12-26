@@ -43,15 +43,15 @@ static bool ready(struct object *o, uint32_t events)
     return result;
 }
 
-static int scan(struct subscription *sub, struct pacha_watch *watches)
+static int scan(struct sys_context *c)
 {
     int count = 0;
-    for (uint32_t i = 0; i < sub->count; ++i) {
-        struct fd_key k = sub->keys[i];
-        if (!fd_current(sub->table, k))
+    for (uint32_t i = 0; i < c->in.once.watches.count; ++i) {
+        struct fd_key k = c->keys[i];
+        if (!fd_current(sys_files(c), k))
             return CANCELLED;
-        struct object *o = sub->table->slots[k.number].cap.object;
-        count += ready(o, watches[i].conditions);
+        struct object *o = sys_files(c)->slots[k.number].cap.object;
+        count += ready(o, c->watches[i].conditions);
     }
     return count;
 }
@@ -64,26 +64,37 @@ int64_t sys_recheck(struct sys_context *c)
     }
     if (c->regs.rdi != PACHA_WAIT_ONCE)
         return AGAIN;
-    int result = scan(&c->once, c->watches);
+    int result = scan(c);
     return result ? wait_complete(c->thread, c->token, result) : AGAIN;
 }
 
-static int bind_list(struct sys_context *c, struct pacha_list list, struct subscription *sub,
-                     struct fd_key *keys, struct pacha_watch *watches)
+static int64_t prepare_watches(struct sys_context *c)
 {
-    int error = sys_list(c, list, watches, sizeof *watches);
+    struct pacha_list list = c->in.once.watches;
+    if (!list.count)
+        return INVALID;
+    /* 入れ子の配列もTaskの排他だけで固定できることをコピー前に確認する。 */
+    if (c->local) {
+        if (list.count != 1 || !space_local(sys_space(c), list.address, sizeof *c->watches, false))
+            return SYS_RELOCK;
+    }
+    int error = sys_list(c, list, c->watches, sizeof *c->watches);
     if (error)
         return error;
-    uint32_t numbers[PACHA_BATCH];
     for (unsigned i = 0; i < list.count; ++i) {
-        const struct capability *cap = sys_cap(c, watches[i].fd);
+        struct pacha_watch w = c->watches[i];
+        const struct capability *cap = sys_cap(c, w.fd);
         if (!cap)
             return BAD_FD;
-        if (watch_validate(cap->object->type, watches[i].conditions))
+        if (watch_validate(cap->object->type, w.conditions))
             return INVALID;
-        numbers[i] = watches[i].fd;
     }
-    return wait_bind(sub, sys_files(c), numbers, keys, list.count);
+    for (unsigned i = 0; i < list.count; ++i) {
+        error = fd_watch(sys_files(c), c->watches[i].fd, &c->keys[i]);
+        if (error)
+            return error;
+    }
+    return OK;
 }
 
 int watch_validate(uint16_t type, uint32_t conditions)
@@ -103,6 +114,43 @@ int watch_validate(uint16_t type, uint32_t conditions)
     return OK;
 }
 
+/* 単一端点の読取りと切断は一つのロックで確定でき、成立件数も必ず1。
+ * 書込み条件は相手側のキューに属するので通常の複数条件待ちに任せる。 */
+static int64_t poll_endpoint(struct sys_context *c)
+{
+    struct fd_table *t = sys_files(c);
+    struct pacha_watch w = c->watches[0];
+    struct object *o = t->slots[w.fd].cap.object;
+    if (o->type != OBJ_ENDPOINT || (w.conditions & PACHA_WRITABLE))
+        return SYS_RELOCK;
+    struct endpoint *e = (struct endpoint *)o;
+    struct source_guard guard;
+    source_lock(&e->source, &guard);
+    uint64_t deadline = c->in.once.deadline;
+    int64_t result;
+    if (ipc_conditions(e) & w.conditions)
+        result = 1;
+    else if (!deadline)
+        result = AGAIN;
+    else if (deadline != UINT64_MAX && deadline <= c->now)
+        result = TIMEOUT;
+    else if (t->watch_count == UINT32_MAX)
+        result = LIMIT;
+    else {
+        result = source_begin(&e->source, &e->pollers, c->thread, w.conditions, deadline, c->now);
+        if (!result) {
+            /* 表の排他を解く前にcloseを編集側へ戻す。端点の寿命は
+             * source_finishまでsource.attachedが保証する。 */
+            c->thread->wait.watched_fd = w.fd;
+            ++t->watch_count;
+            c->poll_table = t;
+            result = sys_pending(c);
+        }
+    }
+    source_unlock(&guard);
+    return result;
+}
+
 int64_t sys_watch(struct sys_context *c)
 {
     if (c->regs.rdi == PACHA_WAIT_SLEEP) {
@@ -112,41 +160,28 @@ int64_t sys_watch(struct sys_context *c)
     if (c->regs.rdi != PACHA_WAIT_ONCE)
         return subscription_call(c);
 
-    struct subscription *sub = &c->once;
-    struct pacha_watch *watches = c->watches;
-    int error = bind_list(c, c->in.once.watches, sub, c->keys, watches);
+    int64_t error = prepare_watches(c);
     if (error)
         return error;
+    if (c->local)
+        return poll_endpoint(c);
+    int result = scan(c);
+    if (result)
+        return result;
     uint64_t deadline = c->in.once.deadline;
-    int result = scan(sub, watches);
-    if (!result && deadline && (deadline == UINT64_MAX || deadline > c->now)) {
-        uint64_t token;
-        result = wait_next(sub, c->thread, deadline, &token);
-        if (!result) {
-            /* 登録途中に成立した条件も拾う。以後は通知後段からsys_resumeで再検査する。 */
-            result = scan(sub, watches);
-            if (result)
-                wait_complete(c->thread, token, result);
-            wait_arm(c->thread, token, false, c->now);
-            /* 登録と取消は編集区間内。監視した端点対とストリームだけが
-             * 以後の通信時に編集側へ戻り、待機条件を再検査する。 */
-            if (c->thread->wait.state == ARMED) {
-                for (uint32_t i = 0; i < sub->count; ++i) {
-                    struct object *o = sub->table->slots[sub->keys[i].number].cap.object;
-                    uint64_t *count;
-                    if (o->type == OBJ_ENDPOINT)
-                        count = &((struct endpoint *)o)->observers;
-                    else if (o->type >= OBJ_PIPE_READ && o->type <= OBJ_TIMER)
-                        count = &((struct io_port *)o)->stream->observers;
-                    else
-                        continue;
-                    ++*count;
-                    c->observed[c->observed_count++] = count;
-                }
-            }
-            return sys_pending(c);
-        }
-    }
-    wait_unbind(sub);
-    return result ? result : deadline ? TIMEOUT : AGAIN;
+    if (!deadline)
+        return AGAIN;
+    if (deadline != UINT64_MAX && deadline <= c->now)
+        return TIMEOUT;
+    if (c->in.once.watches.count > UINT32_MAX - sys_files(c)->watch_count)
+        return LIMIT;
+
+    uint64_t token;
+    error = wait_begin(c->thread, deadline, &token);
+    if (error)
+        return error;
+    /* 編集区間では最初の検査から登録完了までFDの置換も通信も進まない。 */
+    watch_once_attach(c);
+    wait_arm(c->thread, token, false, c->now);
+    return sys_pending(c);
 }

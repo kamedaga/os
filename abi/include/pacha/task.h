@@ -23,7 +23,14 @@ struct pacha_context {
 };
 struct pacha_replace { int32_t image; uint32_t reserved; struct pacha_context context; };
 struct pacha_context_io { uint32_t write, reserved; struct pacha_context context; };
+/* ENTER は鍵0のデータアクセスを禁止して context へ移る。次の SYSCALL は
+ * native 操作を行わず、登録時の GS と鍵を復元し handler へ戻る。
+ * RCX/R11 は SYSCALL の復帰先とフラグ。RSP と FS は実行側の値。 */
+struct pacha_domain { uint64_t handler; struct pacha_context context; };
 struct pacha_tls { uint64_t fs, gs; };
+/* thread.signal_defer は自スレッドの指定した待機中だけ非同期信号を保留する。
+ * 0で既定の取消動作に戻す。終了要求・期限・同期例外には影響しない。 */
+enum pacha_signal_defer { PACHA_DEFER_IPC = 1, PACHA_DEFER_WAIT = 2 };
 struct pacha_signal { uint64_t number, value; };
 /* 登録時はhandlerと代替スタック上端restoreを指定する。handlerが0で
  * restoreが非ゼロなら、配送時にRDIで受け取ったフレームから復帰する。 */

@@ -46,6 +46,7 @@ struct ph_image {
     void *direct;            /* Direct-map view of the entire RAM VMO. */
     size_t size;
     size_t ram_size;         /* Immutable actual allocation after image_open. */
+    bool disk_root;
     pacha_fd_t ram_fd;
     unsigned char *ram_cache_modes; /* One byte per physical RAM page. */
     struct ph_dma *device_dma; /* Borrowed attached-domain list, quiesced at detach. */
@@ -221,6 +222,8 @@ struct ph_task *ph_fiber_thread_start(struct ph_fiber *fiber);
 /* Logical CPUs and Linux exception dispatch; these callbacks may migrate. */
 void ph_dispatch_notifications(void);
 void ph_machine_init(struct ph_image *image);
+void ph_cpu0_set_idle_wait(int (*wait_fn)(void *context), void (*wake_fn)(void *context),
+                           void *context);
 int ph_exceptions_install(kobox_linux_exception_fn dispatch);
 void ph_exception(struct pacha_signal_frame *frame);
 void ph_fault_resume(struct ph_interruption *record);

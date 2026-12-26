@@ -39,13 +39,42 @@ struct ph_cpu {
 static struct ph_cpu cpus[PH_CPU_COUNT];
 static kobox_linux_task_notification_fn linux_notification_dispatch;
 
+static int (*cpu0_idle_wait_fn)(void *context);
+static void (*cpu0_idle_wake_fn)(void *context);
+static void *cpu0_idle_ctx;
+
+void ph_cpu0_set_idle_wait(int (*wait_fn)(void *context), void (*wake_fn)(void *context),
+                           void *context) {
+    uint64_t previous_mask;
+    PH_OK(ph_notifications_save(&previous_mask));
+    ph_lock(&cpus[0].owner_lock);
+    void (*old_wake)(void *) = cpu0_idle_wake_fn;
+    void *old_ctx = cpu0_idle_ctx;
+    bool wake_now = (cpus[0].owner_wait.waiting != 0);
+    cpu0_idle_wait_fn = wait_fn;
+    cpu0_idle_wake_fn = wake_fn;
+    cpu0_idle_ctx = context;
+    if (wake_now) {
+        if (old_wake)
+            old_wake(old_ctx);
+        else
+            ph_wake(&cpus[0].owner_wait.sequence);
+    }
+    ph_unlock(&cpus[0].owner_lock);
+    PH_OK(ph_notifications_restore(previous_mask));
+}
+
 static int monotonic(uint64_t *nanoseconds);
 
 /* All callers hold owner_lock and defer Linux notification entry before taking it.
  * Waiters snapshot the sequence while locked, then futex-wait after unlocking. */
 static void wake_cpu_waiters(struct ph_cpu *cpu) {
-    if (ph_owner_wait_publish(&cpu->owner_wait))
-        ph_wake(&cpu->owner_wait.sequence);
+    if (ph_owner_wait_publish(&cpu->owner_wait)) {
+        if (cpu == &cpus[0] && cpu0_idle_wake_fn)
+            cpu0_idle_wake_fn(cpu0_idle_ctx);
+        else
+            ph_wake(&cpu->owner_wait.sequence);
+    }
 }
 
 /* Linux wakes ordinary tasks through its runqueue and reaches them by
@@ -221,9 +250,20 @@ static int cpu_wait(uint32_t index, uint64_t observed, uint64_t *sequence_out) {
         unsigned owner_sequence = ph_owner_wait_begin(&cpu->owner_wait);
 
         cpu->owner_waiting = true;
+        int (*idle_wait)(void *) = (index == 0) ? cpu0_idle_wait_fn : NULL;
+        void *idle_ctx = cpu0_idle_ctx;
         ph_unlock(&cpu->owner_lock);
-        ph_wait(&cpu->owner_wait.sequence, owner_sequence);
+        int idle_event = 0;
+        if (idle_wait)
+            idle_event = idle_wait(idle_ctx);
+        else
+            ph_wait(&cpu->owner_wait.sequence, owner_sequence);
         ph_lock(&cpu->owner_lock);
+        if (idle_event > 0) {
+            PH_OK(kobox_machine_domain_notify(&cpu->domain, KOBOX_MACHINE_CONTROL_EVENT));
+            if (cpu->thread)
+                atomic_store_explicit(&cpu->thread->notification_deferred, 1, memory_order_release);
+        }
         PH_CHECK(cpu->owner_wait.waiting != 0);
         ph_owner_wait_end(&cpu->owner_wait);
         cpu->owner_waiting = false;

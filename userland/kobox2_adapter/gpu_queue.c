@@ -1,9 +1,18 @@
 /* SPDX-License-Identifier: MIT */
 #include "gpu_queue.h"
 #include "boot.h"
+#include "image_native.h"
+#include "runtime_native.h"
 
 #include <errno.h>
 #include <string.h>
+
+static int signal_event(struct ph_gpu_queue *queue) {
+    const struct ph_ipc_notice notice = {queue->event_fd};
+    int rc = ph_ipc_notify(&notice);
+    if (rc) atomic_store_explicit(&queue->event_error, rc, memory_order_release);
+    return rc;
+}
 
 static int notify_drm_event(void *context, uint32_t slot, uint64_t cookie) {
     struct ph_gpu_queue *queue = context;
@@ -17,23 +26,13 @@ static int notify_drm_event(void *context, uint32_t slot, uint64_t cookie) {
         &queue->event_pending, bit, memory_order_acq_rel);
     if (previous)
         return 0;
-    const uint64_t one = 1;
-    const long written = pacha_syscall3(PACHA_FD_SYSCALL_WRITE,
-        queue->event_fd, (uintptr_t)&one, sizeof(one));
-    if (written == (long)sizeof(one))
-        return 0;
-    atomic_store_explicit(&queue->event_error, -EIO, memory_order_release);
-    return -EIO;
+    return signal_event(queue);
 }
 
 static int drain_event_doorbell(void *context) {
     struct ph_gpu_queue *queue = context;
-    uint64_t count;
-    const long read = pacha_syscall3(PACHA_FD_SYSCALL_READ,
-        queue->event_fd, (uintptr_t)&count, sizeof(count));
-    if (read == (long)sizeof(count) || read == PACHA_SYSCALL_ERR_NOT_READY)
-        return 0;
-    return -EIO;
+    int rc = ph_ipc_notify_consume(queue->event_fd);
+    return rc == -EAGAIN ? 0 : rc;
 }
 
 static int notify_fence_event(void *context) {
@@ -42,12 +41,7 @@ static int notify_fence_event(void *context) {
         return 0;
     if (atomic_exchange_explicit(&queue->fence_pending, 1, memory_order_acq_rel))
         return 0;
-    const uint64_t one = 1;
-    if (pacha_syscall3(PACHA_FD_SYSCALL_WRITE, queue->event_fd,
-            (uintptr_t)&one, sizeof(one)) == (long)sizeof(one))
-        return 0;
-    atomic_store_explicit(&queue->event_error, -EIO, memory_order_release);
-    return -EIO;
+    return signal_event(queue);
 }
 
 static int channel_fault_at(struct ph_gpu_queue *queue, unsigned long line) {
@@ -77,9 +71,7 @@ static int stop(void *context) {
      * owners have stopped before the lifecycle invokes this callback. */
     if (queue->bound)
         kb2_vq_channel_fault(&queue->channel.channel);
-    if (pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP,
-                       (uintptr_t)queue->mapping,
-                       GPUD_GPU_CHANNEL_SIZE)) {
+    if (ph_unmap(queue->mapping, GPUD_GPU_CHANNEL_SIZE)) {
         if (!result)
             result = -EIO;
     } else {
@@ -346,19 +338,8 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
             packet->value != queue->channel_id)
             return channel_fault(queue);
         const struct ph_ipc_fd *fd = &packet->fds[0];
-        struct pacha_fd_info info = {0};
-        if (fd->rights != PH_GPU_QUERY_RIGHTS ||
-            pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, fd->fd, (uintptr_t)&info) ||
-            info.kind != PACHA_FD_KIND_VMO || info.size != GPUD_GPU_CHANNEL_SIZE ||
-            info.rights != PH_GPU_QUERY_RIGHTS || info.flags != PACHA_FD_FLAG_CLOEXEC)
-            return -EACCES;
-        long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP,
-                                      fd->fd,
-                                      0,
-                                      GPUD_GPU_CHANNEL_SIZE,
-                                      PACHA_PROT_READ | PACHA_PROT_WRITE,
-                                      PACHA_MMAP_SHARED,
-                                      0);
+        if (fd->rights != PH_GPU_QUERY_RIGHTS) return -EACCES;
+        long address = ph_map_queue(fd->fd, GPUD_GPU_CHANNEL_SIZE);
         if (address <= 0)
             return -ENOMEM;
         queue->mapping = (void *)(uintptr_t)address;
@@ -438,6 +419,10 @@ static int dispatch(void *context, void *linux_service) {
     if (queue->release_mapping_id) {
         if (!linux_service || !queue->service.unmap)
             return -ENODEV;
+#if PH_NATIVE_VIRGL
+        int retired = ph_gpu_view_retire(&queue->service.query.views, queue->release_mapping_id);
+        if (retired) return retired;
+#endif
         return queue->service.unmap(linux_service, queue->release_mapping_id);
     }
     if(queue->sync_file.opcode) {
@@ -635,14 +620,10 @@ int ph_gpu_queue_init_profile(struct ph_gpu_queue *queue,
         client_id, profile_kind);
     if (result)
         return result;
-    const uint64_t event_rights = PACHA_FD_RIGHT_READ | PACHA_FD_RIGHT_WRITE |
-        PACHA_FD_RIGHT_WAIT | PACHA_FD_RIGHT_POLL | PACHA_FD_RIGHT_CLOSE;
-    long event_fd = pacha_syscall3(
-        PACHA_FD_SYSCALL_EVENTFD_CREATE, 0, event_rights, 0);
-    if (event_fd < 16 || event_fd >= PACHA_THREAD_SELF_FD)
-        return -ENOMEM;
+    int event_fd = ph_ipc_notice_open();
+    if (event_fd < 0) return event_fd;
     queue->channel_id = channel_id;
-    queue->event_fd = (pacha_fd_t)event_fd;
+    queue->event_fd = event_fd;
     queue->next_lane = GPUD_GPU_QUEUE_CONTROL;
     queue->atomics = *atomics;
     atomic_init(&queue->event_admitted, 1);
@@ -655,8 +636,8 @@ int ph_gpu_queue_init_profile(struct ph_gpu_queue *queue,
         !atomic_is_lock_free(&queue->fence_pending) ||
         !atomic_is_lock_free(&queue->event_pending) ||
         !atomic_is_lock_free(&queue->event_error)) {
-        (void)pacha_syscall1(PACHA_FD_SYSCALL_CLOSE, queue->event_fd);
-        queue->event_fd = 0;
+        (void)ph_ipc_notice_close(queue->event_fd);
+        queue->event_fd = -1;
         return -EOPNOTSUPP;
     }
     queue->event_host = (struct kobox_linux_drm_event_host) {
@@ -690,14 +671,13 @@ int ph_gpu_queue_init(struct ph_gpu_queue *queue,
 }
 
 int ph_gpu_queue_finish(struct ph_gpu_queue *queue) {
-    if (!queue || queue->event_fd < 16 || queue->mapping ||
+    if (!queue || !queue->channel_id || queue->event_fd < 0 || queue->mapping ||
         (queue->bound && atomic_load_explicit(
             &queue->event_admitted, memory_order_acquire)))
         return -EINVAL;
-    const long result = pacha_syscall1(
-        PACHA_FD_SYSCALL_CLOSE, queue->event_fd);
+    int result = ph_ipc_notice_close(queue->event_fd);
     if (result)
         return -EIO;
-    queue->event_fd = 0;
+    queue->event_fd = -1;
     return 0;
 }

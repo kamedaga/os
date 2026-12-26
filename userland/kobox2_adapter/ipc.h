@@ -30,12 +30,22 @@ struct ph_ipc {
 };
 
 struct ph_ipc_notice { int32_t fd; };
+enum { PH_WATCH_ADD = 1, PH_WATCH_MOD = 2, PH_WATCH_DEL = 3 };
+enum { PH_WATCH_READABLE = 1, PH_WATCH_WRITABLE = 2, PH_WATCH_PEER_CLOSED = 8 };
+struct ph_wait_event { uint64_t cookie; uint32_t events, reserved; };
 int ph_reserve_fds(size_t count);
 int ph_ipc_wait(const int *fds, size_t count, unsigned writable, unsigned readable, uint64_t deadline);
+int ph_wait_set_open(void);
+int ph_wait_set_close(int set);
+int ph_wait_set_control(int set, uint32_t op, int fd, uint32_t conditions, uint64_t cookie);
+int ph_wait_set_next(int set, struct ph_wait_event *events, size_t max_events, uint64_t deadline);
 int ph_ipc_words(int fd, const uint64_t request[4], uint64_t reply[4], uint64_t deadline);
 int ph_ipc_now(uint64_t *ns);
+int ph_ipc_notice_open(void);
+int ph_ipc_notice_close(int fd);
 int ph_ipc_notify(const struct ph_ipc_notice *);
 int ph_ipc_notify_consume(int fd);
+int ph_ipc_notify_wait(int fd, uint64_t deadline);
 int ph_ipc_pair(int pair[2]);
 int ph_ipc_init(struct ph_ipc *, int fd, uint64_t generation);
 int ph_ipc_send(struct ph_ipc *, const struct ph_ipc_packet *);

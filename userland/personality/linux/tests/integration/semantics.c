@@ -13,9 +13,11 @@
 #include <sys/select.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <time.h>
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "Linux semantics failed at %d errno=%d\n", __LINE__, errno); \
@@ -90,6 +92,93 @@ static void child_status(void)
     CHECK(wait(&status) == -1 && errno == ECHILD);
 }
 
+/* child_status で subreaper に設定された親が孫の終了原因を検査する。 */
+static void parent_death(void)
+{
+    CHECK(prctl(PR_SET_PDEATHSIG, 65) == -1 && errno == EINVAL);
+    CHECK(!prctl(PR_SET_PDEATHSIG, SIGUSR1));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int sig = -1;
+        CHECK(!prctl(PR_GET_PDEATHSIG, &sig) && sig == 0);
+        int ready[2];
+        CHECK(!pipe(ready));
+        pid_t grandchild = fork();
+        CHECK(grandchild >= 0);
+        if (!grandchild) {
+            CHECK(!close(ready[0]));
+            CHECK(!prctl(PR_SET_PDEATHSIG, SIGKILL));
+            CHECK(!prctl(PR_GET_PDEATHSIG, &sig) && sig == SIGKILL);
+            CHECK(write(ready[1], "!", 1) == 1);
+            sleep(3);
+            _exit(100);
+        }
+        CHECK(!close(ready[1]));
+        char c;
+        CHECK(read(ready[0], &c, 1) == 1);
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(wait(&status) > 0 && WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+    CHECK(!prctl(PR_SET_PDEATHSIG, 0));
+}
+
+static void boot_clock(void)
+{
+    struct timespec now, resolution;
+    CHECK(!clock_gettime(CLOCK_MONOTONIC_RAW, &now));
+    CHECK(!clock_getres(CLOCK_MONOTONIC_RAW, &resolution));
+    CHECK(!clock_gettime(CLOCK_BOOTTIME, &now));
+    CHECK(!clock_getres(CLOCK_BOOTTIME, &resolution));
+    CHECK(!clock_nanosleep(CLOCK_BOOTTIME, TIMER_ABSTIME, &now, NULL));
+    int timer = timerfd_create(CLOCK_BOOTTIME, TFD_NONBLOCK);
+    struct itimerspec arm = {.it_value = now};
+    CHECK(timer >= 0 && !timerfd_settime(timer, TFD_TIMER_ABSTIME, &arm, NULL));
+    struct pollfd p = {timer, POLLIN, 0};
+    CHECK(poll(&p, 1, 500) == 1 && (p.revents & POLLIN));
+    CHECK(!close(timer));
+}
+
+static void nested_epoll(void)
+{
+    CHECK(!syscall(SYS_personality, 0xffffffffUL));
+    CHECK(!syscall(SYS_personality, 0));
+    CHECK(syscall(SYS_personality, 1) == -1 && errno == EINVAL);
+    int inner = epoll_create1(0), outer = epoll_create1(0);
+    int fd = eventfd(0, EFD_NONBLOCK);
+    CHECK(inner >= 0 && outer >= 0 && fd >= 0);
+    struct epoll_event event = {.events = EPOLLIN, .data.fd = fd};
+    CHECK(!epoll_ctl(inner, EPOLL_CTL_ADD, fd, &event));
+    event.data.fd = inner;
+    CHECK(!epoll_ctl(outer, EPOLL_CTL_ADD, inner, &event));
+    CHECK(epoll_ctl(inner, EPOLL_CTL_ADD, outer, &event) == -1 && errno == ELOOP);
+    struct timespec wait = {.tv_nsec = 1000000000};
+    uint64_t mask = 0;
+    CHECK(syscall(SYS_epoll_pwait2, outer, &event, 1, &wait, NULL, 8) == -1 && errno == EINVAL);
+    wait.tv_nsec = 0;
+    CHECK(syscall(SYS_epoll_pwait2, outer, &event, 1, &wait, &mask, 4) == -1 && errno == EINVAL);
+    CHECK(!syscall(SYS_epoll_pwait2, outer, &event, 1, &wait, &mask, 8));
+    CHECK(!epoll_wait(outer, &event, 1, 0));
+    pid_t child = fork();
+    CHECK(child >= 0);
+    uint64_t n = 1;
+    if (!child) {
+        usleep(20000);
+        _exit(write(fd, &n, sizeof n) == sizeof n ? 0 : 1);
+    }
+    wait.tv_sec = 1;
+    CHECK(syscall(SYS_epoll_pwait2, outer, &event, 1, &wait, &mask, 8) == 1 && event.data.fd == inner);
+    CHECK(epoll_wait(outer, &event, 1, 1000) == 1 && event.data.fd == inner);
+    CHECK(epoll_wait(inner, &event, 1, 0) == 1 && event.data.fd == fd);
+    CHECK(read(fd, &n, sizeof n) == sizeof n && n == 1);
+    CHECK(!epoll_wait(outer, &event, 1, 0));
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && status == 0);
+    CHECK(!close(inner) && !close(outer) && !close(fd));
+}
+
 static void descriptors(void)
 {
     int fd = eventfd(2, EFD_NONBLOCK | EFD_SEMAPHORE | EFD_CLOEXEC);
@@ -122,6 +211,19 @@ static void descriptors(void)
     CHECK(select(timer + 1, &read_set, NULL, NULL, &timeout) == 1 && FD_ISSET(timer, &read_set));
     CHECK(read(timer, &value, 8) == 8 && value == 1);
     CHECK(!close(timer) && !close(set));
+
+    timer = timerfd_create(CLOCK_REALTIME, TFD_NONBLOCK | TFD_CLOEXEC);
+    CHECK(timer >= 0);
+    arm = (struct itimerspec){.it_value.tv_sec = INT64_MAX};
+    int absolute = TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET;
+    CHECK(!timerfd_settime(timer, absolute, &arm, NULL));
+    CHECK(!timerfd_gettime(timer, &arm) && arm.it_value.tv_sec > 0);
+    CHECK(read(timer, &value, 8) == -1 && errno == EAGAIN);
+    CHECK(timerfd_settime(timer, 4, &arm, NULL) == -1 && errno == EINVAL);
+    arm = (struct itimerspec){.it_value.tv_sec = 60};
+    CHECK(!timerfd_settime(timer, TFD_TIMER_CANCEL_ON_SET, &arm, NULL));
+    CHECK(!timerfd_gettime(timer, &arm) && arm.it_value.tv_sec > 0 && arm.it_value.tv_sec <= 60);
+    CHECK(!close(timer));
 }
 
 /* カーネルの一括取得件数を超える登録と、fork 後に親が待っていない
@@ -244,7 +346,10 @@ int main(int argc, char **argv)
     }
     signals();
     child_status();
+    parent_death();
+    boot_clock();
     descriptors();
+    nested_epoll();
     edges();
     pipe_events();
     pipes();

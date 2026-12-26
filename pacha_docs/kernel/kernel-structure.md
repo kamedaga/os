@@ -456,7 +456,7 @@ stateDiagram-v2
 <a id="abi"></a>
 ## 6. ネイティブ ABI 一覧
 
-**14入口・99操作**。task.create で呼出元の所属を継承する場合は、入力の `job` に `PACHA_NO_FD` を指定する。
+**14入口・103操作**。task.create で呼出元の所属を継承する場合は、入力の `job` に `PACHA_NO_FD` を指定する。
 
 現行実装の番号と要求型は[共有定義](../../abi/include/pacha/calls.def)、各操作の接続状況は[Phase 4の検証記録](../../kernel/tests/README.md#phase4)を参照。共有メモリの契約は[共有メモリ](#shared-memory)を参照。実装の正本は[共有Cヘッダー](../../abi/include/pacha/syscall.h)とし、Zigとuserlandはそこから参照する。通常の追加は入口内の操作で行う。番号は入口ごとに1から連番とし、0と未知の組を拒否する。旧バイナリとの混在や版選択は行わない。
 
@@ -617,6 +617,8 @@ CPU実行権と保存文脈を所有する。作成の主対象は所属Task。
 | 11 `thread.yield` | なし→0 | 自分 | — | 実行権を返し再選択 | BUSY | 可 |
 | 12 `thread.sched_get` | なし→有効CPU集合・基礎重み・有効重み | INSPECT | — | 対象スレッドの設定を一貫して取得 | BAD_FD | 無 |
 | 13 `thread.sched_set` | 変更項目・CPU集合・基礎重み→0 | SCHEDULE | — | 対象の許可範囲と重み上限を検査し一括反映 | INVALID | 可 |
+| 14 `thread.signal_defer` | 待機種別のビット集合→0 | 自分 | — | 指定した待機中の信号による取消を抑止 | INVALID | 無 |
+| 15 `thread.enter` | 復帰先・実行文脈→文脈切替 | 自分 | — | 鍵0を閉じ、次のSYSCALLを登録先に転送 | DENIED | 無 |
 
 生成時に許可されたCPU集合と重み上限を保持し、設定変更ではその範囲を拡大しない。要求集合と許可範囲と参加CPUの共通部分が空ならINVALID。重み上限を超えればDENIED。失敗時は旧設定を保つ。新しい集合から実行CPUが外れる場合、退避と移動の完了を待つ。必要な集合の格納領域は生成時に確保する。
 
@@ -685,6 +687,12 @@ Job FD の EXITED は Terminated で成立する。空の Active では成立し
 | 7 `memory.move` | 旧範囲・新範囲→アドレス | MAP | P·K | 移動先を予約して交換 | BUSY | 可 |
 | 8 `memory.query` | アドレス→区間と属性 | INSPECT | — | 次の空隙も報告 | INVALID | 無 |
 | 9 `memory.advise` | 範囲・破棄条件→0 | MAP | — | 私有ページの再生成条件を設定 | INVALID | 可 |
+| 10 `memory.key` | 範囲・鍵番号→0 | MAP | 対象空間 | 葉の保護キーだけを変更 | INVALID | 可 |
+| 11 `memory.write_mapped` | Memory FD→有なら1、無なら0 | INSPECT | — | 全Taskの共有写像のうち最大権限に書込みを含むものの有無 | DENIED | 無 |
+
+`memory.write_mapped` は照会時点の状態を返す。私有写像は数えない。
+現在の保護を読取り専用にしても、書込み権限を復元できる共有写像は含める。
+部分解除や複製後も最後の該当範囲が消えるまで1を返す。照会自体は新規の写像を禁止しない。
 
 <a id="pager-abi"></a>
 #### 11　pager
@@ -707,10 +715,16 @@ DMA pinを拒否する。書戻し時は同じページを指す全写像を再�
 | 2 `pager.attach` | 共有メモリのFD・範囲・識別値→0 | BIND | O·K | 共有メモリのPAGER権限を確認し接続 | BUSY | 無 |
 | 3 `pager.detach` | 共有メモリのFD→0 | BIND | — | 全域を単独で担当する接続を解除。対象にはPAGER・RESIZEが必要 | BUSY | 無 |
 | 4 `pager.receive` | 期限→要求ID・範囲・識別値 | RECV | — | 要求を取り出し供給待ちへ | TIMEOUT | 可 |
-| 5 `pager.supply` | 要求ID・供給元FD・位置・モード→0 | SUPPLY | O·K | READ・WRITE・SHAREを検査し匿名ページを貸出または共有 | CANCELLED | 無 |
+| 5 `pager.supply` | 要求ID・供給元FD・位置・モード→単一なら0、一括なら共有した枚数 | SUPPLY | O·K | READ・WRITE・SHAREを検査し匿名ページを貸出または共有 | CANCELLED | 無 |
 | 6 `pager.fail` | 要求ID・理由→0 | SUPPLY | — | faultを失敗で完了 | CANCELLED | 無 |
 | 7 `pager.writeback_begin` | 接続先・範囲・出力領域→書戻しIDと変更ページ列 | WRITEBACK | O·K | 接続を照合し変更分を退避。容量不足なら未開始 | BUSY | 可 |
 | 8 `pager.writeback_end` | 書戻しID・保存結果→0 | WRITEBACK | — | 完了を一度だけ反映し再変更を保持 | CANCELLED | 無 |
+
+`pager.supply` の `PACHA_SHARE_BATCH` は、要求位置から始まる連続したページを一度に共有する。
+`offset` には `pacha_list` のアドレスを指定し、供給元のページ位置をバイト単位の `uint64_t` で 1〜16 件並べる。
+先頭を共有できなければ負のエラーを返し、有効な要求は再試行できる。
+後続は接続範囲の終端、端数ページ、既存ページ、別の要求、供給失敗のいずれかで止まる。
+戻り値の枚数だけ先頭から共有が成立し、完了するのは指定した要求だけである。
 
 <a id="device-abi"></a>
 #### 12　device

@@ -1,4 +1,5 @@
 #include "memory_test.h"
+#include "vm_internal.h"
 
 enum { FRAMES = 2048 };
 static _Alignas(PAGE_SIZE) unsigned char arena[FRAMES * PAGE_SIZE];
@@ -18,6 +19,7 @@ void vm_teardown(void)
 {
     check_empty(&owner);
     assert(!pool.spaces && !pool.tables.pages && !pool.records.pages && !pool.links.pages && !pool.mappings.pages);
+    assert(!pool.write_aliases.pages);
     assert(ram.available[0] == FRAMES && ram.head[0][11] == 0);
 }
 
@@ -91,6 +93,27 @@ static void allocator(void)
         assert(slab_return(&a, slots[i]) == OK);
         assert(slab_return(&a, slots[i]) == INVALID);
     }
+    assert(!a.pages && !a.partial);
+
+    /* 2 スロットずつ満杯にし、一覧の途中から空になったページを外す。 */
+    assert(slab_init(&a, &ram, 2000) == OK);
+    for (unsigned i = 0; i < 6; ++i)
+        assert(slab_take(&a, &slots[i]) == OK);
+    assert(a.pages == 3 && !a.partial);
+    for (unsigned i = 0; i < 6; i += 2)
+        assert(slab_return(&a, slots[i]) == OK);
+    assert(slab_return(&a, slots[3]) == OK && a.pages == 2);
+    void *again;
+    assert(slab_take(&a, &again) == OK && again == slots[4]);
+    assert(slab_take(&a, &again) == OK && again == slots[0]);
+    assert(!a.partial && a.pages == 2);
+    for (unsigned i = 0; i < 6; ++i)
+        if (i != 2 && i != 3)
+            assert(slab_return(&a, slots[i]) == OK);
+    assert(!a.pages && !a.partial);
+    assert(slab_init(&a, &ram, 3000) == OK);
+    assert(slab_take(&a, &again) == OK && !a.partial);
+    assert(slab_return(&a, again) == OK && !a.pages && !a.partial);
 
     struct page_pin pin = {0};
     struct frame *f;
@@ -142,6 +165,36 @@ static void page_contents(void)
     for (unsigned i = 1; i < PAGE_SIZE - 1; ++i)
         assert(!dest[i]);
     assert(dest[0] == 123 && dest[PAGE_SIZE - 1] == 255);
+}
+
+static void sparse_records(void)
+{
+    vm_setup();
+    struct shared_memory m;
+    assert(memory_create(&m, &pool, &owner, USER_END) == OK);
+    const uint64_t offsets[] = {65 * P, USER_END - P, 128 * P, 63 * P, 64 * P,
+                                2 * P, 130 * P, 127 * P};
+    struct memory_record *records[8];
+    uint64_t id;
+    for (unsigned i = 0; i < 8; ++i)
+        assert(memory_fault(&m, offsets[i], &records[i], &id) == OK);
+    for (unsigned i = 8; i > 0; --i)
+        assert(memory_find(&m, offsets[i - 1]) == records[i - 1]);
+
+    /* 最初の区間の先頭は残し、中間の区間は全削除、最後は先頭を交代する。 */
+    assert(memory_discard(&m, 63 * P, 67 * P) == OK);
+    assert(owner.used.pages == 3);
+    assert(memory_find(&m, USER_END - P) == records[1]);
+    assert(memory_find(&m, 2 * P) == records[5]);
+    for (unsigned i = 63; i < 130; ++i)
+        assert(!memory_find(&m, i * P));
+    assert(memory_find(&m, 130 * P) == records[6]);
+    assert(memory_fault(&m, 64 * P, &records[4], &id) == OK);
+    assert(memory_resize(&m, 65 * P) == OK);
+    assert(!memory_find(&m, 130 * P));
+    assert(memory_find(&m, 64 * P) == records[4]);
+    memory_put(&m);
+    vm_teardown();
 }
 
 static void fragmented_tables(void)
@@ -214,6 +267,8 @@ static void compression(void)
     assert(!owner.used.pages);
     /* 故意に最後の1表だけ足りなくする。前の2表と保護属性の両方が戻ること。 */
     owner.limit.bytes = used + 2 * (4 * P + pool.tables.stride);
+    assert(space_key(&s, huge + P, P, 1) == QUOTA);
+    assert(space_query(&s, huge + P, &info) == OK && !info.key);
     assert(space_protect(&s, huge + P, P, VM_READ) == QUOTA);
     assert(owner.used.bytes == used);
     assert(space_query(&s, huge + P, &info) == OK && info.protection == RW);
@@ -237,6 +292,111 @@ static void compression(void)
     vm_teardown();
 }
 
+static void placement(void)
+{
+    vm_setup();
+    struct address_space s, child;
+    assert(space_create(&s, &pool, &owner, NULL, 0, NULL) == OK);
+    assert(space_create(&child, &pool, &owner, NULL, 0, NULL) == OK);
+    struct vm_region whole = anonymous(BASE, BASE);
+    uint64_t va;
+    assert(space_map(&s, &whole, 1, &va) == OK);
+    /* fault で展開した表でも、未実体化やアクセス禁止の予約を飛ばす。 */
+    *access_page(&s, BASE, VM_WRITE) = 1;
+    assert(space_protect(&s, BASE + P, P, 0) == OK);
+    struct vm_region hint = anonymous(BASE, 2 * P);
+    hint.placement = VM_HINT;
+    assert(space_map(&s, &hint, 1, &va) == OK && va == 2 * BASE);
+    uint64_t hole = BASE + 63 * P;
+    assert(space_unmap(&s, hole, 2 * P) == OK);
+    assert(space_clone(&s, &child) == OK);
+    assert(space_map(&child, &hint, 1, &va) == OK && va == hole);
+    struct vm_region batch[] = {hint, anonymous(BASE, P)};
+    uint64_t result[2];
+    assert(space_map(&s, batch, 2, result) == BUSY);
+    assert(space_map(&s, &hint, 1, &va) == OK && va == hole);
+    assert(space_destroy(&child) == OK);
+    assert(space_destroy(&s) == OK);
+    vm_teardown();
+}
+
+static void sparse_root(void)
+{
+    vm_setup();
+    struct address_space parent, child;
+    assert(space_create(&parent, &pool, &owner, NULL, 0, NULL) == OK);
+    assert(space_create(&child, &pool, &owner, NULL, 0, NULL) == OK);
+    const uint64_t span = UINT64_C(1) << 39;
+    const uint64_t addresses[] = {P, 64 * span - P, 64 * span, USER_END - P};
+    uint64_t va, pa;
+
+    /* 最上位の予約を fault で展開し、索引の語境界と最後の枝をまたぐ。 */
+    for (unsigned i = 0; i < 4; ++i) {
+        va = addresses[i];
+        struct vm_region r = anonymous(va & ~(span - 1), span);
+        assert(space_map(&parent, &r, 1, &va) == OK);
+        *access_page(&parent, addresses[i], VM_WRITE) = 1;
+    }
+    assert(space_clone(&parent, &child) == OK);
+    assert(vm_freeze(&child) == OK);
+    for (unsigned i = 0; i < 4; ++i)
+        assert(space_translate(&child, addresses[i], VM_READ, &pa) == FAULT);
+    assert(space_resume(&child) == OK);
+    for (unsigned i = 0; i < 4; ++i) {
+        va = addresses[i];
+        assert(space_translate(&child, va, VM_READ, &pa) == OK);
+        assert(space_unmap(&child, va & ~(span - 1), span) == OK);
+        assert(space_translate(&child, va, VM_READ, &pa) == FAULT);
+        assert(space_translate(&parent, va, VM_READ, &pa) == OK);
+    }
+    for (unsigned i = 0; i < 4; ++i)
+        assert(!child.root->mapped[i]);
+    assert(space_destroy(&child) == OK);
+    assert(space_destroy(&parent) == OK);
+    vm_teardown();
+}
+
+static void clone_rollback(void)
+{
+    vm_setup();
+    struct factory quota;
+    factory_root(&quota, TEST_BUDGET);
+    struct address_space parent, child;
+    assert(space_create(&parent, &pool, &owner, NULL, 0, NULL) == OK);
+    assert(space_create(&child, &pool, &quota, NULL, 0, NULL) == OK);
+    struct vm_region r = anonymous(BASE, 2 * P);
+    uint64_t va, pa;
+    assert(space_map(&parent, &r, 1, &va) == OK);
+    *access_page(&parent, va, VM_WRITE) = 11;
+    *access_page(&parent, va + P, VM_WRITE) = 22;
+
+    /* 先頭の共有参照を取った後、次の固定ページの複製だけを失敗させる。 */
+    struct page_pin pin = {0};
+    assert(space_pin(&parent, va + P, true, &pin) == OK);
+    quota.limit.pages = 0;
+    assert(space_clone(&parent, &child) == QUOTA);
+    assert(space_local(&parent, va, P, true));
+    assert(space_translate(&parent, va, VM_WRITE, &pa) == OK);
+    assert(space_translate(&child, va, VM_READ, &pa) == FAULT);
+    assert(page_unpin(&ram, &pin) == OK);
+
+    /* 同じ子へ再試行しても、親子とも最初の書込みまでは読取り専用。 */
+    assert(space_clone(&parent, &child) == OK);
+    assert(space_translate(&parent, va, VM_WRITE, &pa) == DENIED);
+    assert(space_translate(&child, va, VM_WRITE, &pa) == DENIED);
+    *access_page(&parent, va, VM_WRITE) = 33;
+    assert(*access_page(&child, va, VM_READ) == 11);
+    /* 親の書込みで元のページを保持するのは別の Factory に属する子だけ。 */
+    bool collect = false;
+    assert(vm_unmap(&child, va, P, &collect) == OK && collect);
+    /* 同じ穴への再要求で先の回収要求を消してはならない。 */
+    assert(vm_unmap(&child, va, P, &collect) == OK && collect);
+    assert(space_destroy(&child) == OK);
+    assert(space_destroy(&parent) == OK);
+    check_empty(&quota);
+    vm_teardown();
+}
+
 static void fork_and_tlb(void)
 {
     vm_setup();
@@ -249,6 +409,13 @@ static void fork_and_tlb(void)
     struct vm_region r = anonymous(BASE, 2 * P);
     uint64_t va, pa, id;
     assert(space_map(&a, &r, 1, &va) == OK);
+    struct vm_info info;
+    assert(space_key(&a, va, P, 16) == INVALID);
+    assert(space_key(&a, va, 3 * P, 1) == FAULT);
+    assert(space_query(&a, va, &info) == OK && !info.key);
+    assert(space_key(&a, va, P, 15) == OK);
+    assert(space_key(&a, va + P, P, 2) == OK);
+    assert(space_regenerate(&a, va + P, P) == OK);
     assert(!space_replaces(&a, va, 2 * P) && !space_local(&a, va, 1, false));
     *access_page(&a, va, VM_WRITE) = 41;
     assert(space_local(&a, va, P, true) && !space_replaces(&a, va, P));
@@ -300,6 +467,11 @@ static void fork_and_tlb(void)
     assert(space_move(&b, va, 2 * BASE, 2 * P) == OK);
     assert(space_fault(&b, va, VM_READ, &id) == FAULT);
     assert(*access_page(&b, 2 * BASE, VM_READ) == 72);
+    assert(space_query(&b, 2 * BASE, &info) == OK && info.key == 15);
+    assert(space_query(&b, 2 * BASE + P, &info) == OK && info.key == 2);
+    assert(space_key(&b, 2 * BASE, P, 0) == OK);
+    assert(space_query(&a, va, &info) == OK && info.key == 15);
+    assert(space_query(&b, 2 * BASE, &info) == OK && !info.key);
     /* 撤去要求を受けても、最後のCPUの確認までは課金も物理ページも返さない。 */
     assert(space_enter(&a, 1) == OK);
     uint32_t free_before = ram.available[0];
@@ -319,8 +491,12 @@ void test_memory(void)
 {
     allocator();
     page_contents();
+    sparse_records();
     fragmented_tables();
     compression();
+    placement();
+    sparse_root();
+    clone_rollback();
     fork_and_tlb();
     test_pager();
     test_vm_model();

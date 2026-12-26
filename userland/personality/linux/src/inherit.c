@@ -101,12 +101,16 @@ int stage_description(struct lprs_arguments *args, struct description *s, int in
     }
 
     int error = attach_handle(&message, s->state_fd);
-    if (!error && s->handle >= 0 && s->kind != QUEUE) {
+    if (!error && s->kind == DMA_BUF) {
+        /* gpud の呼出端には INSPECT 権限がない。 */
+        if (ipc_attach(&message, s->handle, PACHA_R_CALL | PACHA_R_TRANSFER)) error = -EMFILE;
+    } else if (!error && s->handle >= 0 && s->kind != QUEUE) {
         error = attach_handle(&message, s->handle);
     }
     if (!error && s->kind == FIFO && s->writer >= 0) {
         error = attach_handle(&message, s->writer);
     }
+    if (!error && s->input) error = attach_handle(&message, s->input_fd);
     if (!error && s->monitor) {
         error = attach_handle(&message, s->monitor_fd);
     }
@@ -168,6 +172,7 @@ static bool valid_count(enum kind kind, unsigned count)
         return count == 1;
     case FIFO:
         return count == 2 || count == 3;
+    case INPUT_DEVICE:
     case NOTIFY:
         return count == 3;
     case PIPE_IN:
@@ -175,7 +180,11 @@ static bool valid_count(enum kind kind, unsigned count)
     case TIMER:
     case COUNTER:
     case MEMFILE:
+    case DMA_BUF:
     case VIRTUAL:
+    case TERMINAL:
+    case NETWORK_TUN:
+    case NETWORK_SOCKET:
     case PIDFD:
         return count == 2;
     }
@@ -200,14 +209,18 @@ int restore_description(const struct lprs_inherited *entry, struct ipc_inbox *bo
     }
 
     struct description *s = description_for(fd);
-    if (s->kind == PIPE_IN || s->kind == PIPE_OUT || s->kind == MEMFILE ||
-        s->kind == COUNTER || s->kind == TIMER || s->kind == SIGNALS) {
+    if (s->kind == PIPE_IN || s->kind == PIPE_OUT || s->kind == MEMFILE || s->kind == DMA_BUF ||
+        s->kind == COUNTER || s->kind == TIMER || s->kind == SIGNALS || s->kind == TERMINAL ||
+        s->kind == NOTIFY) {
         s->origin = entry->ofd;
     }
     s->clock = entry->clock;
     s->token = entry->token;
     if (s->kind == FIFO) {
         s->writer = count == 3 ? ipc_detach(box, 2) : -1;
+    } else if (s->kind == INPUT_DEVICE) {
+        int rc = input_restore(s, ipc_detach(box, 2));
+        if (rc) return rc;
     } else if (s->kind == NOTIFY) {
         s->monitor_fd = ipc_detach(box, 2);
         s->monitor = unix_map(s->monitor_fd, monitor_bytes());

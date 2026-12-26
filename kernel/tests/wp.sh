@@ -19,7 +19,7 @@ functions=$functions,release_cpu,thread_paused,sched_due,sched_deadline,apic_cou
 functions=$functions,signal_visible,signal_post,signal_remove,claim,consume_bits
 functions=$functions,ipc_fits,pipe_count,dependency_step,detach_reply
 # ユーザー境界とデバイス
-functions=$functions,user_address,valid_context,operation_key,user_range,device_contains
+functions=$functions,user_address,canonical_base,valid_context,operation_key,user_range,device_contains
 functions=$functions,irq_increment,irq_remaining,dma_fits,dma_permitted,dma_confirmed,dma_reserve
 
 # CPU別キューは64バイト境界に配置する。拡張アラインメントを扱えるx86_64の機械定義を使う。

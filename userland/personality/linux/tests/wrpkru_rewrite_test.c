@@ -65,6 +65,13 @@ int main(void)
     /* Inside an immediate: mov $0x00ef010f,%eax; ret. */
     const uint8_t immediate[] = { 0xb8, 0x0f, 0x01, 0xef, 0x00, 0xc3 };
     expect_refused("immediate", immediate, sizeof(immediate));
+    uint8_t copy[sizeof gate];
+    memcpy(copy, gate, sizeof gate);
+    check(!lpr_trap_wrpkru(copy, sizeof gate) && copy[4] == 0xcc &&
+          !has_wrpkru(copy, sizeof gate), "guest instruction trapped");
+    memcpy(copy, immediate, sizeof immediate);
+    check(lpr_trap_wrpkru(copy, sizeof immediate) == 1 &&
+          !memcmp(copy, immediate, sizeof immediate), "ambiguous bytes refused");
     /* Nothing to do. */
     const uint8_t clean[] = { 0x31, 0xc0, 0xc3 };
     expect_rewrite("clean", clean, sizeof(clean), clean, 0);

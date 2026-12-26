@@ -11,6 +11,7 @@
 | [FileD](filed.md) | クライアント登録、ファイル操作、複製、転送、共有写像、[Linux の FD 受信](filed.md#linux-receive) |
 | [kobox2](kobox2-design.md) | ストレージの所有、装置の委譲、キュー、アンマウント、[SELinux の検査](kobox2-design.md#selinux) |
 | [logd](logd.md) | ログ書き込み要求、応答、出力先 |
+| [netd](netd.md) | NIC の委譲、ソケット、Capsule の通信経路、[仮想 LAN と接続 Capability](netd.md#network-authority)、仮想無線の試験 |
 | [termd](termd.md) | kobox2 の Linux PTY とセッションへの端点の受渡し |
 | [sessiond](sessiond.md) | セッションの生成・照会・終了、予算分割、障害時の回収、[Linux のログイン](sessiond.md#linux-login) |
 | [lpr_supervisor](lpr-supervisor.md) | PID 1 の起動、Workload の監視、[資格情報](lpr-supervisor.md#linux-credentials)と [exec 時の権限](lpr-supervisor.md#exec-credentials) |

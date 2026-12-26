@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: MIT */
 #include "../include/filed/credential_memory.h"
-#include "dispatch/files.h"
+#include "dispatch/rx.h"
 #include <pacha/capsule.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <sys/stat.h>
 #include <sys/random.h>
 #include "filed/storage.h"
 #include "../../../kobox2/linux-sandbox/kobox/boot/fs_layout.h"
+#include "../../../kobox2/linux-sandbox/kobox/boot/fs_exec_attributes.h"
 
 enum role { MANAGER, CLIENT, FILE_HANDLE };
 
@@ -242,6 +244,8 @@ static int register_client(struct dispatcher *d, int64_t subject, unsigned extra
 
     ch->client->policy_reader = extra == FILE_ALLOW_POLICY;
     ch->client->exec_reader = operation == FILE_DERIVE_EXEC;
+    if (ch->client->exec_reader && ids)
+        memcpy(ch->client->exec_context, ids->security.context, sizeof ch->client->exec_context);
     ch->fd = ch->client->fd;
     rc = subscribe(d, ch);
     if (rc) {
@@ -297,7 +301,8 @@ static int duplicate_handle(struct dispatcher *d, const struct channel *ch,
 }
 
 static int connect_file(struct dispatcher *d, struct filed_client *client,
-                        struct ipc_inbox *box, const struct channel *source, size_t requested)
+                        struct ipc_inbox *box, const struct channel *source, size_t requested,
+                        const struct file_inline_open *open, uint64_t adopt_handle)
 {
     if (requested && (source || (client && !client->exec_reader))) {
         return -EPERM;
@@ -306,14 +311,35 @@ static int connect_file(struct dispatcher *d, struct filed_client *client,
     if (requested && requested != FILE_IMAGE_WINDOW) {
         return -EINVAL;
     }
+    /* open は先にストレージ側で成否を確定し、-ENOENT 等ではチャネル対・
+     * 共有メモリ窓・監視登録のカーネル操作を一切行わない。 */
+    struct filed_file opened = {0};
+    if (open) {
+        d->rt->actor = client;
+        int open_rc = filed_open_path(d->rt, &opened, open->request, (const char *)open->path);
+        d->rt->actor = NULL;
+        if (open_rc) {
+            return open_rc;
+        }
+    }
     size_t bytes = requested ? requested : FILE_WINDOW;
     struct channel *ch = calloc(1, sizeof *ch);
     if (!ch) {
+        if (opened.opened) {
+            d->rt->actor = client;
+            filed_file_close(d->rt, &opened);
+            d->rt->actor = NULL;
+        }
         return -ENOMEM;
     }
     struct pacha_pair pair;
     int rc = ipc_pair(1, PACHA_R_CALL | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT, &pair);
     if (rc) {
+        if (opened.opened) {
+            d->rt->actor = client;
+            filed_file_close(d->rt, &opened);
+            d->rt->actor = NULL;
+        }
         free(ch);
         return -ENFILE;
     }
@@ -327,10 +353,19 @@ static int connect_file(struct dispatcher *d, struct filed_client *client,
     ch->file.window = fd < 0 ? NULL : file_map_window(fd, bytes);
     /* 呼出端を渡した直後から要求が届くので、監視登録の成功が公開条件。 */
     if (!ch->file.window || subscribe(d, ch)) {
+        if (opened.opened) {
+            d->rt->actor = client;
+            filed_file_close(d->rt, &opened);
+            d->rt->actor = NULL;
+        }
         file_unmap_window(ch->file.window, ch->file.window_size);
+        if (fd >= 0) {
+            pacha_sys_fd_close(fd);
+        }
         pacha_sys_fd_close(pair.second);
+        pacha_sys_fd_close(pair.first);
         free(ch);
-        rc = -ENOMEM;
+        return -ENOMEM;
     } else {
         if (client) {
             ++client->open_files;
@@ -343,8 +378,41 @@ static int connect_file(struct dispatcher *d, struct filed_client *client,
                 ch->file.writable = source->file.writable;
             }
         }
+        if (open) {
+            ch->file.handle = opened.handle;
+            ch->file.opened = opened.opened;
+            ch->file.readable = opened.readable;
+            ch->file.writable = opened.writable;
+            ch->file.executable = opened.executable;
+            if (open->request.op == FILE_EXEC) {
+                struct fs_exec_request query = {.no_new_privs = open->request.no_new_privs,
+                                                .interpreter = open->request.interpreter};
+                memcpy(ch->file.window, &query, sizeof query);
+                struct file_request attrs = {.op = FILE_EXEC_ATTRIBUTES};
+                d->rt->actor = client;
+                rc = filed_file_request(d->rt, &ch->file, attrs, NULL);
+                d->rt->actor = NULL;
+            }
+        } else if (adopt_handle) {
+            kb2_fs_request_t fl = {.opcode = KB2_FILESYSTEM_OP_FCNTL,
+                                   .handle = adopt_handle,
+                                   .flags = F_GETFL};
+            kb2_fs_response_t resp;
+            d->rt->actor = client;
+            rc = filed_storage_request(d->rt, &fl, NULL, 0, &resp, NULL, 0);
+            d->rt->actor = NULL;
+            if (!rc) {
+                uint64_t mode_flags = (uint64_t)resp.result;
+                ch->file.handle = adopt_handle;
+                ch->file.opened = true;
+                ch->file.readable = (mode_flags & O_ACCMODE) != O_WRONLY &&
+                                    !(mode_flags & 010000000u);
+                ch->file.writable = (mode_flags & O_ACCMODE) == O_RDWR && ch->file.readable;
+                ch->file.executable = false;
+            }
+        }
         struct pacha_message msg;
-        struct file_response reply = {.handle = source ? ch->file.handle : 0};
+        struct file_response reply = {.handle = ch->file.handle};
         ipc_message(&msg, &reply, sizeof reply);
         /* 複製済みの端点はopen済みで、接続や資格情報の操作には使えない。 */
         uint64_t transfer = source ? PACHA_R_TRANSFER : 0;
@@ -472,7 +540,7 @@ static int bind_file(struct dispatcher *d, struct filed_client *target,
         }
 
         d->rt->actor = target;
-        int result = connect_file(d, target, inherit, ch, 0);
+        int result = connect_file(d, target, inherit, ch, 0, NULL, 0);
         d->rt->actor = NULL;
         return result;
     }
@@ -547,6 +615,8 @@ static int64_t handle_request(struct dispatcher *d, struct channel *ch, struct i
         case FILE_EXEC_ATTRIBUTES:
         case FILE_PREAD:
         case FILE_STAT:
+        case FILE_SNAPSHOT:
+        case FILE_RX:
             break;
 
         default:
@@ -562,11 +632,12 @@ static int64_t handle_request(struct dispatcher *d, struct channel *ch, struct i
         if (file_reserve_fds(PACHA_IPC_FDS + 4)) {
             return -ENFILE;
         }
-        return connect_file(d, ch->client, box, ch, 0);
+        return connect_file(d, ch->client, box, ch, 0, NULL, 0);
     case FILE_ATTACH:
         return filed_attach(d->rt, file, box);
     case FILE_SHARED:
         return filed_shared(d->rt, file, q, box);
+    case FILE_RX:
     case FILE_SNAPSHOT:
         return filed_snapshot(d->rt, file, q, box);
     default:
@@ -666,6 +737,37 @@ static int dispatch(struct dispatcher *d, struct channel *ch)
 
             free(ids);
         }
+    } else if (ch->role == CLIENT && !box.delivery.message.count && box.delivery.reply >= 0 &&
+               box.delivery.message.size == sizeof(struct file_inline_open)) {
+        struct file_inline_open open;
+        memcpy(&open, box.delivery.message.data, sizeof open);
+        bool bundle = open.request.op == FILE_EXEC_BUNDLE;
+        bool exec = bundle || open.request.op == FILE_EXEC;
+        if ((!exec && open.request.op != FILE_OPEN) || open.request.length > sizeof open.path ||
+            (exec && (open.request.directory || open.request.no_new_privs > 1 ||
+                      open.request.interpreter > 1))) {
+            answer.result = -EINVAL;
+        } else if (ch->client->inactive) {
+            answer.result = -ESTALE;
+        } else if (exec != ch->client->exec_reader || ch->client->policy_reader) {
+            answer.result = -EPERM;
+        } else if (file_reserve_fds(PACHA_IPC_FDS + 4)) {
+            answer.result = -ENFILE;
+        } else if (bundle) {
+            d->rt->actor = ch->client;
+            int rc_bundle = filed_exec_bundle(d->rt, &open, &box);
+            d->rt->actor = NULL;
+            if (box.delivery.reply >= 0) {
+                struct file_exec_bundle_reply err = {.result = rc_bundle ? rc_bundle : -EIO};
+                struct pacha_message reply_msg;
+                ipc_message(&reply_msg, &err, sizeof err);
+                ipc_reply(&box, &reply_msg);
+            }
+            answer.result = 0;
+        } else {
+            answer.result = connect_file(d, ch->client, &box, NULL, exec ? FILE_IMAGE_WINDOW : 0,
+                                         &open, 0);
+        }
     } else if (!box.delivery.message.count && box.delivery.message.size == sizeof q &&
                box.delivery.reply >= 0) {
         memcpy(&q, box.delivery.message.data, sizeof q);
@@ -689,7 +791,24 @@ static int dispatch(struct dispatcher *d, struct channel *ch)
         } else if (file_reserve_fds(PACHA_IPC_FDS + 4)) {
             answer.result = -ENFILE;
         } else if (q.op == FILE_CONNECT) {
-            answer.result = connect_file(d, ch->client, &box, NULL, q.length);
+            answer.result = connect_file(d, ch->client, &box, NULL, q.length, NULL, 0);
+        } else if (q.op == FILE_ADOPT) {
+            if (ch->role != CLIENT || !q.directory || ch->client->exec_reader ||
+                ch->client->policy_reader) {
+                answer.result = -EPERM;
+            } else {
+                answer.result = connect_file(d, ch->client, &box, NULL, 0, NULL, q.directory);
+            }
+        } else if (q.op == FILE_RX || q.op == FILE_SNAPSHOT) {
+            if (ch->role != CLIENT || !q.directory || ch->client->exec_reader ||
+                ch->client->policy_reader) {
+                answer.result = -EPERM;
+            } else {
+                struct filed_file tmp = {.opened = 1, .readable = 1, .handle = q.directory};
+                d->rt->actor = ch->client;
+                answer.result = filed_snapshot(d->rt, &tmp, q, &box);
+                d->rt->actor = NULL;
+            }
         } else if (q.op == FILE_REGISTER) {
             answer.result = ch->role == MANAGER ? register_client(d, q.offset, q.flags, NULL,
                                                                   false, &box, NULL, NULL)
@@ -728,6 +847,8 @@ int filed_runtime_serve(filed_runtime_t *rt)
             free(manager);
         }
     }
+    if (!rc)
+        rc = rx_start(rt);
     if (!rc) {
         rc = capsule_ready();
     }
@@ -740,13 +861,16 @@ int filed_runtime_serve(filed_runtime_t *rt)
             break;
         }
         for (int i = 0; i < n && !rc && !d.stopping; ++i) {
+            rx_lock(rt);
             rc = dispatch(&d, (struct channel *)(uintptr_t)events[i].cookie);
             /* 管理要求の成否が曖昧になった世代では残りの要求も処理できない。 */
             if (!rt->storage_generation) {
                 rc = -EIO;
             }
+            rx_unlock(rt);
         }
     }
+    rx_stop(rt);
     while (d.channels) {
         int error = retire(&d, d.channels);
         if (!rc) {

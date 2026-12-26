@@ -16,6 +16,7 @@
 #include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -25,6 +26,13 @@
 
 static void files(void)
 {
+    /* dpkg-preconfigure が / で行う stat(".") と同じ引数の渡し方。 */
+    struct stat st;
+    CHECK(!chdir("/"));
+    CHECK(!syscall(SYS_newfstatat, (long)(unsigned int)AT_FDCWD, ".", &st, 0));
+    CHECK(S_ISDIR(st.st_mode));
+    CHECK(syscall(SYS_newfstatat, (long)(unsigned int)-2, ".", &st, 0) == -1 && errno == EBADF);
+
     int dir = open("/scratch", O_DIRECTORY | O_RDONLY);
     CHECK(dir >= 0);
     int fd = openat(dir, "source", O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -40,7 +48,6 @@ static void files(void)
     CHECK(!symlinkat("renamed", dir, "soft"));
     char text[32];
     CHECK(readlinkat(dir, "soft", text, sizeof text) == 7 && !memcmp(text, "renamed", 7));
-    struct stat st;
     CHECK(!fstatat(dir, "soft", &st, 0) && st.st_nlink == 2 && st.st_size == 4096);
     CHECK((st.st_mode & 0777) == 0640);
     struct timespec times[] = {{123, 0}, {456, 789}};
@@ -59,6 +66,59 @@ static void files(void)
     CHECK(!unlinkat(dir, "renamed", 0));
     close(fd);
     close(dir);
+}
+
+/* 一回のシステムコールで共有窓を何度も使う。先頭だけが一致する破損と、
+ * 同じ範囲への上書きを検出するため、位置ごとに異なる内容を照合する。 */
+static void check_contents(int fd, const unsigned char *expected, size_t length)
+{
+    struct stat st;
+    CHECK(!fstat(fd, &st));
+    CHECK(st.st_size == (off_t)length);
+
+    unsigned char bytes[4096];
+    for (size_t at = 0; at < length;) {
+        ssize_t n = pread(fd, bytes, sizeof bytes, at);
+        CHECK(n > 0 && (size_t)n <= length - at);
+        CHECK(!memcmp(bytes, expected + at, n));
+        at += n;
+    }
+}
+
+static void large_writes(void)
+{
+    static unsigned char data[128 * 1024];
+    for (size_t i = 0; i < sizeof data; ++i) {
+        data[i] = (i * 37) ^ (i >> 8) ^ (i >> 16);
+    }
+
+    int fd = open("/scratch/large", O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(write(fd, data, sizeof data) == sizeof data);
+    static unsigned char full[sizeof data];
+    CHECK(pread(fd, full, sizeof full, 0) == sizeof full && !memcmp(full, data, sizeof full));
+    CHECK(!lseek(fd, 0, SEEK_SET));
+    CHECK(read(fd, full, sizeof full) == sizeof full && !memcmp(full, data, sizeof full));
+    check_contents(fd, data, sizeof data);
+
+    /* 両端を残したまま途中から置換する。ファイル位置は末尾に残る。 */
+    size_t start = 73;
+    size_t length = sizeof data - start - 17;
+    for (size_t i = start; i < start + length; ++i) {
+        data[i] ^= 0xff;
+    }
+    CHECK(pwrite(fd, data + start, length, start) == (ssize_t)length);
+    CHECK(lseek(fd, 0, SEEK_CUR) == sizeof data);
+    check_contents(fd, data, sizeof data);
+
+    CHECK(!ftruncate(fd, 0));
+    CHECK(lseek(fd, 0, SEEK_SET) == 0);
+    size_t split = 65537;
+    struct iovec parts[] = {{data, split}, {data + split, sizeof data - split}};
+    CHECK(writev(fd, parts, 2) == sizeof data);
+    check_contents(fd, data, sizeof data);
+    CHECK(!close(fd));
+    CHECK(!unlink("/scratch/large"));
 }
 
 static void limits(void)
@@ -88,6 +148,9 @@ static void system_info(void)
 {
     CHECK(!syscall(SYS_unshare, CLONE_FS | CLONE_FILES));
     CHECK(syscall(SYS_unshare, CLONE_NEWNS) < 0 && errno == EPERM);
+    CHECK(syscall(SYS_clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0) < 0 && errno == EPERM);
+    unsigned long args[11] = {[0] = CLONE_NEWNS, [4] = SIGCHLD};
+    CHECK(syscall(SYS_clone3, args, sizeof args) < 0 && errno == EPERM);
     CHECK(!syscall(SYS_membarrier, 0, 0));
     CHECK(syscall(SYS_getxattr, "/data", "user.test", NULL, 0) < 0 && errno == ENODATA);
     CHECK(syscall(SYS_flistxattr, -1, NULL, 0) < 0 && errno == EBADF);
@@ -190,6 +253,9 @@ static void private_memory(void)
     CHECK(mlock(next, 8192) < 0 && errno == ENOMEM);
     CHECK(madvise(next, 4096, MADV_DONTNEED) < 0 && errno == EINVAL && next[0] == 123);
     CHECK(!munlock(next, 4096));
+    CHECK(!mlock(next + 12288, 4096));
+    CHECK(!mincore(next + 12288, 4096, &vec) && (vec & 1));
+    CHECK(!munlock(next + 12288, 4096));
     CHECK(!setrlimit(RLIMIT_MEMLOCK, &old));
     CHECK(!madvise(next, 4096, MADV_DONTNEED) && !next[0]);
     CHECK(mremap(next, 16384, 4096, 0) == next);
@@ -207,6 +273,10 @@ static void child_events(void)
     }
     int fd = syscall(SYS_pidfd_open, pid, 0);
     CHECK(fd >= 0 && fcntl(fd, F_GETFD) == FD_CLOEXEC);
+    unsigned int fields[18] = {8};
+    CHECK(!syscall(SYS_ioctl, fd, 0xc048ff0b, fields));
+    CHECK(fields[0] == 7 && fields[4] == pid && fields[5] == pid && fields[6] == getpid());
+    CHECK(fields[7] == getuid() && fields[8] == getgid());
     struct pollfd item = {.fd = fd, .events = POLLIN};
     CHECK(!poll(&item, 1, 0));
     CHECK(!syscall(SYS_pidfd_send_signal, fd, SIGKILL, NULL, 0));
@@ -277,13 +347,123 @@ static void notifications(void)
     close(fd);
 }
 
+/* 先頭を 1 ページずらし、端数のある EOF とその後ろを同時に置き換える。 */
+static void private_file(void)
+{
+    const char *path = "/scratch/mapped";
+    const size_t page = 4096;
+    const size_t length = 1024 * 1024;
+    const size_t last = length - 2 * page + 16;
+    int fd = open(path, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    CHECK(pwrite(fd, "A", 1, page) == 1);
+    /* ファイル先頭以外から写像し、固定ページの管理単位をまたいで読む。 */
+    for (unsigned char i = 56; i < 80; ++i)
+        CHECK(pwrite(fd, &i, 1, (i + 1) * page) == 1);
+    CHECK(pwrite(fd, "Z", 1, page + last) == 1);
+    CHECK(!close(fd));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+
+    char *dst = mmap(NULL, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(dst != MAP_FAILED);
+    dst[0] = 'B';
+    int reserve = MAP_PRIVATE | MAP_FIXED_NOREPLACE;
+    CHECK(mmap(dst, length, PROT_READ, reserve, fd, page) == MAP_FAILED);
+    CHECK(errno == EEXIST && dst[0] == 'B');
+    CHECK(mmap(dst, length, PROT_READ, MAP_FIXED | MAP_PRIVATE, fd, page) == dst);
+    CHECK(!close(fd));
+    unsigned char resident;
+    CHECK(!mincore(dst, page, &resident) && !(resident & 1));
+    CHECK(dst[0] == 'A' && dst[last] == 'Z');
+    for (int i = 56; i < 80; ++i)
+        CHECK(dst[i * page] == i);
+    CHECK(!mincore(dst, page, &resident) && (resident & 1));
+    CHECK(!dst[last + 1] && !dst[length - page - 1] && !dst[length - 1]);
+    CHECK(mprotect(dst, page, PROT_READ | PROT_EXEC) < 0);
+    CHECK(!mprotect(dst, length, PROT_READ | PROT_WRITE));
+    dst[0] = 'C';
+    int child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        CHECK(dst[0] == 'C');
+        dst[0] = 'D';
+        dst[73 * page] = 'X';
+        dst[last] = 'Y';
+        dst[length - 1] = 'X';
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && !status);
+    CHECK(dst[0] == 'C' && dst[last] == 'Z' && !dst[length - 1]);
+    CHECK(dst[73 * page] == 73);
+    CHECK(!munmap(dst, length));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    char *tail = mmap(NULL, length, PROT_READ, MAP_PRIVATE, fd, 2 * length);
+    CHECK(tail != MAP_FAILED && !tail[0] && !tail[length - 1]);
+    CHECK(!munmap(tail, length));
+    char byte;
+    CHECK(fd >= 0 && pread(fd, &byte, 1, page) == 1 && byte == 'A');
+    CHECK(!close(fd));
+    CHECK(!unlink(path));
+}
+
+/* 同じファイルを 2 箇所で実行し、更新後も旧世代の写像だけを維持する。 */
+static void executable_file(void)
+{
+    const char *path = "/scratch/code";
+    unsigned char code[] = {0xb8, 42, 0, 0, 0, 0xc3};
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0700);
+    CHECK(fd >= 0 && write(fd, code, sizeof code) == sizeof code);
+    CHECK(!close(fd));
+    int rx = PROT_READ | PROT_EXEC;
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    int (*first)(void) = mmap(NULL, 4096, rx, MAP_PRIVATE, fd, 0);
+    int (*second)(void) = mmap(NULL, 4096, rx, MAP_PRIVATE, fd, 0);
+    CHECK(!close(fd));
+    CHECK(first != MAP_FAILED && second != MAP_FAILED && first != second);
+    CHECK(first() == 42 && second() == 42);
+    CHECK(mprotect(first, 4096, PROT_READ | PROT_WRITE) < 0);
+    CHECK(!mprotect(first, 4096, PROT_READ));
+    CHECK(mprotect(first, 4096, PROT_READ | PROT_WRITE) < 0);
+    CHECK(!mprotect(first, 4096, rx));
+    fd = open(path, O_WRONLY);
+    code[1] = 43;
+    CHECK(fd >= 0 && write(fd, code, sizeof code) == sizeof code);
+    CHECK(!close(fd));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(mmap(second, 4096, rx, MAP_PRIVATE | MAP_FIXED, fd, 0) == second);
+    CHECK(!close(fd));
+    CHECK(first() == 42 && second() == 43);
+    /* getpid の syscall 位置は同じ表から 2 つの仮想番地へ展開される。 */
+    unsigned char get_pid[] = {0xb8, SYS_getpid, 0, 0, 0, 0x0f, 0x05, 0xc3};
+    fd = open(path, O_WRONLY);
+    CHECK(fd >= 0 && write(fd, get_pid, sizeof get_pid) == sizeof get_pid);
+    CHECK(!close(fd));
+    fd = open(path, O_RDONLY);
+    CHECK(fd >= 0);
+    CHECK(mmap(first, 4096, rx, MAP_PRIVATE | MAP_FIXED, fd, 0) == first);
+    CHECK(mmap(second, 4096, rx, MAP_PRIVATE | MAP_FIXED, fd, 0) == second);
+    CHECK(!close(fd));
+    CHECK(first() == getpid() && second() == getpid());
+    CHECK(!munmap(first, 4096));
+    CHECK(!munmap(second, 4096));
+    CHECK(!unlink(path));
+}
+
 int main(void)
 {
     system_info();
     limits();
     batch();
     files();
+    large_writes();
     private_memory();
+    private_file();
+    executable_file();
     shared_memory();
     child_events();
     timers();

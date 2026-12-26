@@ -97,7 +97,7 @@ static int64_t transfer(struct sys_context *c, bool write)
             error = LIMIT;
             break;
         }
-        if (left && (va < PAGE_SIZE || va >= USER_END || left > USER_END - va)) {
+        if (left && (va >= USER_END || left > USER_END - va)) {
             error = FAULT;
             break;
         }
@@ -155,6 +155,14 @@ static int64_t ipc_op(struct sys_context *c)
     uint64_t op = c->regs.rdi;
     struct endpoint *e = (struct endpoint *)c->target;
     struct fd_table *files = sys_files(c);
+    /* 通知ビットの送受信にはメッセージ本体も返信枠もない。 */
+    if (op == PACHA_IPC_NOTIFY)
+        return ipc_notify(e, c->in.value.value);
+    if (op == PACHA_IPC_TAKE) {
+        struct ipc_wait wait = {c->thread, c->in.take.deadline, c->now};
+        int result = ipc_take(e, c->in.take.mask, &c->out.value.value, &wait);
+        return result == IPC_WAITING ? sys_pending(c) : result;
+    }
     struct ipc_message m;
     page_copy(&m, &c->in.message, sizeof m);
     struct pacha_receive a = c->in.call.receive;
@@ -170,18 +178,12 @@ static int64_t ipc_op(struct sys_context *c)
     case PACHA_IPC_ENDPOINT: case PACHA_IPC_PAIR:
         return create_channel(c, OBJ_ENDPOINT, op == PACHA_IPC_PAIR);
     case PACHA_IPC_SEND: return ipc_send(e, files, &m);
-    case PACHA_IPC_NOTIFY: return ipc_notify(e, c->in.value.value);
     case PACHA_IPC_REPLY:
-        if (!c->local)
-            c->runtime->collect = true;
+        /* 入口が返信枠を保持している。FD 消費後の最終返却は release が行う。 */
         return ipc_reply(files, c->regs.rsi, &m);
     case PACHA_IPC_CALL:
         error = ipc_call(e, c->thread, &m, cap, &c->delivery, a.deadline, c->now);
         return error ? error : sys_pending(c);
-    case PACHA_IPC_TAKE:
-        wait.deadline = c->in.take.deadline;
-        error = ipc_take(e, c->in.take.mask, &c->out.value.value, &wait);
-        break;
     case PACHA_IPC_REPLY_RECEIVE:
         if (c->in.reply_receive.reserved || c->in.reply_receive.reply < 0)
             return INVALID;
@@ -202,7 +204,7 @@ static int64_t ipc_op(struct sys_context *c)
     }
     if (error == IPC_WAITING)
         return sys_pending(c);
-    if (!error && op != PACHA_IPC_TAKE) {
+    if (!error) {
         page_copy(&c->out.delivery, &c->delivery, sizeof c->delivery);
         c->out.delivery.flags |= c->progress;
     }
@@ -234,7 +236,6 @@ static int64_t key(struct sys_context *c, uint64_t address, struct futex **out)
             continue;
         if (c->local)
             return SYS_RELOCK;
-        rt->collect = true;
         *out = k;
         return OK;
     }
@@ -246,7 +247,6 @@ static int64_t key(struct sys_context *c, uint64_t address, struct futex **out)
         return AGAIN;
     if (c->local)
         return SYS_RELOCK;
-    rt->collect = true;
     struct sys_node *n = sys_new(rt, 0);
     if (!n)
         return NO_MEMORY;
@@ -256,6 +256,32 @@ static int64_t key(struct sys_context *c, uint64_t address, struct futex **out)
     else
         *out = &n->futex;
     return error;
+}
+
+/* WAIT/WAKE は編集区間で一つのキーだけを変更する。通知元の排他を
+ * 解いた後も、待機者または PI 所有者がいれば unbind は撤去を拒む。
+ * 完了済みの待機が参照するのはキーではなく領域の source。 */
+static void reap_key(struct sys_runtime *rt, struct futex *key)
+{
+    /* 最後の固定解除でマッピングを失ったページの課金が戻ると、
+     * 委譲元の Factory まで回収可能になるので連鎖の検査を残す。 */
+    bool unmapped = !key->pin.frame->refs;
+    if (futex_unbind(key) != OK)
+        return;
+    sys_free(rt, (struct sys_node *)((unsigned char *)key - offsetof(struct sys_node, futex)));
+    if (unmapped)
+        rt->collect = true;
+}
+
+void sys_reap_idle_futexes(struct sys_runtime *rt)
+{
+    /* 編集区間でのみ走査する。REQUEUE や別の起床で待機時の番地も
+     * キーも無効になり得るので、現在の領域に残ったキーから探す。 */
+    for (struct futex *f = rt->futexes.keys, *next; f; f = next) {
+        next = f->next;
+        if (!f->waiters.first && !f->owner)
+            reap_key(rt, f);
+    }
 }
 
 static int64_t futex_op(struct sys_context *c)
@@ -269,14 +295,20 @@ static int64_t futex_op(struct sys_context *c)
     int64_t error = key(c, a->value.value, &x);
     if (error)
         return error;
+    /* 複数キーの操作や所有権の変更では、途中の失敗も含め従来の回収を行う。 */
+    if (c->regs.rdi != PACHA_FUTEX_WAIT && c->regs.rdi != PACHA_FUTEX_WAKE)
+        c->runtime->collect = true;
     switch (c->regs.rdi) {
     case PACHA_FUTEX_WAIT:
         error = futex_wait(x, c->thread, a->futex_wait.expected, a->futex_wait.deadline, c->now);
+        if (error)
+            reap_key(c->runtime, x);
         break;
     case PACHA_FUTEX_WAKE:
         if (!x)
             return 0;
         error = futex_wake(x, a->wake.limit, &n);
+        reap_key(c->runtime, x);
         break;
     case PACHA_FUTEX_EXCHANGE: {
         struct pacha_exchange v = a->exchange;

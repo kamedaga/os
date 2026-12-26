@@ -33,10 +33,12 @@ static int map(int task, int fd, uint64_t base, uint64_t size, unsigned access)
 }
 
 static int load_bytes(int self, int task, int factory, uint64_t address, uint64_t memsz, unsigned prot,
-                      const unsigned char *data, uint64_t filesz)
+                      const unsigned char *data, uint64_t filesz, int *cached)
 {
     uint64_t base = address & ~UINT64_C(4095);
     uint64_t size = ((address + memsz + 4095) & ~UINT64_C(4095)) - base;
+    if (cached && *cached != NONE)
+        return map(task, *cached, base, size, prot);
     struct pacha_alloc a = {{factory, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_MAP_EXEC}, size};
     int fd = call(PACHA_SYS_MEMORY, PACHA_MEMORY_CREATE, NONE, IN(a), EMPTY);
     if (fd < 0)
@@ -48,20 +50,23 @@ static int load_bytes(int self, int task, int factory, uint64_t address, uint64_
     int error = map_region(self, fd, scratch.address, size, PACHA_VM_READ | PACHA_VM_WRITE,
                            PACHA_HINT, 0, &scratch.address);
     if (!error) {
-        volatile unsigned char *dest = (void *)(scratch.address + address - base);
-        for (uint64_t j = 0; j < filesz; ++j)
-            dest[j] = data[j];
+        unsigned char *dest = (void *)(scratch.address + address - base);
+        __asm__ volatile ("rep movsb" : "+D"(dest), "+S"(data), "+c"(filesz) : : "memory");
         error = call(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, self, IN(scratch), EMPTY);
     }
     if (!error)
         error = map(task, fd, base, size, prot);
-    close_fd(fd);
+    if (!error && cached)
+        *cached = fd;
+    else
+        close_fd(fd);
     return error;
 }
 
 /* 呼出側が所有する未起動Taskへロードする。失敗時はTaskごと破棄する。 */
 static int load_segments(int self, int task, int factory, const unsigned char *data, uint64_t length,
-                         uint64_t bias, uint64_t *entry, uint64_t *phdr)
+                         uint64_t bias, uint64_t *entry, uint64_t *phdr,
+                         int *readonly, unsigned capacity)
 {
     const struct header *h = (const void *)data;
     if (length < sizeof *h || (uintptr_t)data % 8 || h->ident[0] != 127 || h->ident[1] != 'E' ||
@@ -96,7 +101,15 @@ static int load_segments(int self, int task, int factory, const unsigned char *d
         unsigned prot = PACHA_VM_READ;
         if (p->flags & 2) prot |= PACHA_VM_WRITE;
         if (p->flags & 1) prot |= PACHA_VM_EXEC;
-        int error = load_bytes(self, task, factory, bias + p->address, p->memsz, prot, data + p->offset, p->filesz);
+        /* 書込み可能なデータとスタックは毎回新規に作る。キャッシュが
+         * 満杯でも残りのセグメントは通常どおり読み込める。 */
+        int *cached = 0;
+        if (!(prot & PACHA_VM_WRITE) && capacity) {
+            cached = readonly++;
+            --capacity;
+        }
+        int error = load_bytes(self, task, factory, bias + p->address, p->memsz, prot,
+                               data + p->offset, p->filesz, cached);
         if (error) return error;
     }
     if (!executable) return PACHA_INVALID;
@@ -104,15 +117,18 @@ static int load_segments(int self, int task, int factory, const unsigned char *d
     return 0;
 }
 
-enum { STACK_HINT = 0x800000, STACK_SIZE = 65536, RW = PACHA_VM_READ | PACHA_VM_WRITE };
+/* LPR が後から配置する固定番地の Linux ELF に低位アドレスを残す。 */
+static const uint64_t STACK_HINT = UINT64_C(0x400000000000);
+enum { STACK_SIZE = 65536, RW = PACHA_VM_READ | PACHA_VM_WRITE };
 
 /* crt1はC関数の呼出規約とは異なり、16バイト境界のRSPからargcを読む。
  * 補助ベクタのポインタは全て子の仮想アドレスにする。 */
 int load_static_at(int self, int task, int factory, const char *program, const unsigned char *data,
-                   uint64_t length, uint64_t bias, unsigned file_port, struct pacha_context *context)
+                   uint64_t length, uint64_t bias, unsigned file_port, struct pacha_context *context,
+                   int *readonly, unsigned capacity)
 {
     uint64_t entry, phdr = 0;
-    int error = load_segments(self, task, factory, data, length, bias, &entry, &phdr);
+    int error = load_segments(self, task, factory, data, length, bias, &entry, &phdr, readonly, capacity);
     if (error) return error;
     if (!phdr) return PACHA_INVALID;
 
@@ -162,7 +178,7 @@ int load_static_at(int self, int task, int factory, const char *program, const u
     struct pacha_range top = {base + STACK_SIZE - 4096, 4096};
     error = call(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, task, IN(top), EMPTY);
     if (error) return error;
-    error = load_bytes(self, task, factory, sp, sizeof stack, RW, (const unsigned char *)&stack, sizeof stack);
+    error = load_bytes(self, task, factory, sp, sizeof stack, RW, (const unsigned char *)&stack, sizeof stack, 0);
     if (!error) *context = (struct pacha_context){.rip = entry, .rsp = sp, .rflags = 0x202};
     return error;
 }
@@ -170,12 +186,12 @@ int load_static_at(int self, int task, int factory, const char *program, const u
 int load_static(int self, int task, const char *program, const unsigned char *data,
                 uint64_t length, struct pacha_context *context)
 {
-    return load_static_at(self, task, NONE, program, data, length, 0, 0, context);
+    return load_static_at(self, task, NONE, program, data, length, 0, 0, context, 0, 0);
 }
 
 int load_readonly(int self, int task, int factory, uint64_t address, const void *data, uint64_t size)
 {
     if (!data || !size || !address || address % 4096 || address >= (1ull << 47) ||
         size > (1ull << 47) - address) return PACHA_INVALID;
-    return load_bytes(self, task, factory, address, size, PACHA_VM_READ, data, size);
+    return load_bytes(self, task, factory, address, size, PACHA_VM_READ, data, size, 0);
 }

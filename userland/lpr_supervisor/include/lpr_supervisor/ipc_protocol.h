@@ -358,19 +358,7 @@ _Static_assert(sizeof(lprs_diag_slot_t) == LPRS_DIAG_SLOT_BYTES,
     "lprs_diag_slot is one cache line");
 _Static_assert(sizeof(lprs_diag_attach_t) == 24, "lprs_diag_attach size");
 
-/* One serialized owner for hierarchy and process membership. IDs identify
- * objects, not authority: the authenticated process channel supplies identity. */
-enum {
-    LPRS_CGROUP_LOOKUP, LPRS_CGROUP_MKDIR, LPRS_CGROUP_RMDIR,
-    LPRS_CGROUP_STAT, LPRS_CGROUP_READ, LPRS_CGROUP_WRITE,
-    LPRS_CGROUP_LIST, LPRS_CGROUP_PATH, LPRS_CGROUP_MOUNT,
-    LPRS_CGROUP_MOUNTED,
-};
-enum {
-    LPRS_CGROUP_DIRECTORY, LPRS_CGROUP_PROCS, LPRS_CGROUP_EVENTS,
-    LPRS_CGROUP_CONTROLLERS, LPRS_CGROUP_SUBTREE_CONTROL, LPRS_CGROUP_TYPE,
-    LPRS_CGROUP_KIND_COUNT,
-};
+#include "cgroup_types.h"
 typedef struct lprs_cgroup_request {
     uint64_t token;
     uint32_t action, kind;

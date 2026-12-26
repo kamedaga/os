@@ -212,11 +212,16 @@ int main(void)
     assert(filed_snapshot_cache_get(&cache,&stat,0,4096,base,&fd,&offset)==0);
     assert(!cache.count && !cache.bytes);
     cache.limit=16384;
-    filed_snapshot_cache_put_variant(&cache,&stat,0,4096,a,1);
+    filed_snapshot_cache_put_variant(&cache,&stat,0,8192,a,1);
     int pager_kind=-1;
     assert(!filed_snapshot_cache_get_variant(&cache,&stat,0,4096,base,0,
         &fd,&offset,&pager_kind));
-    assert(filed_snapshot_cache_get_variant(&cache,&stat,0,4096,base,1,
+    /* Resynchronization depends on both boundaries of the code range. */
+    assert(!filed_snapshot_cache_get_variant(&cache,&stat,4096,4096,base,1,
+        &fd,&offset,&pager_kind));
+    assert(!filed_snapshot_cache_get_variant(&cache,&stat,0,4096,base,1,
+        &fd,&offset,&pager_kind));
+    assert(filed_snapshot_cache_get_variant(&cache,&stat,0,8192,base,1,
         &fd,&offset,&pager_kind)==1 && pager_kind==0);
     pacha_fd_close(fd);filed_snapshot_cache_clear(&cache);
     pacha_fd_close(a);pacha_fd_close(b);pacha_fd_close(c);

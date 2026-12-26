@@ -18,7 +18,9 @@ struct local {
     struct address_space *active;
     uint64_t kicks[(MAX_CPUS + 63) / 64];
     uint32_t events;
+    uint64_t armed_deadline;
     bool ready, stopped, timer_irq;
+    _Alignas(64) bool polling; /* 遠隔CPUの書込みを通常の入口から分離する。 */
 };
 
 enum event {
@@ -26,10 +28,19 @@ enum event {
     SHOT_DOWN = 16, MIGRATED = 32, IPC_LOCAL = 64, TLB_INTERRUPT = 128, TIMER_FIRED = 256
 };
 
+extern bool pku_enabled;
+
+/* handler が非ゼロの間は PKRU の値によらず native syscall を受け付けない。 */
+struct domain {
+    uint64_t handler, gs;
+    uint32_t pkru, caller_pkru;
+};
+
 struct signal_context {
+    struct domain interrupted;
     struct pacha_signal_state settings;
     struct signal_queue pending;
-    uint64_t generation, frame;
+    uint64_t generation, frame, defer;
     _Alignas(64) unsigned char saved[832];
 };
 
@@ -38,6 +49,7 @@ struct execution {
     _Alignas(64) unsigned char xstate[832];
     struct alarm alarm;
     struct signal_context signals;
+    struct domain domain;
     struct pager_waiter fault;
     uint64_t address;
     unsigned fault_access, fault_code;
@@ -103,6 +115,8 @@ void notify_thread(struct thread *th);
 void observe(struct execution *state);
 void check_observers(void);
 void expire_deadlines(void);
+bool continue_user(struct sys_node *, bool yield);
+bool space_available(const struct address_space *);
 bool space_admit(struct address_space *space);
 void space_depart(struct address_space *space);
 void drain_space(struct address_space *space);

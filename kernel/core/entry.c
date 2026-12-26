@@ -213,6 +213,12 @@ int64_t sys_pending(struct sys_context *c)
 
 static void release(struct sys_context *c)
 {
+    if (c->once_table)
+        watch_once_detach(c);
+    if (c->poll_table) {
+        --c->poll_table->watch_count;
+        c->poll_table = NULL;
+    }
     /* wait.once の監視番号と世代を次の呼出しの固定記録として読まない。 */
     if (c->regs.rax == PACHA_SYS_WAIT && c->regs.rdi == PACHA_WAIT_ONCE)
         c->output = (struct user_span){0};
@@ -228,14 +234,6 @@ static void release(struct sys_context *c)
         c->target = NULL;
         c->pending = false;
         return;
-    }
-    /* FD番号は既に再利用され得る。監視中の端点とストリームは
-     * カウンタが非ゼロの間は回収されないので、登録時の参照を直接外す。 */
-    while (c->observed_count) {
-        uint64_t *count = c->observed[--c->observed_count];
-        if (!*count)
-            __builtin_trap();
-        --*count;
     }
     if (c->target)
         sys_put(c->runtime, c->target);
@@ -369,11 +367,35 @@ int64_t sys_dispatch(struct sys_context *c, const struct pacha_regs *regs)
     return finish(c, invoke(c));
 }
 
+static void collect_after_wait(struct sys_context *c, int result)
+{
+    uint64_t group = c->regs.rax, op = c->regs.rdi;
+    if (group == PACHA_SYS_FUTEX && op == PACHA_FUTEX_WAIT) {
+        /* 起床側がいない期限切れ・取消だけ、残ったキーを探す。 */
+        if (result != OK)
+            sys_reap_idle_futexes(c->runtime);
+        return;
+    }
+    /* IPC の端点と Pager は release まで保持する。対の端点も片側が
+     * 生きていれば解放されない。未配送の転送権は別途 sys_drop で返す。 */
+    if (group == PACHA_SYS_IPC || (group == PACHA_SYS_PAGER && op == PACHA_PAGER_RECEIVE))
+        return;
+    /* 一時監視のリンクは FD の失効時に外れる。単一端点を直接待つ場合だけは
+     * 失効後も source.attached が最後の保持になり得る。 */
+    if (group == PACHA_SYS_WAIT && op == PACHA_WAIT_ONCE && c->once_table)
+        return;
+    c->runtime->collect = true;
+}
+
 int64_t sys_resume(struct sys_context *c)
 {
     if (!c->pending || c->thread->wait.token != c->token)
         return CLOSED;
     /* 受信待ちの間に別Threadが監視を始められる。完了を消費する前に戻す。 */
+    /* 監視FDが消えた後はsource_finishが最後の保持を解く可能性がある。
+     * 番号が再利用されていても編集側で回収まで進める。 */
+    if (c->local && c->poll_table && !fd_current(c->poll_table, c->keys[0]))
+        return SYS_RELOCK;
     if (c->local && observed_endpoint(c))
         return SYS_RELOCK;
     if (c->thread->exiting) {
@@ -381,7 +403,7 @@ int64_t sys_resume(struct sys_context *c)
         return SYS_EXITED;
     }
     if (c->thread->wait.state == ARMED) {
-        if (c->regs.rax == PACHA_SYS_WAIT || c->regs.rax == PACHA_SYS_PAGER)
+        if (!c->poll_table && (c->regs.rax == PACHA_SYS_WAIT || c->regs.rax == PACHA_SYS_PAGER))
             sys_recheck(c);
         wait_expire(c->thread, c->token, c->now);
     }
@@ -390,12 +412,10 @@ int64_t sys_resume(struct sys_context *c)
         return SYS_PENDING;
     c->pending = false;
     if (!c->local)
-        c->runtime->collect = true;
+        collect_after_wait(c, result);
     if (c->regs.rax == PACHA_SYS_WAIT) {
         if (c->regs.rdi == PACHA_WAIT_SLEEP && result == TIMEOUT)
             result = OK;
-        if (c->once.table)
-            wait_unbind(&c->once);
         /* 起床後に別の受信者が先に取り出した場合も元の期限で待ち直す。 */
         if (c->regs.rdi == PACHA_WAIT_NEXT && result == OK)
             return finish(c, subscription_call(c));
@@ -422,8 +442,6 @@ void sys_abort(struct sys_context *c)
     int ignored;
     if (th->state == RUNNING)
         wait_take(th, c->token, &ignored);
-    if (c->once.table)
-        wait_unbind(&c->once);
     if (c->regs.rax == PACHA_SYS_WAIT && c->regs.rdi == PACHA_WAIT_NEXT)
         subscription_abort(c);
     struct capability cap;

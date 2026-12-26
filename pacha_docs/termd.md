@@ -3,10 +3,14 @@
 [termd](../userland/termd/native/service.c) は独立した Task で kobox2 のコンソール用 Linux を起動する。ひとつのインスタンスで複数の PTY を扱う。各 PTY は Linux の devpts 上にあり、行編集、エコー、入出力キュー、端末設定、画面サイズは Linux が管理する。
 
 ```text
-                         ┌─ master A ─┐          ┌─ slave A ─ Supervisor A ─ shell A
-PCI UART ── Desktop ─────┤            ├─ termd ──┤
-                         └─ master B ─┘          └─ slave B ─ Supervisor B ─ shell B
+UART ── Desktop ── master ══ termd ══ slave ── login
+SSH 接続 A ─────── master ══ termd ══ slave ── shell A
+SSH 接続 B ─────── master ══ termd ══ slave ── shell B
 ```
+
+SSH の二つのシェルは同じ Supervisor を利用できる。[Supervisor](../userland/lpr_supervisor/src/pty.c) は `/dev/ptmx` を開くたびに termd へ PTY を要求する。`/dev/pts/N` の番号は Supervisor 内で割り当てる。制御セッション、前景プロセスグループ、所有者、モード、SELinux ラベルは PTY ごとに管理する。
+
+動的に開いた端末は、open ごとのキーと寿命を通知する端点で識別する。dup、fork、exec、SCM_RIGHTS で引き継いだ最後の参照が閉じるとキーが失効する。Desktop から受け取る初期の slave は Supervisor の終了まで保持する。
 
 ## 端末とセッションの寿命
 
@@ -18,7 +22,7 @@ PCI UART ── Desktop ─────┤            ├─ termd ──┤
 
 ## 現在の対応範囲
 
-[Linux 側の入口](../kobox2/linux-sandbox/kobox/boot/pty_service.c) は read、write、poll と固定長の ioctl を扱う。利用者のポインタは渡さない。両端を非ブロッキングで開き、Linux の poll が登録する待ち行列に通知先をつなぐ。master の通知は mux に、slave の通知は Supervisor を経由して各 LPR に届く。通知を消費してから状態を調べるため、確認と待機の間に届いた通知も端点に残る。対話試験の mux は選択中の master だけを読み、非選択側の出力は Linux のキューに残る。画面の再描画や履歴の保存は行わない。
+[Linux 側の入口](../kobox2/linux-sandbox/kobox/boot/pty_service.c) は read、write、poll と固定長の ioctl を扱う。利用者のポインタは渡さない。両端を非ブロッキングで開き、Linux の poll が登録する待ち行列に通知先をつなぐ。master の通知はそれを保持するプロセスに、slave の通知は Supervisor を経由して各 LPR に届く。通知を消費してから状態を調べるため、確認と待機の間に届いた通知も端点に残る。対話試験の mux は選択中の master だけを読み、非選択側の出力は Linux のキューに残る。画面の再描画や履歴の保存は行わない。
 
 ## 端末から前景グループへのシグナル
 
@@ -33,7 +37,7 @@ Ctrl+Z → master A → Linux n_tty → 中継 A → SEND A → Supervisor A →
 
 ### 制御端末の引き継ぎ
 
-一つの Supervisor は委譲された slave 一つを `/dev/pts/0` として公開する。別の Supervisor で同じ番号が見えても、それぞれに渡された端点を参照する。`/proc/self/fd/0` のリンク先もこの名前を使い、glibc の `ttyname` で照合できる。所有者、グループ、モードは Supervisor が slave ごとに記録する。開いている FD は `fchown` や `fchmod` の後も有効で、新たに slave を開くときは変更後の属性と呼出元の資格情報を照合する。
+最初に slave を委譲された Supervisor はそれを `/dev/pts/0` に割り当てる。SSH のように同じ Supervisor で PTY を追加すると `/dev/pts/1`、`/dev/pts/2` と続く。`/proc/self/fd/0` と glibc の `ttyname` は、呼出元の標準入力が参照する slave の名前を返す。所有者、グループ、モードは Supervisor が slave ごとに記録する。開いている FD は `fchown` や `fchmod` の後も有効で、新たに slave を開くときは変更後の属性と呼出元の資格情報を照合する。
 
 `/dev/tty` は呼出元の制御端末を指す。`setsid` に成功した子は標準入出力の FD を保持するが、制御端末のない状態で始まる。新しいセッションリーダーは `TIOCSCTTY` で slave を取得できる。別のセッションが保持している場合、引数 1 と Linux の `CAP_SYS_ADMIN` が必要になる。以降の端末シグナルは新しい SID の前景グループに届く。セッションリーダーの終了時には前景グループに SIGHUP を送り、SID と前景グループを解放する。
 

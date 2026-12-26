@@ -257,7 +257,7 @@ static int run_service(struct ph_lifecycle *lifecycle, struct ph_ipc_packet *pac
     return run_prepared(lifecycle, result);
 }
 
-static void async_signal_linux(struct ph_lifecycle *lifecycle) {
+void ph_lifecycle_notify(struct ph_lifecycle *lifecycle) {
     unsigned state = atomic_load_explicit(&lifecycle->work, memory_order_relaxed);
     do {
         if (state == WORK_DONE) return;
@@ -279,13 +279,19 @@ static void async_fault(struct ph_lifecycle *lifecycle, int error) {
     atomic_store_explicit(&lifecycle->quiescing, 1, memory_order_release);
 }
 
-static void async_unpark(struct ph_lifecycle *lifecycle, unsigned state) {
-    atomic_store_explicit(&lifecycle->work, state, memory_order_release);
+static void wake_helper(struct ph_lifecycle *lifecycle) {
     /* Paired with the helper's arm/fenced recheck: neither side can miss
      * both the new state and the other's intent to sleep. */
     atomic_thread_fence(memory_order_seq_cst);
     if (atomic_load_explicit(&lifecycle->helper_parked, memory_order_acquire))
         ph_wake(&lifecycle->work);
+}
+
+static void async_done(struct ph_lifecycle *lifecycle) {
+    atomic_store_explicit(&lifecycle->work, WORK_DONE, memory_order_release);
+    atomic_store_explicit(&lifecycle->helper_stop, 1, memory_order_release);
+    ph_wake(&lifecycle->helper_stop);
+    wake_helper(lifecycle);
 }
 
 /* Advances between control receives while no wake reports one. Every
@@ -335,7 +341,7 @@ static int async_advance(void *context, void *service) {
     if (result == PH_LIFECYCLE_SERVICE_IDLE && stopping) {
         int error = atomic_load_explicit(&lifecycle->async_error, memory_order_acquire);
         atomic_store_explicit(&lifecycle->terminal, error ? error : 1, memory_order_release);
-        async_unpark(lifecycle, WORK_DONE);
+        async_done(lifecycle);
         PH_OK(lifecycle->service.wake(lifecycle->service.context));
         return 0;
     }
@@ -344,8 +350,17 @@ static int async_advance(void *context, void *service) {
         return PH_LIFECYCLE_SERVICE_PROGRESS;
     }
     if (!result && progressed) result = PH_LIFECYCLE_SERVICE_PROGRESS;
-    if (!result) async_unpark(lifecycle, WORK_IDLE);
-    return result;
+    if (result)
+        return result;
+
+    /* 最後の要求確認と待機の間に READY が立ったら再走査する。
+     * 受信側はすでに通知を消費しており、ここで上書きすると再通知は来ない。 */
+    unsigned busy = WORK_BUSY;
+    if (!atomic_compare_exchange_strong_explicit(&lifecycle->work, &busy,
+            WORK_IDLE, memory_order_acq_rel, memory_order_acquire))
+        return PH_LIFECYCLE_SERVICE_PROGRESS;
+    wake_helper(lifecycle);
+    return 0;
 }
 
 static int async_finish(void *context, void *service) {
@@ -355,7 +370,7 @@ static int async_finish(void *context, void *service) {
         memory_order_release, memory_order_relaxed)) ph_wake(&lifecycle->start);
     /* READY failure leaves the helper unstarted. Normal shutdown interrupts
      * its non-consuming FD wait before any watched capability is closed. */
-    async_unpark(lifecycle, WORK_DONE);
+    async_done(lifecycle);
     PH_OK(lifecycle->service.wake(lifecycle->service.context));
     PH_OK(ph_thread_join(lifecycle->receiver));
     lifecycle->receiver = NULL;
@@ -382,20 +397,23 @@ static long wait_receiver(struct pacha_pollfd *events, size_t count, uint64_t ti
 }
 
 static int receive_async(struct ph_lifecycle *lifecycle) {
+    int need_park = 1;
     for (;;) {
         if (atomic_load_explicit(&lifecycle->work, memory_order_acquire) == WORK_DONE)
             return 0;
-        atomic_store_explicit(&lifecycle->helper_parked, 1, memory_order_release);
-        atomic_thread_fence(memory_order_seq_cst);
-        unsigned state = atomic_load_explicit(&lifecycle->work, memory_order_acquire);
-        if (state == WORK_DONE) return 0;
-        if (state != WORK_IDLE ||
-            atomic_load_explicit(&lifecycle->quiescing, memory_order_acquire)) {
-            ph_wait(&lifecycle->work, state);
+        if (need_park || atomic_load_explicit(&lifecycle->quiescing, memory_order_acquire)) {
+            atomic_store_explicit(&lifecycle->helper_parked, 1, memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            unsigned state = atomic_load_explicit(&lifecycle->work, memory_order_acquire);
+            if (state == WORK_DONE) return 0;
+            if (state != WORK_IDLE ||
+                atomic_load_explicit(&lifecycle->quiescing, memory_order_acquire)) {
+                ph_wait(&lifecycle->work, state);
+                atomic_store_explicit(&lifecycle->helper_parked, 0, memory_order_release);
+                continue;
+            }
             atomic_store_explicit(&lifecycle->helper_parked, 0, memory_order_release);
-            continue;
         }
-        atomic_store_explicit(&lifecycle->helper_parked, 0, memory_order_release);
         int result;
         if (lifecycle->service.wait) {
             result = lifecycle->service.wait(lifecycle->service.context,
@@ -409,18 +427,25 @@ static int receive_async(struct ph_lifecycle *lifecycle) {
         }
         if (atomic_load_explicit(&lifecycle->work, memory_order_acquire) == WORK_DONE)
             return 0;
-        /* Which endpoint ended the wait is not reported; control is cheap to
-         * check once per helper wake, which is never per request. */
-        atomic_store_explicit(&lifecycle->control_hint, 1, memory_order_release);
-        if (result) {
-            async_fault(lifecycle, result);
-            async_signal_linux(lifecycle);
-        } else {
-            unsigned expected = WORK_IDLE;
-            if (atomic_compare_exchange_strong_explicit(&lifecycle->work, &expected,
-                WORK_READY, memory_order_release, memory_order_relaxed))
-                PH_OK(ph_task_ops.cpu_notify(0, KOBOX_LINUX_TASK_CONTROL_EVENT));
+        if (result == 2) {
+            /* CPU 0 handles wait_set directly; park until shutdown. */
+            need_park = 1;
+            continue;
         }
+        if (result < 0) {
+            need_park = 1;
+            atomic_store_explicit(&lifecycle->control_hint, 1, memory_order_release);
+            async_fault(lifecycle, result);
+        } else if (result == 0) {
+            /* Control or level-triggered endpoint ended the wait; wait for
+             * owner to drain it before re-entering wait. */
+            need_park = 1;
+            atomic_store_explicit(&lifecycle->control_hint, 1, memory_order_release);
+        } else {
+            /* Only consumed client doorbells or private wake ended the wait. */
+            need_park = 0;
+        }
+        ph_lifecycle_notify(lifecycle);
     }
 }
 

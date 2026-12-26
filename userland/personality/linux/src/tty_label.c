@@ -7,7 +7,7 @@
 static const char attribute[] = "security.selinux";
 
 /* /dev/tty は制御端末を参照する。FD と slave のパスは setsid 後も元の slave を指す。 */
-static int exchange_label(char *label, bool set, bool controlling)
+static int exchange_label(char *label, bool set, const struct terminal_ref *tty)
 {
     struct pacha_alloc alloc = {
         {-1, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER}, 4096
@@ -25,7 +25,12 @@ static int exchange_label(char *label, bool set, bool controlling)
         memcpy(window, label, FILE_CONTEXT_BYTES);
     }
 
-    struct lprs_request request = {.op = LPRS_TTY_LABEL, .target = set, .value = controlling};
+    struct lprs_tty request = {
+        .op = LPRS_TTY_LABEL,
+        .target = set,
+        .number = tty->number,
+        .key = {tty->key[0], tty->key[1]},
+    };
     struct pacha_message message;
     ipc_message(&message, &request, sizeof request);
     ipc_attach(&message, memory, PACHA_R_READ | PACHA_R_WRITE);
@@ -45,7 +50,7 @@ static int exchange_label(char *label, bool set, bool controlling)
     return response.result;
 }
 
-static int set_label(const char *value, size_t size, unsigned flags, bool controlling)
+static int set_label(const char *value, size_t size, unsigned flags, const struct terminal_ref *tty)
 {
     if (flags & XATTR_CREATE) {
         return -EEXIST;
@@ -61,10 +66,10 @@ static int set_label(const char *value, size_t size, unsigned flags, bool contro
     }
     char label[FILE_CONTEXT_BYTES] = {0};
     memcpy(label, value, size);
-    return exchange_label(label, true, controlling);
+    return exchange_label(label, true, tty);
 }
 
-long tty_xattr(unsigned op, bool controlling, const char *name, void *value, size_t size,
+long tty_xattr(unsigned op, const struct terminal_ref *tty, const char *name, void *value, size_t size,
                unsigned flags)
 {
     if (op != FS_XATTR_LIST && strcmp(name, attribute)) {
@@ -74,11 +79,11 @@ long tty_xattr(unsigned op, bool controlling, const char *name, void *value, siz
         return -EPERM;
     }
     if (op == FS_XATTR_SET) {
-        return set_label(value, size, flags, controlling);
+        return set_label(value, size, flags, tty);
     }
 
     char label[FILE_CONTEXT_BYTES];
-    int error = exchange_label(label, false, controlling);
+    int error = exchange_label(label, false, tty);
     if (error) {
         return error;
     }

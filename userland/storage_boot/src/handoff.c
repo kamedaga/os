@@ -41,6 +41,23 @@ int start_root(unsigned char *image, size_t size, const struct ph_storage_sessio
                                  PH_BOOTSTRAP_BLOB_RIGHTS | PACHA_R_TRANSFER);
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_STORAGE, PACHA_BOOT_STORAGE,
                                  PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER);
+    /* 任意の起動装置。既に同じ番号を再利用した内部 FD は渡さない。 */
+    const int optional[] = {PACHA_BOOT_NETWORK, PACHA_BOOT_GPU,
+                            PACHA_BOOT_KEYBOARD, PACHA_BOOT_MOUSE};
+    int granted[sizeof optional / sizeof *optional];
+    unsigned count = 0;
+    for (unsigned i = 0; !rc && i < sizeof optional / sizeof *optional; ++i) {
+        int fd = optional[i];
+        struct pacha_fd_info info;
+        int status = pacha_sys_fd_inspect(fd, &info);
+        if (status == PACHA_BAD_FD || (!status && info.type != PACHA_DEVICE)) continue;
+        if (status) {
+            rc = status;
+            break;
+        }
+        granted[count++] = fd;
+        rc = capsule_grant(&spec, fd, fd, PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER);
+    }
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_JOB, PACHA_BOOT_JOB, PACHA_BOOT_JOB_RIGHTS);
     if (!rc) rc = capsule_grant(&spec, PACHA_BOOT_FACTORY, PACHA_BOOT_FACTORY, PACHA_BOOT_FACTORY_RIGHTS);
     if (!rc) rc = capsule_grant(&spec, mount->child.task, PH_MOUNT_TASK, PH_MOUNT_RIGHTS | PACHA_R_TRANSFER);
@@ -49,6 +66,7 @@ int start_root(unsigned char *image, size_t size, const struct ph_storage_sessio
     free(image);
     pacha_sys_fd_close(PACHA_BOOT_MODULE);
     pacha_sys_fd_close(PACHA_BOOT_STORAGE);
+    while (count) pacha_sys_fd_close(granted[--count]);
     if (!rc) rc = wait_ready(&root, ready);
     if (ready >= 0) pacha_sys_fd_close(ready);
     if (root.task < 0) return rc;

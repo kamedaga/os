@@ -81,11 +81,25 @@ int capsule_task_spawn(const struct capsule_spec *spec, struct capsule_task *chi
     if (spec->cpu >= system.cpus) return PACHA_INVALID;
     if (system.cpus > PACHA_BATCH * 64) return PACHA_LIMIT;
 
+    struct capsule_image_cache *cache = spec->image_cache;
+    if (cache) {
+        if (!cache->elf) {
+            cache->elf = spec->elf;
+            cache->size = spec->size;
+            cache->factory = factory_of(spec);
+            for (size_t i = 0; i < sizeof cache->readonly / sizeof *cache->readonly; ++i)
+                cache->readonly[i] = PACHA_NO_FD;
+        }
+        if (cache->elf != spec->elf || cache->size != spec->size || cache->factory != factory_of(spec))
+            return PACHA_INVALID;
+    }
+
     int task = create_task(spec);
     if (task < 0) return task;
     struct pacha_context context;
     error = load_static_at(PACHA_LIBC_SELF, task, factory_of(spec), spec->name, spec->elf, spec->size,
-                           spec->load_bias, spec->file_port, &context);
+                           spec->load_bias, spec->file_port, &context, cache ? cache->readonly : 0,
+                           cache ? sizeof cache->readonly / sizeof *cache->readonly : 0);
     for (size_t i = 0; !error && i < spec->blob_count; ++i) {
         const struct capsule_blob *blob = &spec->blobs[i];
         error = load_readonly(PACHA_LIBC_SELF, task, factory_of(spec), blob->address, blob->data, blob->size);

@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 
 int __pacha_files_export(int, struct ipc_inbox *, uint64_t *);
 int __pacha_files_import(struct ipc_inbox *, uint64_t, int);
@@ -16,7 +17,9 @@ static const char *const device_paths[] = {[UX_NULL] = "/dev/null",
                                            [UX_ZERO] = "/dev/zero",
                                            [UX_FULL] = "/dev/full",
                                            [UX_RANDOM] = "/dev/random",
-                                           [UX_URANDOM] = "/dev/urandom"};
+                                           [UX_URANDOM] = "/dev/urandom",
+                                           [UX_DRM_PRIMARY] = "/dev/dri/card0",
+                                           [UX_DRM_RENDER] = "/dev/dri/renderD128"};
 
 static int send_file(int fd, uint64_t ofd)
 {
@@ -52,9 +55,14 @@ static int send_descriptor(int fd)
         q.arg = UX_WRITE;
         rights |= PACHA_R_WRITE;
         break;
+    case NOTIFY:
     case COUNTER:
-        q.arg = UX_EVENT;
+        q.arg = s->kind == NOTIFY ? UX_NOTIFY : UX_EVENT;
         rights |= PACHA_R_READ | PACHA_R_WRITE;
+        break;
+    case DMA_BUF:
+        q.arg = UX_DMA_BUF;
+        rights = PACHA_R_CALL | PACHA_R_TRANSFER;
         break;
     case MEMFILE:
         q.arg = UX_MEMORY;
@@ -66,10 +74,18 @@ static int send_descriptor(int fd)
         q.handle = s->clock;
         rights |= PACHA_R_READ | PACHA_R_CONFIG | PACHA_R_INSPECT;
         break;
+    case TERMINAL:
+        q.arg = UX_TTY;
+        rights = LPRS_TTY_HANDLE_RIGHTS;
+        break;
     case SIGNALS:
         q.arg = UX_SIGNAL;
         break;
     case VIRTUAL:
+        if (s->drm) {
+            q.arg = s->file->st.st_rdev == 226 * 256 ? UX_DRM_PRIMARY : UX_DRM_RENDER;
+            break;
+        }
         for (int i = UX_NULL; i <= UX_URANDOM; ++i) {
             if (!strcmp(s->file->path, device_paths[i])) {
                 q.arg = i;
@@ -91,6 +107,14 @@ static int send_descriptor(int fd)
                PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER | PACHA_R_INSPECT);
     if (s->handle >= 0) {
         ipc_attach(&caps, s->handle, rights);
+    }
+    if (s->drm) {
+        int rc = drm_export(s->drm, &caps);
+        if (rc) return rc;
+    }
+    if (s->kind == NOTIFY) {
+        ipc_attach(&caps, s->monitor_fd,
+                   PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER | PACHA_R_INSPECT);
     }
     return unix_exchange(q, &caps, NULL, NULL);
 }
@@ -156,14 +180,15 @@ static int receive_stream(struct ipc_inbox *box, const struct unix_result *out, 
     static const enum kind kind[] = {
         [UX_READ] = PIPE_IN,  [UX_WRITE] = PIPE_OUT,      [UX_MEMORY] = MEMFILE,
         [UX_EVENT] = COUNTER, [UX_SOCKET] = LOCAL_SOCKET, [UX_TIMER] = TIMER,
-        [UX_SIGNAL] = SIGNALS};
+        [UX_SIGNAL] = SIGNALS, [UX_TTY] = TERMINAL, [UX_NOTIFY] = NOTIFY, [UX_DMA_BUF] = DMA_BUF};
     int type = out->result;
     unsigned count = unix_cap_count(type);
-    if ((unsigned)type > UX_URANDOM || box->delivery.message.count != count) {
+    if ((unsigned)type > UX_DMA_BUF || box->delivery.message.count != count) {
         return -EPROTO;
     }
     struct virtual_file *v = NULL;
-    if (type >= UX_NULL) {
+    bool drm = type == UX_DRM_RENDER || type == UX_DRM_PRIMARY;
+    if (drm || (type >= UX_NULL && type <= UX_URANDOM)) {
         v = calloc(1, sizeof *v);
         if (!v) {
             return -ENOMEM;
@@ -176,7 +201,7 @@ static int receive_stream(struct ipc_inbox *box, const struct unix_result *out, 
             return rc;
         }
     }
-    int handle = count == 2 ? ipc_detach(box, 1) : -1;
+    int handle = count >= 2 && !drm ? ipc_detach(box, 1) : -1;
     int fd = import_stream(v ? VIRTUAL : kind[type], handle, flags, ipc_detach(box, 0));
     if (fd < 0) {
         virtual_close(v);
@@ -184,6 +209,22 @@ static int receive_stream(struct ipc_inbox *box, const struct unix_result *out, 
     }
     struct description *s = description_for(fd);
     s->file = v;
+    if (drm) {
+        int error = drm_import(s, type == UX_DRM_PRIMARY, box);
+        if (error) {
+            close_stream(fd);
+            return error;
+        }
+    }
+    if (type == UX_NOTIFY) {
+        s->monitor = unix_map(box->delivery.message.fd[2], monitor_bytes());
+        if (!s->monitor) {
+            close_stream(fd);
+            return -ENOMEM;
+        }
+        s->monitor_fd = ipc_detach(box, 2);
+        monitor_link(s);
+    }
     if (unix_tracks_description(type)) {
         s->origin = out->ofd;
     }
@@ -194,7 +235,8 @@ static int receive_stream(struct ipc_inbox *box, const struct unix_result *out, 
 
 static int receive_descriptor(int flags, int peek)
 {
-    if (reserve_handles(4)) {
+    /* DRM の受信では 3 個の FD を保持したまま gpud から端点と共有窓を受け取る。 */
+    if (reserve_handles(6)) {
         return -EMFILE;
     }
     struct ipc_inbox box = IPC_INBOX_INIT;
@@ -240,6 +282,17 @@ void receive_rights(struct msghdr *msg, const struct unix_result *out, int flags
     unsigned char *p = msg->msg_control;
     size_t room = p ? msg->msg_controllen : 0;
     msg->msg_controllen = 0;
+    if (out->timestamp) {
+        struct timeval tv = {out->seconds, out->usec};
+        if (room >= CMSG_LEN(sizeof tv)) {
+            size_t n = control(p, room, SCM_TIMESTAMP, &tv, sizeof tv);
+            msg->msg_controllen += n;
+            p += n;
+            room -= n;
+        } else {
+            msg->msg_flags |= MSG_CTRUNC;
+        }
+    }
     if (out->passcred) {
         struct ucred cred = {out->pid, out->uid, out->gid};
         if (room >= CMSG_LEN(sizeof cred)) {
@@ -250,9 +303,6 @@ void receive_rights(struct msghdr *msg, const struct unix_result *out, int flags
         } else {
             msg->msg_flags |= MSG_CTRUNC;
         }
-    }
-    if (!out->count) {
-        return;
     }
     int received[UNIX_RIGHTS];
     unsigned count = 0;
@@ -266,10 +316,23 @@ void receive_rights(struct msghdr *msg, const struct unix_result *out, int flags
         received[count++] = fd;
     }
     if (count) {
-        msg->msg_controllen += control(p, room, SCM_RIGHTS, received, count * sizeof(int));
+        size_t n = control(p, room, SCM_RIGHTS, received, count * sizeof(int));
+        msg->msg_controllen += n;
+        p += n;
+        room -= n;
     }
     if (count < out->count) {
         msg->msg_flags |= MSG_CTRUNC;
         unix_simple(U_DISCARD, 0, 0);
+    }
+    /* 送信者は Supervisor が送信時に確定する。セッション内の PID は
+     * 再利用されない。制御領域が足りなければ FD を作成しない。 */
+    if (out->passpidfd && out->pid > 0) {
+        if (room < CMSG_LEN(sizeof(int))) {
+            msg->msg_flags |= MSG_CTRUNC;
+        } else {
+            int fd = open_pidfd(out->pid, 0);
+            msg->msg_controllen += control(p, room, SCM_PIDFD, &fd, sizeof fd);
+        }
     }
 }

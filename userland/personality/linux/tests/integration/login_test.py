@@ -8,6 +8,10 @@ from terminal_test import check
 ROOT_ID = b"uid=0(root) gid=0(root) groups=0(root) context=system_u:system_r:workload_t"
 
 
+GUEST_ID = b"uid=1000(guest) gid=1000(guest) groups=1000(guest),29(audio),44(video)"
+TESTER_ID = b"uid=1002(tester) gid=1002(tester) groups=1002(tester) context=system_u:system_r:workload_t"
+
+
 def authenticate(expect, send, user, password):
     expect(b"pachaos login: ")
     send(user + b"\n")
@@ -26,6 +30,8 @@ def desktop(expect, send, log):
     # 通常イメージにも、試験用の PAM フックなしで入れること。
     enter_desktop(expect, send)
     shell(expect, send, b"login-check", b"Linux login credentials and terminal passed")
+    shell(expect, send, b"ptys", b"Linux multiple PTYs passed")
+    shell(expect, send, b"echo pipe-ok | capsule run /bin/cat", b"\npipe-ok\r")
     shell(expect, send, b"getent passwd guest", b"guest:x:1000:1000:Guest:/home/guest:/bin/sh")
     shell(expect, send, b"getent group audio", b"audio:x:29:guest")
     shell(expect, send, b"echo $USER $LOGNAME $HOME $SHELL", b"guest guest /home/guest /bin/sh")
@@ -40,7 +46,7 @@ def desktop(expect, send, log):
     send(b"\x03")
     expect(b"~ $ ")
     shell(expect, send, b"echo status=$?", b"status=130")
-    shell(expect, send, b"capsule run /bin/id", b"uid=1000(guest) gid=1000(guest)")
+    shell(expect, send, b"capsule run /usr/bin/id", GUEST_ID)
     send(b"exit\n")
     expect(b"login workload exited (0)")
 
@@ -67,6 +73,25 @@ def status(expect, send, code):
     shell(expect, send, b"echo status=$?", f"\nstatus={code}\r".encode())
 
 
+def tester_capsules(expect, send, log):
+    # シェルの初期値と異なるログイン先でも、作成先の FileD が同じ利用者を扱う。
+    authenticate(expect, send, b"tester", b"switch")
+    expect(b"~ $ ")
+    shell(expect, send, b"/usr/bin/id", TESTER_ID)
+    shell(expect, send, b"capsule run /usr/bin/id", TESTER_ID)
+    shell(expect, send, b"capsule create box")
+    shell(expect, send, b"capsule exec box /usr/bin/id", TESTER_ID)
+    shell(expect, send, b"capsule exec box /bin/capsule run /usr/bin/id", TESTER_ID)
+    shell(expect, send, b"capsule exec box /bin/sh -c 'echo private >/home/tester/note'")
+    status(expect, send, 0)
+    shell(expect, send, b"cat note", b"\nprivate\r")
+    shell(expect, send, b"capsule exec box /bin/sh -c 'echo denied >/home/guest/note'")
+    status(expect, send, 1)
+    shell(expect, send, b"capsule destroy box")
+    send(b"exit\n")
+    expect(b"login workload exited (0)")
+
+
 def switch_user(expect, send, log):
     enter_desktop(expect, send)
 
@@ -77,15 +102,27 @@ def switch_user(expect, send, log):
         expect(b"~ $ ")
         status(expect, send, 1)
 
+    shell(expect, send, b"capsule create original")
+    status(expect, send, 0)
     prompt(expect, send, b"su - tester", b"Password: ", b"switch")
     expect(b"~ $ ")
-    shell(expect, send, b"/usr/bin/id",
-          b"uid=1002(tester) gid=1002(tester) groups=1002(tester) context=system_u:system_r:workload_t")
+    shell(expect, send, b"/usr/bin/id", TESTER_ID)
     shell(expect, send, b"echo $USER $LOGNAME $HOME", b"tester tester /home/tester")
     shell(expect, send, b"pwd", b"\n/home/tester\r")
     shell(expect, send, b"cat /root/probe", b"Permission denied")
+
+    # 切替先で同じ名前を使える。切替元の資源を参照・撤去することはできない。
+    shell(expect, send, b"capsule destroy original")
+    status(expect, send, 2)
+    shell(expect, send, b"capsule create original")
+    status(expect, send, 0)
+    shell(expect, send, b"capsule exec original /usr/bin/id", TESTER_ID)
+    shell(expect, send, b"capsule destroy original")
+    status(expect, send, 0)
     shell(expect, send, b"exit 23")
     status(expect, send, 23)
+    shell(expect, send, b"capsule exec original /usr/bin/id", GUEST_ID)
+    shell(expect, send, b"capsule destroy original")
     leave_desktop(expect, send)
 
 
@@ -129,36 +166,59 @@ def sudo(expect, send, log):
     leave_desktop(expect, send)
 
 
+def check_capabilities(expect, send, prefix, restricted=False):
+    # login の上限だけを共有し、認証に使った権限は引き継がない。
+    option = b"1" if restricted else b"0"
+    shell(expect, send, prefix + b"/bin/login-check limits " + option)
+    status(expect, send, 0)
+
+
 def capsule_privileges(expect, send, log):
     enter_desktop(expect, send)
+    check_capabilities(expect, send, b"")
+    check_capabilities(expect, send, b"capsule run ")
+
+    # 作成時と実行時のどちらで設定しても、別の Supervisor で解除されない。
+    restricted = b"login-check no-new-privs capsule "
+    shell(expect, send, restricted + b"create limited")
+    status(expect, send, 0)
+    check_capabilities(expect, send, b"capsule exec limited ", restricted=True)
+    shell(expect, send, b"capsule destroy limited")
+
     shell(expect, send, b"capsule create peer")
-    shell(expect, send, b"capsule create box")
+    shell(expect, send, b"echo 'resources: {memory: 96MiB, kernel: 32MiB}' >box.yaml")
+    shell(expect, send, b"capsule create -c /home/guest/box.yaml box")
+    check_capabilities(expect, send, b"capsule exec box ")
+    check_capabilities(expect, send, b"capsule exec box /bin/capsule run ")
+    check_capabilities(expect, send, restricted + b"exec box ", restricted=True)
+    check_capabilities(expect, send, b"capsule exec box ")
+
     start = len(log)
     shell(expect, send, b"capsule tree", "● Desktop".encode())
     for name in ("● peer", "● box"):
         if name.encode() not in log[start:]:
             raise RuntimeError(f"Missing Capsule {name}")
 
-    # PID 1 自身を置換し、特権 exec の後も同じ管理端と終了通知を使う。
-    for command, result in (
-        (b"/usr/bin/id", b"uid=0(root) gid=0(root)"),
-        (b"/bin/capsule tree", "● box".encode()),
-    ):
+    # sudoers が許可したコマンドは UID 0 の所有対象だけを参照できる。
+    shell(expect, send, b"capsule exec box /bin/capsule create guestonly")
+    status(expect, send, 0)
+    for command, marker in ((b"/usr/bin/id", ROOT_ID), (b"/bin/capsule tree", "● box".encode())):
         start = len(log)
         line = b"capsule exec box /bin/sh -c 'exec sudo " + command + b"'"
         prompt(expect, send, line, b"[sudo] password for guest: ", b"pacha")
-        expect(result)
-        expect(b"workload exited (0)")
+        expect(marker)
         expect(b"~ $ ")
-        if any(name.encode() in log[start:] for name in ("● Desktop", "● peer")):
-            raise RuntimeError("A privileged command could see outside its Capsule")
+        if any(name in log[start:] for name in (b"guestonly", b"Desktop", b"peer")):
+            raise RuntimeError("A privileged command listed another owner's Capsules")
         status(expect, send, 0)
+
+    shell(expect, send, b"capsule destroy box")
+    shell(expect, send, b"capsule destroy peer")
+    status(expect, send, 0)
 
     # nosuid の環境では認証用ドメインに遷移できず、通常の UID が維持される。
     shell(expect, send, b"capsule run -c /dev.yaml /bin/sh -c 'sudo -n /usr/bin/id; id'",
           b"sudo: Permission denied", b"uid=1000(guest) gid=1000(guest)")
-    shell(expect, send, b"capsule destroy box")
-    shell(expect, send, b"capsule destroy peer")
     leave_desktop(expect, send)
 
 
@@ -232,6 +292,7 @@ def run(scenario, *options):
 
 if __name__ == "__main__":
     run(desktop)
+    run(tester_capsules)
     run(switch_user)
     run(switch_root, "--test-pam", "su-root")
     run(sudo)

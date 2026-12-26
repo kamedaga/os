@@ -2,15 +2,7 @@
 
 #include <emmintrin.h>
 #include <Zydis/Zydis.h>
-#ifdef LPR_TRAP_ENTRY
-/* 先頭ページを予約したまま、同じ2バイト幅のUD2へ置き換える。 */
-#define LPR_ZPOLINE_PATCH_FROM0 0x0f
-#define LPR_ZPOLINE_PATCH_FROM1 0x05
-#define LPR_ZPOLINE_PATCH_TO0 0x0f
-#define LPR_ZPOLINE_PATCH_TO1 0x0b
-#else
-#include <personality/zpoline.h>
-#endif
+#include "../../include/personality/zpoline_opcodes.h"
 
 #define LPR_RESYNC_WINDOW_BYTES 256u
 #define LPR_SITE_PLAN_BYTES 256u
@@ -271,29 +263,21 @@ static int lpr_site_has_decodable_successor(const ZydisDecoder *decoder,
             decoder, bytes, size, opcode + 2u, decode_cache, 0) > 0;
 }
 
-static void lpr_plan_set(uint8_t plan[LPR_SITE_PLAN_BYTES], uint64_t index)
+/* Record the bound during validation. Large DSOs often contain many raw
+ * pairs but no syscall at all. In that case no second search is needed.
+ * Even on overflow, finish validating the entire input before any write. */
+struct lpr_site_plan {
+    uint8_t bits[LPR_SITE_PLAN_BYTES];
+    uint64_t end;
+};
+
+static void lpr_plan_set(struct lpr_site_plan *plan, uint64_t index)
 {
-    plan[index >> 3] |= (uint8_t)(1u << (index & 7u));
+    plan->end = index + 1;
+    if (index < LPR_SITE_PLAN_BITS)
+        plan->bits[index >> 3] |= (uint8_t)(1u << (index & 7u));
 }
 
-static int lpr_plan_get(const uint8_t plan[LPR_SITE_PLAN_BYTES], uint64_t index)
-{
-    return (plan[index >> 3] & (uint8_t)(1u << (index & 7u))) != 0;
-}
-
-static uint64_t lpr_count_raw_candidates(const uint8_t *bytes, uint64_t size)
-{
-    uint64_t count = 0;
-    uint64_t search = 0;
-    for (;;) {
-        const uint64_t candidate = lpr_find_raw_candidate(bytes, size, search);
-        if (candidate == UINT64_MAX) return count;
-        count++;
-        search = candidate + 2u;
-    }
-}
-
-#ifndef LPR_TRAP_ENTRY
 static int lpr_bytes_equal(const uint8_t *left, const uint8_t *right,
                            uint64_t size)
 {
@@ -356,16 +340,10 @@ static void lpr_relocate_known_call_red_zone_input(uint8_t *bytes,
     }
 }
 
-#endif
-
 static void lpr_apply_site(uint8_t *bytes, uint64_t size, uint64_t candidate,
                            lpr_patch_scan_result_t *result)
 {
-#ifdef LPR_TRAP_ENTRY
-    (void)size;
-#else
     lpr_relocate_known_call_red_zone_input(bytes, size, candidate);
-#endif
     bytes[candidate] = LPR_ZPOLINE_PATCH_TO0;
     bytes[candidate + 1u] = LPR_ZPOLINE_PATCH_TO1;
     result->patched_sites++;
@@ -376,18 +354,15 @@ static void lpr_apply_site(uint8_t *bytes, uint64_t size, uint64_t candidate,
  * small plan covers normal Linux images; larger inputs use a verified second
  * pass rather than acquiring a fixed capacity limit. */
 static int lpr_plan_local(const ZydisDecoder *decoder, const uint8_t *bytes,
-                          uint64_t size, uint8_t *plan,
+                          uint64_t size, uint64_t candidate, struct lpr_site_plan *plan,
                           uint64_t *out_skipped,
                           lpr_patch_scan_ambiguous_fn ambiguous,
                           void *context)
 {
     lpr_decode_cache_t decode_cache = {0};
     uint64_t candidate_index = 0;
-    uint64_t search = 0;
     *out_skipped = 0;
-    for (;;) {
-        const uint64_t candidate = lpr_find_raw_candidate(bytes, size, search);
-        if (candidate == UINT64_MAX) return 0;
+    while (candidate != UINT64_MAX) {
         const lpr_candidate_class_t classification = lpr_classify_candidate(
             decoder, bytes, size, candidate, 0, &decode_cache);
         if (classification == LPR_CANDIDATE_AMBIGUOUS &&
@@ -396,21 +371,21 @@ static int lpr_plan_local(const ZydisDecoder *decoder, const uint8_t *bytes,
             if (lpr_site_has_decodable_successor(
                     decoder, bytes, size, candidate, &decode_cache))
             {
-                if (plan != 0) lpr_plan_set(plan, candidate_index);
+                lpr_plan_set(plan, candidate_index);
             } else {
                 (*out_skipped)++;
             }
         }
         candidate_index++;
-        search = candidate + 2u;
+        candidate = lpr_find_raw_candidate(bytes, size, candidate + 2u);
     }
+    return 0;
 }
 
 static int lpr_plan_full(const ZydisDecoder *decoder, const uint8_t *bytes,
-                         uint64_t size, uint8_t *plan,
+                         uint64_t size, uint64_t candidate, struct lpr_site_plan *plan,
                          uint64_t *out_skipped)
 {
-    uint64_t candidate = lpr_find_raw_candidate(bytes, size, 0);
     uint64_t candidate_index = 0;
     uint64_t pending_site = UINT64_MAX;
     *out_skipped = 0;
@@ -419,7 +394,7 @@ static int lpr_plan_full(const ZydisDecoder *decoder, const uint8_t *bytes,
         const int decoded = lpr_decode(decoder, bytes, size, pos, &instruction);
         if (decoded <= 0) return -1;
         if (pending_site != UINT64_MAX) {
-            if (plan != 0) lpr_plan_set(plan, pending_site);
+            lpr_plan_set(plan, pending_site);
             pending_site = UINT64_MAX;
         }
         const uint64_t end = pos + (uint64_t)decoded;
@@ -439,18 +414,15 @@ static int lpr_plan_full(const ZydisDecoder *decoder, const uint8_t *bytes,
 }
 
 static void lpr_apply_plan(uint8_t *bytes, uint64_t size,
-                           const uint8_t plan[LPR_SITE_PLAN_BYTES],
+                           const struct lpr_site_plan *plan,
                            lpr_patch_scan_result_t *result)
 {
-    uint64_t candidate_index = 0;
     uint64_t search = 0;
-    for (;;) {
+    for (uint64_t i = 0; i < plan->end; ++i) {
         const uint64_t candidate = lpr_find_raw_candidate(bytes, size, search);
         if (candidate == UINT64_MAX) return;
-        if (lpr_plan_get(plan, candidate_index)) {
+        if (plan->bits[i >> 3] & (1u << (i & 7u)))
             lpr_apply_site(bytes, size, candidate, result);
-        }
-        candidate_index++;
         search = candidate + 2u;
     }
 }
@@ -527,23 +499,22 @@ int lpr_patch_scan_syscalls_resolved(uint8_t *bytes, uint64_t size,
         result->failed_sites = 1;
         return -1;
     }
-    const uint64_t candidate_count = lpr_count_raw_candidates(bytes, size);
-    if (candidate_count == 0) return 0;
-    uint8_t site_plan[LPR_SITE_PLAN_BYTES] = {0};
-    uint8_t *const plan = candidate_count <= LPR_SITE_PLAN_BITS ? site_plan : 0;
+    const uint64_t first = lpr_find_raw_candidate(bytes, size, 0);
+    if (first == UINT64_MAX) return 0;
+    struct lpr_site_plan plan = {0};
     uint64_t skipped = 0;
     const int start_is_boundary = (flags & LPR_PATCH_SCAN_START_BOUNDARY) != 0;
     const int plan_status = start_is_boundary
-        ? lpr_plan_full(&decoder, bytes, size, plan, &skipped)
-        : lpr_plan_local(&decoder, bytes, size, plan, &skipped,
+        ? lpr_plan_full(&decoder, bytes, size, first, &plan, &skipped)
+        : lpr_plan_local(&decoder, bytes, size, first, &plan, &skipped,
                          ambiguous, context);
     if (plan_status != 0) {
         result->failed_sites = 1;
         return -1;
     }
     result->skipped_sites = skipped;
-    if (plan != 0) {
-        lpr_apply_plan(bytes, size, plan, result);
+    if (plan.end <= LPR_SITE_PLAN_BITS) {
+        lpr_apply_plan(bytes, size, &plan, result);
         return 0;
     }
     const int apply_status = start_is_boundary
@@ -557,41 +528,36 @@ int lpr_patch_scan_syscalls_resolved(uint8_t *bytes, uint64_t size,
     return 0;
 }
 
-/* ISOLATION.md "Guest executable memory". Every resynchronized decode path
- * that reaches the WRPKRU candidate at `candidate` must end an instruction
- * exactly at its 0F and decode `01 EF` (ADD %ebp,%edi) as the next one; then
- * that ADD is the same instruction as `03 FD` (ADD %edi <- %ebp, same flags).
- * One disagreeing path leaves the bytes, and the caller's scan refuses the
- * range: the scan, not this decoder, is the security property. */
-static int lpr_wrpkru_split_add(const ZydisDecoder *decoder, const uint8_t *bytes,
+/* All surviving paths must agree on the next instruction boundary.
+ * Offset 0 is WRPKRU, offset 1 is the equivalent ADD encoding 01 EF.
+ * Refuse any other split, disagreement or absence of evidence. */
+static int lpr_wrpkru_boundary(const ZydisDecoder *decoder, const uint8_t *bytes,
                                 uint64_t size, uint64_t candidate,
                                 lpr_decode_cache_t *cache)
 {
-    if (candidate + 3u > size) return 0;
-    ZydisDecodedInstruction add;
-    if (lpr_decode(decoder, bytes, size, candidate + 1u, &add) != 2 ||
-        add.mnemonic != ZYDIS_MNEMONIC_ADD)
-        return 0;
+    if (candidate + 3u > size) return -1;
+    int boundary = -1;
     const uint64_t window = candidate > LPR_RESYNC_WINDOW_BYTES
         ? candidate - LPR_RESYNC_WINDOW_BYTES
         : 0;
     const uint64_t last_start = window == 0 ? 0 : window + 15u;
-    uint64_t split_paths = 0;
+
     for (uint64_t start = window; start <= last_start && start <= candidate; ++start) {
         uint64_t pos = start;
-        while (pos <= candidate) {
+        while (pos < candidate) {
             const int length = lpr_decode_cached(decoder, bytes, size, pos, cache, 0);
             if (length <= 0) break;
             pos += (uint64_t)length;
         }
-        if (pos <= candidate) continue; /* not a surviving instruction stream */
-        if (pos != candidate + 1u) return 0;
-        split_paths++;
+        if (pos < candidate) continue;
+        int offset = (int)(pos - candidate);
+        if (offset > 1 || (boundary != -1 && offset != boundary)) return -1;
+        boundary = offset;
     }
-    return split_paths != 0;
+    return boundary;
 }
 
-int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
+static int scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten, int trap)
 {
     if (rewritten) *rewritten = 0;
     if (bytes == 0 && size != 0) return -1;
@@ -605,7 +571,12 @@ int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
     for (uint64_t pos = 0; pos + 3u <= size; ++pos) {
         if (bytes[pos] != 0x0f || bytes[pos + 1u] != 0x01 || bytes[pos + 2u] != 0xef)
             continue;
-        if (lpr_wrpkru_split_add(&decoder, bytes, size, pos, &cache)) {
+        int boundary = lpr_wrpkru_boundary(&decoder, bytes, size, pos, &cache);
+        if (trap && boundary == 0) {
+            /* The guest cannot change protection keys. Trap only a confirmed
+             * instruction, never an ambiguous immediate or displacement. */
+            bytes[pos] = 0xcc;
+        } else if (boundary == 1) {
             /* The cache describes the old bytes only around this site; the
              * rewrite keeps every instruction length, so it stays valid. */
             bytes[pos + 1u] = 0x03;
@@ -616,4 +587,14 @@ int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
         }
     }
     return remaining ? 1 : 0;
+}
+
+int lpr_patch_scan_wrpkru(uint8_t *bytes, uint64_t size, uint64_t *rewritten)
+{
+    return scan_wrpkru(bytes, size, rewritten, 0);
+}
+
+int lpr_trap_wrpkru(uint8_t *bytes, uint64_t size)
+{
+    return scan_wrpkru(bytes, size, 0, 1);
 }

@@ -53,6 +53,8 @@ int ph_fs_channel_bind(struct ph_fs_channel *channel, void *mapping, size_t byte
     if (kb2_protocol_channel_encoded_size(1, 1, &header)) return -EPROTO;
     header += KB2_FILESYSTEM_CHANNEL_PROFILE_SIZE;
     channel->config = *config;
+    channel->prepare_read = NULL;
+    channel->spin_ticks = 55000;
     channel->arena_offset = arena_offset;
     channel->identity = (kb2_protocol_channel_t){
         .feature_bits = KB2_PROTOCOL_TRANSPORT_FEATURES_REQUIRED,
@@ -391,7 +393,17 @@ static int channel_call(struct ph_fs_channel *channel,
     profile_cycles[1] = profile_end - profile_start;
     profile_start = profile_end;
 #endif
+    /* The peer owns the ring payload until completion. Only the caller's
+     * separate destination is available while the device reads the file. */
+    if (decoded_response && data && channel->prepare_read &&
+        decoded.opcode == KB2_FILESYSTEM_OP_PREAD &&
+        decoded.length <= response_capacity - KB2_FILESYSTEM_RESPONSE_SIZE)
+        channel->prepare_read(&decoded, data, (size_t)decoded.length);
     kb2_vq_chain_t *done = NULL;
+#if defined(__x86_64__)
+    uint64_t spin_start = 0;
+    unsigned spin_ticks = channel->spin_ticks;
+#endif
     for (;;) {
         kb2_vq_status_t status = kb2_vq_take_used(&channel->lane,
             decoded.generation, &done);
@@ -399,6 +411,19 @@ static int channel_call(struct ph_fs_channel *channel,
         if (status != KB2_VQ_EMPTY) {
             FS_DIAG(22, status, decoded.opcode); error = -EPROTO; goto fault;
         }
+#if defined(__x86_64__)
+        if (spin_ticks) {
+            uint32_t lo, hi;
+            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            uint64_t now_tsc = ((uint64_t)hi << 32) | lo;
+            if (!spin_start) spin_start = now_tsc;
+            if (now_tsc - spin_start < spin_ticks) {
+                __asm__ volatile("pause" ::: "memory");
+                continue;
+            }
+            spin_ticks = 0;
+        }
+#endif
         int ready;
         if (kb2_vq_arm(&channel->lane, decoded.generation, &ready)) {
             FS_DIAG(23, -EPROTO, decoded.opcode);

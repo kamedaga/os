@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#include <filed/scan.h>
+#include <filed/wire.h>
+#include <pachaos/files.h>
 #include "../../../lpr_supervisor/include/lpr_supervisor/capabilities.h"
 #include "../../../lpr_supervisor/include/lpr_supervisor/script.h"
 #include "virtual.h"
@@ -36,7 +39,6 @@ static void release(struct program *p)
         if (!o->base) {
             continue;
         }
-        discard_sites((uintptr_t)o->base, (uintptr_t)o->base + o->size);
         munmap(o->base, o->size);
     }
     if (p->stack) {
@@ -44,7 +46,8 @@ static void release(struct program *p)
     }
 }
 
-static int map_object(struct object *o, const unsigned char *data, size_t size, bool preview)
+static int map_object(struct object *o, const unsigned char *data, size_t size, bool preview,
+                      int file_fd, int rx_fd, unsigned rx_offset, unsigned rx_length)
 {
     const Elf64_Ehdr *h = (const void *)data;
     if (size < sizeof *h || memcmp(h->e_ident, ELFMAG, SELFMAG) ||
@@ -108,45 +111,97 @@ static int map_object(struct object *o, const unsigned char *data, size_t size, 
         unsigned char *dest = (void *)(o->bias + s->p_vaddr);
         size_t prefix = s->p_vaddr % PAGE;
         size_t length = prefix + s->p_memsz;
-        if (mprotect(dest - prefix, length, PROT_READ | PROT_WRITE)) {
-            return -errno;
-        }
-        memcpy(dest, data + s->p_offset, s->p_filesz);
         if (h->e_phoff >= s->p_offset &&
             h->e_phoff + o->count * sizeof *ph <= s->p_offset + s->p_filesz) {
             o->phdr = (uintptr_t)dest + h->e_phoff - s->p_offset;
         }
-        int prot = PROT_READ | ((s->p_flags & PF_W) ? PROT_WRITE : 0);
-        if (s->p_flags & PF_X) {
-            struct sites *sites;
-            int error = patch_code(dest, s->p_filesz, -1, 0, &sites);
-            if (error) {
-                return error;
-            }
-            install_sites(sites, (uintptr_t)dest);
+        if ((s->p_flags & PF_X) && rx_fd >= 0 && !prefix && s->p_offset == rx_offset &&
+            s->p_memsz <= rx_length) {
             if (h->e_entry >= s->p_vaddr && h->e_entry - s->p_vaddr < s->p_filesz) {
                 o->entry = o->bias + h->e_entry;
             }
+            if (map_code(rx_fd, (uintptr_t)dest, rx_length, MAP_FIXED) < 0) {
+                return -ENOMEM;
+            }
+            continue;
+        }
+        if (!(s->p_flags & (PF_W | PF_X)) && file_fd >= 0 && !prefix && !(s->p_offset % PAGE) &&
+            s->p_filesz == s->p_memsz) {
+            size_t mapped = (s->p_memsz + PAGE - 1) & -PAGE;
+            struct pacha_mapping m = {
+                .address = (uintptr_t)dest,
+                .bytes = mapped,
+                .offset = s->p_offset,
+                .source = file_fd,
+                .protection = PACHA_VM_READ,
+                .ceiling = PACHA_VM_READ,
+                .private_copy = 1,
+                .placement = PACHA_REPLACE,
+            };
+            struct pacha_value addr;
+            if (!pacha_sys_memory_map(PACHA_LIBC_SELF,
+                                      (struct pacha_list){(uintptr_t)&m, 1}, &addr, 1)) {
+                continue;
+            }
+        }
+        if (mprotect(dest - prefix, length, PROT_READ | PROT_WRITE)) {
+            return -errno;
+        }
+        memcpy(dest, data + s->p_offset, s->p_filesz);
+        int prot = PROT_READ | ((s->p_flags & PF_W) ? PROT_WRITE : 0);
+        if (s->p_flags & PF_X) {
+            int error = scan_segment(dest, s->p_filesz, NULL);
+            if (error) {
+                return error;
+            }
+            if (h->e_entry >= s->p_vaddr && h->e_entry - s->p_vaddr < s->p_filesz) {
+                o->entry = o->bias + h->e_entry;
+            }
+            if (!safe_code((uintptr_t)dest - prefix, (length + PAGE - 1) & -PAGE))
+                return -EACCES;
             prot |= PROT_EXEC;
         }
         if (mprotect(dest - prefix, length, prot)) {
             return -errno;
         }
     }
+    guest_pages((uintptr_t)base, o->size);
     return o->entry && o->phdr ? 0 : -ENOEXEC;
+}
+
+static int map_inherited(struct object *object, size_t size, int file_fd, int code_fd,
+                         struct lprs_code code)
+{
+    const void *view = file_readonly_window(file_fd, (size + PAGE - 1) & -PAGE);
+    int error = -ENOMEM;
+    if (view) {
+        error = map_object(object, view, size, false, file_fd, code.length ? code_fd : -1,
+                           code.offset, code.length);
+        exec_unmap(view, size);
+    }
+    /* 確定した各セグメントが自身の参照を持つ。ゲスト開始前に初期 FD を返す。 */
+    pacha_sys_fd_close(file_fd);
+    if (code.length)
+        pacha_sys_fd_close(code_fd);
+    return error;
 }
 
 static int load_interpreter(struct object *object, const char *path)
 {
     struct lprs_load_result image;
     const void *view;
-    int error = exec_image(path, AT_FDCWD, 0, IMAGE_LOADER, &image, &view);
+    int file_fd = -1, rx_fd = -1;
+    int error = exec_image(path, AT_FDCWD, 0, IMAGE_LOADER, &image, &view, &file_fd, &rx_fd,
+                           NULL, NULL);
     if (error) {
         return error;
     }
 
-    error = map_object(object, view, image.size, false);
+    error = map_object(object, view, image.size, false, file_fd, rx_fd,
+                       image.rx_offset, image.rx_length);
     exec_unmap(view, image.size);
+    if (file_fd >= 0) pacha_sys_fd_close(file_fd);
+    if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
     return error;
 }
 
@@ -158,6 +213,7 @@ static int stack(struct program *p, registers *r, const char *path, char *const 
         return -errno;
     }
     p->stack = base;
+    guest_pages((uintptr_t)base, STACK);
     char *top = (char *)base + STACK - 16;
     if (getrandom(top, 16, 0) != 16) {
         return -EIO;
@@ -302,22 +358,41 @@ int load_at(registers *r, int dir, const char *path, char *const argv[], char *c
     const struct lprs_start *init = launch_info();
     int rc;
     int replace = 0;
-    if (init->program_size && !current.app.base) {
+    if (init->exec_pid && !current.app.base) {
+        rc = map_inherited(&next.app, init->program_size, LPRS_APP_FILE, LPRS_APP_CODE,
+                           init->app_code);
+        if (!rc && next.app.interp[0])
+            rc = map_inherited(&next.loader, init->loader_size, LPRS_LOADER_FILE,
+                               LPRS_LOADER_CODE, init->loader_code);
+    } else if (init->program_size && !current.app.base) {
         const unsigned char *bytes = (const void *)LPRS_PACKED;
-        rc = map_object(&next.app, bytes, init->program_size, false);
+        rc = map_object(&next.app, bytes, init->program_size, false, -1, -1, 0, 0);
 
         if (!rc && next.app.interp[0]) {
-            size_t alignment = init->exec_pid ? PAGE : 8;
-            size_t offset = (init->program_size + alignment - 1) & ~(alignment - 1);
-            rc = map_object(&next.loader, bytes + offset, init->loader_size, false);
+            size_t offset = (init->program_size + 7) & ~(size_t)7;
+            rc = map_object(&next.loader, bytes + offset, init->loader_size, false, -1, -1, 0, 0);
         }
     } else if (init->program_size && !init->exec_pid) {
         return -ENOENT;
     } else {
         struct lprs_load_result image;
         const void *view;
+        int file_fd = -1, rx_fd = -1, ld_file_fd = -1, ld_rx_fd = -1;
         int role = depth ? IMAGE_SCRIPT_INTERPRETER : IMAGE_PROGRAM;
-        rc = exec_image(path, dir, flags, role, &image, &view);
+        /* /proc/self/fd は FileD の名前空間にはない。execveat と同じく、
+         * 保存したファイル名を引き直さず、開いたままのハンドルを渡す。 */
+        if (!strncmp(path, "/proc/self/fd/", 14) || !strncmp(path, "/dev/fd/", 8)) {
+            int fd = decimal(path + (path[1] == 'p' ? 14 : 8));
+            if (fd >= 0) {
+                if (flags & AT_SYMLINK_NOFOLLOW) return -ELOOP;
+                if (native_file(fd) < 3) return description_for(fd) ? -EACCES : -ENOENT;
+                path = "";
+                dir = fd;
+                flags |= AT_EMPTY_PATH;
+            }
+        }
+        rc = exec_image(path, dir, flags, role, &image, &view, &file_fd, &rx_fd,
+                        &ld_file_fd, &ld_rx_fd);
         if (rc) {
             return rc;
         }
@@ -327,17 +402,29 @@ int load_at(registers *r, int dir, const char *path, char *const argv[], char *c
             /* インタプリタが開き直すときに基準 FD が消えてしまう。 */
             if (is_script && file_cloexec(dir)) {
                 exec_unmap(view, image.size);
+                if (file_fd >= 0) pacha_sys_fd_close(file_fd);
+                if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
+                if (ld_file_fd >= 0) pacha_sys_fd_close(ld_file_fd);
+                if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
                 return -ENOENT;
             }
             int n = snprintf(absolute, sizeof absolute, "/dev/fd/%d%s%s", dir, *path ? "/" : "",
                              path);
             if (n < 0 || (size_t)n >= sizeof absolute) {
                 exec_unmap(view, image.size);
+                if (file_fd >= 0) pacha_sys_fd_close(file_fd);
+                if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
+                if (ld_file_fd >= 0) pacha_sys_fd_close(ld_file_fd);
+                if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
                 return -ENAMETOOLONG;
             }
             path = absolute;
         }
         if (is_script) {
+            if (file_fd >= 0) pacha_sys_fd_close(file_fd);
+            if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
+            if (ld_file_fd >= 0) pacha_sys_fd_close(ld_file_fd);
+            if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
             rc = script(r, path, argv, env, view, image.size, depth);
             if (rc) {
                 job_call(LPRS_CANCEL_IMAGE, 0, 0);
@@ -346,11 +433,24 @@ int load_at(registers *r, int dir, const char *path, char *const argv[], char *c
         }
 
         replace = image.replace;
-        rc = map_object(&next.app, view, image.size, replace);
+        rc = map_object(&next.app, view, image.size, replace, file_fd, rx_fd,
+                        image.rx_offset, image.rx_length);
         exec_unmap(view, image.size);
+        if (file_fd >= 0) pacha_sys_fd_close(file_fd);
+        if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
         if (!rc && next.app.interp[0]) {
-            rc = load_interpreter(&next.loader, next.app.interp);
+            if (ld_file_fd >= 0 && ld_rx_fd >= 0 && image.loader_size) {
+                rc = map_inherited(&next.loader, image.loader_size, ld_file_fd, ld_rx_fd,
+                                   (struct lprs_code){image.loader_rx_offset,
+                                                      image.loader_rx_length});
+                ld_file_fd = -1;
+                ld_rx_fd = -1;
+            } else {
+                rc = load_interpreter(&next.loader, next.app.interp);
+            }
         }
+        if (ld_file_fd >= 0) pacha_sys_fd_close(ld_file_fd);
+        if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
     }
 
     if (!rc && next.loader.interp[0]) {
@@ -392,10 +492,10 @@ int load_at(registers *r, int dir, const char *path, char *const argv[], char *c
 
 void append_image(struct virtual_file *v, const char *path)
 {
-    uintptr_t base = (uintptr_t)current.app.base;
-    append_regions(v, base, base + current.app.size, path);
-    base = (uintptr_t)current.loader.base;
-    append_regions(v, base, base + current.loader.size, current.app.interp);
-    base = (uintptr_t)current.stack;
-    append_regions(v, base, base + STACK, "[stack]");
+    struct image_range image[] = {
+        {(uintptr_t)current.app.base, current.app.size, path},
+        {(uintptr_t)current.loader.base, current.loader.size, current.app.interp},
+        {(uintptr_t)current.stack, STACK, "[stack]"},
+    };
+    append_areas(v, image, sizeof image / sizeof *image);
 }

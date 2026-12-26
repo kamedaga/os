@@ -16,7 +16,7 @@ PachaOS が目指すのは、**利用者が隔離する範囲を決め、環境�
 │ Linux アプリとライブラリ                            │
 │     │ Linux ABI の syscall                          │
 │     ▼                                               │
-│ 例外配送 → LPR                                      │
+│ zpoline → LPR                                       │
 │                  ├─ このプロセス内の状態を参照      │
 │                  ├─ ネイティブのシステムコール      │
 │                  └─ 端点 FD を使った IPC             │
@@ -28,7 +28,11 @@ PachaOS が目指すのは、**利用者が隔離する範囲を決め、環境�
 
 [Supervisor](lpr-supervisor.md) が Workload に静的リンクした LPR を起動する。[ローダー](../userland/personality/linux/src/image.c) は FileD から Linux ELF と `PT_INTERP` の動的リンカーを読み、引数、環境変数、補助ベクタを Linux 用スタックに置く。
 
-x86_64 の新 ABI では先頭ページを空けておく。[命令デコーダ](../userland/personality/linux/decoder/patch_scan.c) が確認した `syscall` を同じ長さの `UD2` に書き換え、[書換え位置](../userland/personality/linux/src/traps.c) を記録する。カーネルから例外を受けた [LPR の入口](../userland/personality/linux/src/entry.c) は、その位置で起きた不正命令例外だけを Linux の呼び出しとして処理する。復帰時には例外フレームから Linux のレジスタと TLS を復元する。
+x86_64 では、LPR と FileD が[共通の命令デコーダ](../userland/personality/linux/decoder/patch_scan.c)で確認した `syscall` を同じ2バイトの `call *%rax` に書き換える。[0 番地の RX ページ](../userland/personality/linux/src/zpoline.c)にある NOP 列をシステムコール番号の位置から進み、オフセット 512 の共通入口で戻り番地を RCX に取り出す。[アセンブリ入口](../userland/personality/linux/src/gate.S)は GS を使ってスレッド専用スタックに移り、汎用レジスタと浮動小数点状態を保存する。
+
+`getpid` と `gettid` はスレッド開始時に保持した番号を返す。通常の [dispatch](../userland/personality/linux/src/entry.c) では FS を native TLS に切り替え、Supervisor との通信中にシグナルが割り込まないようにする。復帰時に保留シグナルを配送し、ゲストの FS と実行状態を戻す。同期例外は引き続きカーネルから受け取る。
+
+先頭ページは読み取り可能なため、NULL 参照が例外にならない場合がある。ゲストの非ゼロの `ARCH_SET_GS` は未対応。共通入口を越えるシステムコール番号については `ENOSYS` を保証できない。`call` が上書きするスタック直下の8バイトを入力に使う Rustix の既知の命令列は、スキャナで入力位置を補正する。
 
 | アプリの要求 | どこで何をするか |
 |---|---|

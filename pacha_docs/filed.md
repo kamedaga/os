@@ -226,10 +226,26 @@ Linux の利用端からこの検査を通らない `file_send` で別の主体�
 [shared.c](../userland/filed/src/dispatch/shared.c) は書き込み可能な共有写像に読み書き両方の権限を要求する。
 条件を満たす場合に kobox2 から共有写像の FD を受け取り、応答の連番、
 ハンドルと権限を照合する。ページ供給は kobox2 の Pager が担当する。
-[snapshot.c](../userland/filed/src/dispatch/snapshot.c) は小さな私有写像に対して変更情報を確認し、
-検証できた内容を [Snapshot Cache](../userland/filed/src/snapshot_cache.c) に保持する。
-キューのデータ領域より大きくファイル内に収まる私有写像は、読取り専用の
-Pager 付きメモリを COW で使う。キャッシュ容量の上限はキューのデータ領域と同じ。
+
+### 私有写像と COW
+
+[snapshot.c](../userland/filed/src/dispatch/snapshot.c) はキューのデータ領域に収まる私有写像を一度に読み込む。大きい範囲では、[kobox2](../kobox2/linux-sandbox/kobox/boot/fs_shared.c) がページフォルトの起きたページを Pager に供給する。
+
+通常ファイルのページがキャッシュにないときは最大 16 ページを読み込む。直前の 2 ページが固定済みなら連続アクセスとみなし、先読みの上限を 128 ページに広げる。
+
+読み取り専用のビューで連続アクセスが続くときは、読み込み済みの後続ページを含めて最大 16 ページを[一括で供給する](kernel/kernel-structure.md#pager-abi)。このための追加のディスク読み込みは行わない。端数ページは個別に処理する。後続ページの固定は予算の 4 分の 3 までとし、カーネルが受け取らなかった分の参照と課金はその場で戻す。
+
+同じファイルの同じ範囲を読み取り専用で公開中なら、要求ごとに権限を検査してその Pager を再利用する。
+
+[libc](../musl/pachaos/syscall/file_map.c) は読み取り専用 FD から私有写像を作る。書き込んだページはその Task のコピーになる。EOF を含む端数ページの残りはゼロで、マッピング作成時に EOF より後ろにあるページは匿名のゼロ領域にする。固定配置ではファイル部分と匿名部分を一括で置き換える。
+
+### 実行セグメント
+
+LPR が `FILE_RX` で実行ページを要求すると、kobox2 は現在の資格情報でマウントの `noexec` と SELinux の実行マッピング許可を確認する。FileD は [LPR と共通の検査処理](../userland/personality/linux/decoder/segment.c) で syscall 命令を書き換え、書き込み用の写像を外す。応答で渡す FD は zpoline 用に書き換えた実行コードの1本だけで、LPR はそのまま実行位置に写像する。
+
+[Snapshot Cache](../userland/filed/src/snapshot_cache.c) は、ファイルシステム、inode、世代、変更番号、サイズが一致し、書き込み中でない内容を再利用する。実行コードは検査範囲の先頭と長さも一致した場合に限る。再利用時も実行許可を確認する。コードを含む保持上限は物理メモリの 1/8 で、キャッシュから外した後も利用者の写像は有効なまま残る。
+
+### 共有写像の同期
 
 共有写像には libc が同期用の複製を保持する。元の FD を閉じた後も `msync(MS_SYNC)` は範囲に重なるファイルごとに fsync を要求する。部分解除や匿名写像への置換では対応するページだけを記録から外す。Pager に貸出中のページを DMA 用に固定できない場合、[ストレージアダプタ](../userland/kobox2_adapter/device_dma.c) は装置が読むデータを一時メモリにコピーする。
 

@@ -40,21 +40,27 @@ static int is_event_notification(
             .queue.used_notification_id;
 }
 
-static int receive_until(struct gpud_gpu_rpc *rpc, uint64_t deadline) {
+static int receive_until(struct gpud_gpu_rpc *rpc, uint64_t deadline, uint64_t *known_now) {
     uint64_t now;
-    int error = ph_ipc_now(&now);
-    if (error)
-        return error;
+    if (known_now && *known_now) {
+        now = *known_now;
+        *known_now = 0;
+    } else {
+        int error = ph_ipc_now(&now);
+        if (error)
+            return error;
+    }
     if (now >= deadline)
         return -ETIMEDOUT;
     return ph_ipc_receive_wait(rpc->ipc, rpc->ipc->generation,
         &rpc->incoming, deadline);
 }
 
-static int wait_wake(struct gpud_gpu_rpc *rpc, uint64_t notification, uint64_t deadline) {
+static int wait_wake(struct gpud_gpu_rpc *rpc, uint64_t notification,
+                     uint64_t deadline, uint64_t now) {
     for (;;) {
         struct ph_ipc_packet *packet = &rpc->incoming;
-        int error = receive_until(rpc, deadline);
+        int error = receive_until(rpc, deadline, &now);
         if (!error) {
             if (is_event_notification(rpc, packet)) {
                 rpc->event_notification = 1;
@@ -211,13 +217,13 @@ static int scalar_request(struct gpud_gpu_rpc *rpc, uint64_t operation,
     int error = ph_ipc_send(rpc->ipc, &request);
     if (error)
         goto failed;
-    uint64_t deadline;
-    error = ph_ipc_now(&deadline);
+    uint64_t now;
+    error = ph_ipc_now(&now);
     if (error)
         goto failed;
-    deadline += UINT64_C(5000000000);
+    uint64_t deadline = now + UINT64_C(5000000000);
     for (;;) {
-        error = receive_until(rpc, deadline);
+        error = receive_until(rpc, deadline, &now);
         if (!error) {
             const struct ph_ipc_packet *reply = &rpc->incoming;
             if (is_event_notification(rpc, reply)) {
@@ -288,13 +294,13 @@ int gpud_gpu_rpc_call(struct gpud_gpu_rpc *rpc, unsigned int queue,
         reply_capacity < capacity)
         return -EMSGSIZE;
     const uint64_t profile_start = rpc_stamp();
-    uint64_t deadline;
-    int error = ph_ipc_now(&deadline);
+    uint64_t now;
+    int error = ph_ipc_now(&now);
     if (error)
         return error;
     /* GET_CAPS may wait up to 5*HZ in virtio-gpu. Execution must leave room
      * for the Linux completion and the adapter's private-buffer copy-out. */
-    deadline += control ? UINT64_C(5000000000) : UINT64_C(15000000000);
+    uint64_t deadline = now + (control ? UINT64_C(5000000000) : UINT64_C(15000000000));
     uint64_t generation = rpc->ipc->generation;
     kb2_vq_t *lane = &rpc->channel->lanes[queue];
     if (request != rpc->mapping + request_offset)
@@ -317,7 +323,7 @@ int gpud_gpu_rpc_call(struct gpud_gpu_rpc *rpc, unsigned int queue,
     const uint64_t profile_notified = rpc_stamp();
     /* Arming before publication requires a used wake even when the ring is
      * already complete. Consume it before returning IPC to lifecycle handling. */
-    error = wait_wake(rpc, lane->queue.used_notification_id, deadline);
+    error = wait_wake(rpc, lane->queue.used_notification_id, deadline, now);
     if (error)
         goto failed;
     const uint64_t profile_used = rpc_stamp();

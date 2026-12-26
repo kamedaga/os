@@ -18,7 +18,7 @@ struct io_stream {
     struct wait_queue readers, writers;
     bool read_closed, write_closed, semaphore;
     uint32_t capacity, head, used;
-    uint64_t observers; /* 監視の解除まで、閉じた両端の格納領域を残す。 */
+    uint64_t observers; /* 監視中の通信を編集区間に限定する。 */
     uint64_t counter;
     uint64_t epoch_ns;
     struct timer_setting setting;

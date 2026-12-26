@@ -5,6 +5,16 @@
 
 enum { PAGE = 4096 };
 
+size_t ph_machine_ram(void)
+{
+    struct pacha_system_info info;
+    if (pacha_invoke(PACHA_SYS_SYSTEM, PACHA_SYSTEM_INFO, PACHA_NO_FD,
+                     NULL, 0, &info, sizeof info) ||
+        info.page_bytes != PAGE || info.pages > SIZE_MAX / PAGE)
+        return 0;
+    return info.pages * PAGE;
+}
+
 int ph_ram_create(size_t size)
 {
     const uint64_t rights = PACHA_R_READ | PACHA_R_WRITE | PACHA_R_MAP_EXEC |

@@ -45,7 +45,7 @@ void filed_snapshot_cache_put(filed_snapshot_cache_t *,
                               uint64_t offset,
                               uint64_t length,
                               pacha_fd_t);
-void filed_snapshot_cache_put_pager(filed_snapshot_cache_t *,
+int filed_snapshot_cache_put_pager(filed_snapshot_cache_t *,
                                     const filed_storage_stat_t *,
                                     uint64_t offset,
                                     uint64_t length,

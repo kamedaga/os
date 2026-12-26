@@ -13,6 +13,7 @@ enum {
     LC_SETUID = 7,
     LC_SETPCAP = 8,
     LC_LINUX_IMMUTABLE = 9,
+    LC_NET_ADMIN = 12,
     LC_IPC_OWNER = 15,
     LC_SYS_PTRACE = 19,
     LC_SYS_ADMIN = 21,

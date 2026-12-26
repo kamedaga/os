@@ -19,21 +19,26 @@ static void cpu_relax(void)
 #endif
 }
 
-void parallel_enter(struct publication *p, uint32_t cpu)
+bool parallel_try_enter(struct publication *p, uint32_t cpu)
 {
     if (cpu >= p->count || __atomic_load_n(&p->members[cpu].active, __ATOMIC_RELAXED))
         __builtin_trap();
     uint32_t *active = &p->members[cpu].active;
-    for (;;) {
-        while (__atomic_load_n(&p->editing, __ATOMIC_ACQUIRE))
-            cpu_relax();
-        /* 編集側の禁止公開と参加側の在席公開がすれ違わないよう、双方の
-         * store→loadを同じ全順序に置く。acquire/releaseだけでは両方0を読める。 */
-        __atomic_store_n(active, 1, __ATOMIC_SEQ_CST);
-        if (!__atomic_load_n(&p->editing, __ATOMIC_SEQ_CST))
-            return;
-        __atomic_store_n(active, 0, __ATOMIC_RELEASE);
-    }
+    if (__atomic_load_n(&p->editing, __ATOMIC_ACQUIRE))
+        return false;
+    /* 編集側の禁止公開と参加側の在席公開がすれ違わないよう、双方の
+     * store→loadを同じ全順序に置く。acquire/releaseだけでは両方0を読める。 */
+    __atomic_store_n(active, 1, __ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&p->editing, __ATOMIC_SEQ_CST))
+        return true;
+    __atomic_store_n(active, 0, __ATOMIC_RELEASE);
+    return false;
+}
+
+void parallel_enter(struct publication *p, uint32_t cpu)
+{
+    while (!parallel_try_enter(p, cpu))
+        cpu_relax();
 }
 
 void parallel_leave(struct publication *p, uint32_t cpu)
@@ -156,7 +161,8 @@ static enum scope scope_of(const struct pacha_regs *r)
         return op == PACHA_DEVICE_ACK || op == PACHA_DEVICE_LIST ||
                op == PACHA_DEVICE_INSPECT ? LOCAL : EDIT;
     case PACHA_SYS_WAIT:
-        return op == PACHA_WAIT_SLEEP || op == PACHA_WAIT_NEXT ? LOCAL : EDIT;
+        return op == PACHA_WAIT_SLEEP || op == PACHA_WAIT_NEXT || op == PACHA_WAIT_ONCE ?
+               LOCAL : EDIT;
     default:
         return EDIT;
     }
@@ -192,7 +198,7 @@ int64_t sys_parallel(struct sys_context *c, const struct pacha_regs *regs)
 
 bool sys_private_fault(struct sys_runtime *rt, struct task *t, uint64_t va, unsigned access)
 {
-    if (va < PAGE_SIZE || va >= USER_END)
+    if (va >= USER_END)
         return false;
     struct lock_guard allocation, task;
     guard_take(&allocation, &rt->allocation, LOCK_FACTORY, (uintptr_t)rt);

@@ -66,6 +66,7 @@ int pci_route(struct device_slot *, uint64_t line);
 int pci_mask(struct device_slot *, uint64_t line);
 int pci_resume(struct device_slot *);
 bool pci_interrupt(unsigned vector);
+bool pci_service_pending(void);
 void pci_service(void);
 bool pci_drained(struct device_slot *);
 bool remap_init(uintptr_t direct, const struct remap_plan *, uint64_t pages, unsigned index);

@@ -1,14 +1,12 @@
 #include "local.h"
 
-/* FD・ページ要求の監視だけが再検査を必要とする。通常のIPC待機は端点から
- * 直接通知するため、有限の期限をCPUに登録する場合もこの一覧には入れない。 */
+/* ページ要求だけを一覧に残す。FD待機は通知元から再検査を予約する。 */
 static struct execution *observers;
 
 void observe(struct execution *state)
 {
     struct sys_context *c = &state->call;
-    if (!state->fault_access && c->regs.rax != PACHA_SYS_PAGER &&
-        (c->regs.rax != PACHA_SYS_WAIT || c->regs.rdi != PACHA_WAIT_ONCE))
+    if (!state->fault_access && c->regs.rax != PACHA_SYS_PAGER)
         return;
     if (c->thread->wait.state != ARMED)
         return;
@@ -34,6 +32,7 @@ static void forget(struct execution *state)
 
 void check_observers(void)
 {
+    sys_recheck_pending(boot_runtime());
     for (struct execution *p = observers, *next; p; p = next) {
         next = p->watch;
         if (p->call.thread->wait.state == ARMED) {

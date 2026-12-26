@@ -25,7 +25,8 @@ struct definition {
     size_t bytes;
     const char *path;
     unsigned loader, loader_port;
-    bool storage;
+    bool storage, virtio_input;
+    int device_fd;
     struct pacha_budget sessions;
     int cpu;
     uint64_t self;

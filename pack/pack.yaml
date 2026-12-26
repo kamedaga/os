@@ -800,7 +800,7 @@ recipes:
     run: ["bash", "pack/scripts/build_cmake_app.sh", "userland/netd/CMakeLists.txt", ".artifacts/cmake/netd", "netd"]
     tools: ["bash", "clang", "cmake", "ninja", "python3", "ar", "ld.lld", "sed", "grep", "cat", "cp", "dirname", "ln", "mkdir", "mv", "readlink", "realpath", "rm", "sort", "tr", "xargs", "ranlib", "git", "make", "perl"]
     needs: ["native_syscall_numbers", "musl_libc"]
-    inputs: ["userland/netd/CMakeLists.txt", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
+    inputs: ["userland/netd/CMakeLists.txt", "userland/netd/build_netd.py", "userland/kobox2_owner/build_driver.py", "userland/root/build.py", "pack/scripts/build_cmake_app.sh", "pack/scripts/lib/jobs.sh", "userland/cmake/pachaos_native.cmake", "userland/cmake/pachaos-native.toolchain.cmake", ".artifacts/musl-pachaos/libc/default/config"]
     discover: [{kind: ninja, dir: ".artifacts/cmake/netd"}]
     outputs: [".artifacts/cmake/netd/netd.elf"]
   cmake_app_logd:

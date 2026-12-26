@@ -49,7 +49,7 @@ static void await(uint64_t id, int expected)
 
 static int submit_plan(int fd, unsigned size, uint64_t rights)
 {
-    struct cap_command cmd = {CAP_COMMAND, size};
+    struct cap_command cmd = {.op = CAP_COMMAND, .size = size};
     struct pacha_message request;
     CHECK(!ipc_message(&request, &cmd, sizeof cmd));
     CHECK(!ipc_attach(&request, fd, rights));

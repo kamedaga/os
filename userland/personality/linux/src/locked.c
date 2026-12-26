@@ -50,13 +50,18 @@ long lock_pages(uintptr_t start, uintptr_t end)
     if (!memlock_limit()) return -EPERM;
     if (total > memlock_limit() / 4096) return -ENOMEM;
 
-    /* 未常駐ページの確保を強制する ABI はない。範囲全体の検査に
-     * 成功するまでは、以前のロックも課金量も変更しない。 */
+    /* private_range で確認済みの匿名私有写像。mlock は初回アクセス前の
+     * ページも常駐させる。内容を書き戻すと並行する更新を失うため読み取るだけにする。
+     * 全範囲の常駐を確認するまではロック集合も課金量も変更しない。 */
     for (uintptr_t at = start; at < end; at += 4096) {
         struct pacha_region page;
         if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){at}, &page) || !page.id)
             return -ENOMEM;
-        if (!page.resident) return -EAGAIN;
+        if (page.resident) continue;
+        if (!(page.protection & PACHA_VM_READ) || (linux_pku && page.key != 1)) return -EAGAIN;
+        (void)*(volatile const unsigned char *)at;
+        if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){at}, &page) ||
+            !page.resident) return -EAGAIN;
     }
     if (total == count) return 0;
     uintptr_t *next = realloc(pages, total * sizeof *pages);

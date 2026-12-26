@@ -79,6 +79,45 @@ static void check_status(const char *path, const char *expected)
     CHECK(!close(fd));
 }
 
+static void expect_comm(const char *expected)
+{
+    char name[16];
+    memset(name, 0xff, sizeof name);
+    CHECK(!prctl(PR_GET_NAME, name, 0L, 0L, 0L));
+    CHECK(!strcmp(name, expected));
+    for (size_t i = strlen(expected); i < sizeof name; ++i) CHECK(!name[i]);
+}
+
+static void inherited_comm(void)
+{
+    expect_comm("worker");
+    check_status("/proc/self/comm", "worker\n");
+}
+
+static void *rename_worker(void *unused)
+{
+    (void)unused;
+    expect_comm("123456789012345");
+    CHECK(!prctl(PR_SET_NAME, "worker", 0L, 0L, 0L));
+    check_status("/proc/thread-self/comm", "worker\n");
+    check_status("/proc/self/comm", "123456789012345\n");
+    child(inherited_comm);
+    return NULL;
+}
+
+static void thread_names(void)
+{
+    CHECK(prctl(PR_SET_NAME, 0L, 0L, 0L, 0L) < 0 && errno == EFAULT);
+    CHECK(prctl(PR_GET_NAME, 0L, 0L, 0L, 0L) < 0 && errno == EFAULT);
+    CHECK(!prctl(PR_SET_NAME, "1234567890123456789", 0L, 0L, 0L));
+    pthread_t thread;
+    CHECK(!pthread_create(&thread, NULL, rename_worker, NULL));
+    CHECK(!pthread_join(thread, NULL));
+    expect_comm("123456789012345");
+    CHECK(!prctl(PR_SET_NAME, "", 0L, 0L, 0L));
+    expect_comm("");
+}
+
 static void groups(void)
 {
     gid_t *list = malloc(MAX_GROUPS * sizeof *list);
@@ -383,6 +422,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    child(thread_names);
     unsigned header[2] = {0};
     CHECK(!syscall(SYS_capget, header, NULL));
     CHECK(header[0] == 0x20080522);

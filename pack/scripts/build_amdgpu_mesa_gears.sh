@@ -6,7 +6,7 @@ set -euo pipefail
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 output="${1:-$repo/.artifacts/amdgpu-mesa-gears-linux.elf}"
 driver="${MESA_GEARS_DRM_DRIVER:-amdgpu}"
-case "$driver" in amdgpu|i915) ;; *) echo 'Unsupported gears DRM driver' >&2; exit 2;; esac
+case "$driver" in amdgpu|i915|virtio_gpu) ;; *) echo 'Unsupported gears DRM driver' >&2; exit 2;; esac
 case "$output" in
     /*) ;;
     *) output="$repo/$output" ;;

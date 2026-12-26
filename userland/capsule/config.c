@@ -157,16 +157,163 @@ static void custom(const char *name, yaml_node_t *n)
     }
 }
 
-void load_config(const char *path)
+/* NIC ごとに TCP と UDP を一つずつ指定できる。ポート省略時は
+ * 同じ LAN の外に向かう、そのプロトコルの着信をすべて受ける。 */
+static void redirects(yaml_node_t *rules, struct cap_interface *link)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f) fail("cannot open YAML");
-    yaml_parser_t parser;
-    if (!yaml_parser_initialize(&parser)) fail("parser initialization failed");
-    yaml_parser_set_input_file(&parser, f);
-    if (!yaml_parser_load(&parser, &document)) fail("invalid YAML");
-    yaml_node_t *root = yaml_document_get_root_node(&document);
-    validate(root, "name parent resources services exec");
+    validate(rules, NULL);
+    EACH(pair, rules) {
+        const char *key = scalar(NODE(pair->key));
+        struct kobox_redirect *rule;
+        if (!strncmp(key, "tcp", 3)) {
+            rule = &link->tcp;
+        } else if (!strncmp(key, "udp", 3)) {
+            rule = &link->udp;
+        } else {
+            fail("expected tcp or udp for redirect");
+        }
+        if (rule->to) {
+            fail("duplicate redirect protocol");
+        }
+        if (key[3] == ':') {
+            rule->from = network_port(key + 4);
+        } else if (key[3]) {
+            fail("expected a redirect protocol and optional port");
+        }
+        rule->to = network_port(scalar(NODE(pair->value)));
+    }
+}
+
+static void network_config(yaml_node_t *network)
+{
+    validate(network, "interfaces provide dns");
+    yaml_node_t *provide = get(network, "provide");
+    if (provide) {
+        if (get(network, "interfaces") || get(network, "dns") || plan->provide[0]) {
+            fail("provider cannot specify another network");
+        }
+        copy_name(plan->provide, scalar(provide));
+        return;
+    }
+    if (get(network, "dns")) {
+        plan->resolver = network_ipv4(scalar(get(network, "dns")));
+    }
+    yaml_node_t *interfaces = get(network, "interfaces");
+    validate(interfaces, NULL);
+    if (mapping(interfaces) == interfaces->data.mapping.pairs.top) {
+        fail("expected at least one network interface");
+    }
+    EACH(pair, interfaces) {
+        const char *name = scalar(NODE(pair->key));
+        yaml_node_t *entry = NODE(pair->value);
+        validate(entry, "connect address gateway mtu routes redirect");
+        yaml_node_t *address = get(entry, "address");
+        yaml_node_t *gateway = get(entry, "gateway");
+        network_interface(name, scalar(get(entry, "connect")),
+                          address ? scalar(address) : NULL,
+                          gateway ? scalar(gateway) : NULL);
+        struct cap_interface *link = &plan->interfaces[plan->interface_count - 1];
+        yaml_node_t *mtu = get(entry, "mtu");
+        if (mtu) {
+            link->mtu = amount(mtu, 0);
+            if (link->mtu < 1280 || link->mtu > 1500) {
+                fail("expected an MTU between 1280 and 1500");
+            }
+        }
+        yaml_node_t *redirect = get(entry, "redirect");
+        if (redirect) {
+            redirects(redirect, link);
+        }
+        yaml_node_t *routes = get(entry, "routes");
+        if (routes) {
+            validate(routes, NULL);
+            EACH(route, routes) {
+                network_route(scalar(NODE(route->key)), scalar(NODE(route->value)));
+            }
+        }
+    }
+}
+
+static void outlet_config(yaml_node_t *root)
+{
+    struct kobox_uplink *config = &plan->outlet;
+    const char *kind = scalar(get(root, "type"));
+    if (!strcmp(kind, "wireguard")) {
+        validate(root, "type address dns endpoint peer_public_key private_key_file keepalive");
+        config->kind = KN_WIREGUARD;
+    } else if (!strcmp(kind, "tun") || !strcmp(kind, "tap")) {
+        validate(root, "type address dns gateway");
+        config->kind = !strcmp(kind, "tun") ? KN_TUN : KN_TAP;
+    } else {
+        fail("expected wireguard, tun or tap");
+    }
+    uplink_address(scalar(get(root, "address")));
+    if (get(root, "dns")) {
+        config->dns = network_ipv4(scalar(get(root, "dns")));
+    }
+    if (get(root, "gateway")) {
+        config->gateway = network_ipv4(scalar(get(root, "gateway")));
+    }
+    if (config->kind == KN_TAP && !config->gateway) {
+        fail("TAP requires a gateway");
+    }
+    if (config->kind == KN_WIREGUARD) {
+        if (get(root, "keepalive")) {
+            uint64_t seconds = amount(get(root, "keepalive"), 0);
+            if (seconds > UINT16_MAX) {
+                fail("invalid keepalive interval");
+            }
+            config->keepalive = seconds;
+        }
+        wireguard_peer(scalar(get(root, "endpoint")),
+                       scalar(get(root, "peer_public_key")),
+                       scalar(get(root, "private_key_file")));
+    }
+}
+
+static void lan_config(yaml_node_t *root)
+{
+    validate(root, "subnet internet uplink dns allow deny publish");
+    if (get(root, "internet") && get(root, "uplink")) {
+        fail("choose one uplink");
+    }
+    EACH(pair, root) {
+        const char *key = scalar(NODE(pair->key));
+        yaml_node_t *value = NODE(pair->value);
+        if (!strcmp(key, "internet")) {
+            const char *enabled = scalar(value);
+            if (strcmp(enabled, "true") && strcmp(enabled, "false")) {
+                fail("expected internet: true or false");
+            }
+            if (!strcmp(enabled, "true")) {
+                network_option("uplink", "physical");
+            }
+            continue;
+        }
+        if (!strcmp(key, "subnet") || !strcmp(key, "dns") || !strcmp(key, "uplink")) {
+            network_option(key, scalar(value));
+            continue;
+        }
+        unsigned kind = KN_PUBLISH;
+        if (!strcmp(key, "allow")) {
+            kind = KN_ALLOW;
+        } else if (!strcmp(key, "deny")) {
+            kind = KN_DENY;
+        }
+        if (value->type != YAML_SEQUENCE_NODE ||
+            value->data.sequence.items.start == value->data.sequence.items.top) {
+            fail("expected a nonempty list of network rules");
+        }
+        for (yaml_node_item_t *item = value->data.sequence.items.start;
+             item < value->data.sequence.items.top; ++item) {
+            network_rule(kind, scalar(NODE(*item)));
+        }
+    }
+}
+
+static void capsule_config(yaml_node_t *root)
+{
+    validate(root, "name parent resources services network exec");
     if (get(root, "name")) copy_name(plan->name, scalar(get(root, "name")));
     if (get(root, "parent")) copy_name(plan->parent, scalar(get(root, "parent")));
     if (get(root, "exec")) {
@@ -187,14 +334,100 @@ void load_config(const char *path)
         EACH(pair, services) {
             const char *name = scalar(NODE(pair->key));
             yaml_node_t *n = NODE(pair->value);
+            if (!strcmp(name, "netd")) {
+                const char *value = scalar(n);
+                if (!strcmp(value, "sandbox")) {
+                    plan->network = CAP_SANDBOX;
+                } else if (!strcmp(value, "none")) {
+                    plan->network = CAP_NONE;
+                } else if (!strcmp(value, "direct")) {
+                    plan->network = CAP_DIRECT;
+                } else {
+                    fail("invalid netd mode");
+                }
+                continue;
+            }
             if (!strcmp(name, "filed") || !strcmp(name, "termd")) standard(name, n);
             else custom(name, n);
         }
     }
-    yaml_document_delete(&document);
-    if (!yaml_parser_load(&parser, &document) || yaml_document_get_root_node(&document))
+    yaml_node_t *network = get(root, "network");
+    if (network) {
+        network_config(network);
+    }
+}
+
+static yaml_node_t *read_document(const char *path)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) fail("cannot open YAML");
+    yaml_parser_t parser;
+    if (!yaml_parser_initialize(&parser)) fail("parser initialization failed");
+    yaml_parser_set_input_file(&parser, f);
+    if (!yaml_parser_load(&parser, &document)) fail("invalid YAML");
+    yaml_document_t next;
+    if (!yaml_parser_load(&parser, &next) || yaml_document_get_root_node(&next)) {
         fail("expected a single document");
-    yaml_document_delete(&document);
+    }
+    yaml_document_delete(&next);
     yaml_parser_delete(&parser);
     fclose(f);
+    return yaml_document_get_root_node(&document);
+}
+
+void load_config(const char *path)
+{
+    yaml_node_t *root = read_document(path);
+    if (plan->op == CAP_EXIT_CREATE) {
+        outlet_config(root);
+    } else if (plan->op == CAP_LAN_CREATE) {
+        lan_config(root);
+    } else {
+        capsule_config(root);
+    }
+    yaml_document_delete(&document);
+}
+
+/* 個別コマンドと同じ読込処理を使う。実行中の YAML 解釈エラーを
+ * 避けるため、全要素の検査が終わるまで sessiond には送らない。 */
+static void section(yaml_node_t *root, const char *field, unsigned op)
+{
+    yaml_node_t *items = get(root, field);
+    if (!items) {
+        return;
+    }
+    validate(items, NULL);
+    EACH(pair, items) {
+        yaml_node_t *node = NODE(pair->value);
+        new_plan(op);
+        copy_name(plan->name, scalar(NODE(pair->key)));
+        switch (op) {
+        case CAP_EXIT_CREATE:
+            outlet_config(node);
+            break;
+        case CAP_LAN_CREATE:
+            lan_config(node);
+            finish_lan();
+            break;
+        case CAP_CREATE:
+            if (get(node, "name") || get(node, "exec")) {
+                fail("network up uses named capsules without exec");
+            }
+            plan->network = CAP_SANDBOX;
+            capsule_config(node);
+            finish_capsule();
+            break;
+        }
+        queue_plan();
+    }
+}
+
+void load_topology(const char *path)
+{
+    yaml_node_t *root = read_document(path);
+    validate(root, "uplinks networks capsules");
+    section(root, "uplinks", CAP_EXIT_CREATE);
+    section(root, "networks", CAP_LAN_CREATE);
+    section(root, "capsules", CAP_CREATE);
+    yaml_document_delete(&document);
 }

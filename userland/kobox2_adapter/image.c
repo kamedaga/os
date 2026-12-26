@@ -287,6 +287,18 @@ static int memory_cache_flush(void) {
 }
 
 #if PH_ARENA_LAZY
+/* ディスクのページキャッシュが小さいと、連続起動で同じ実行ファイルを
+ * 読み直す。起動に必須の領域は維持し、追加分は実機とアリーナの両方で制限する。
+ * 残りは従来通り必要になってから供給する。 */
+static size_t disk_resident_size(size_t bootstrap, size_t arena, size_t machine)
+{
+    const size_t alignment = 2ul << 20;
+    size_t target = machine / 8;
+    if (target > arena) target = arena;
+    target &= ~(alignment - 1);
+    return target > bootstrap ? target : bootstrap;
+}
+
 /* Sleepable Linux reporting worker, with no window lock or notification mask.
  * The VMO syscall completes synchronously; preserve partial NOT_READY/errors.
  */
@@ -295,9 +307,11 @@ static int memory_populate(void *backing, uint64_t first, uint64_t count) {
     struct ph_image *image = backing;
     if (!image || !count || first >= image->ram_size / PH_PAGE_SIZE ||
         count > image->ram_size / PH_PAGE_SIZE - first) return PACHA_ERR_INVALID;
-    /* 後ろから触れると、疎な共有メモリのレコード挿入で同じ範囲を繰り返し走査しない。 */
+    /* 連続する fault は Memory の直前の挿入位置から探索できる。
+     * Linux に公開する前に全ページを読み、既存の内容は変更しない。 */
     const volatile unsigned char *direct = image->direct;
-    while (count) (void)direct[(first + --count) * PH_PAGE_SIZE];
+    for (uint64_t i = 0; i < count; ++i)
+        (void)direct[(first + i) * PH_PAGE_SIZE];
     return 0;
 }
 static int memory_discard(void *backing,
@@ -451,6 +465,9 @@ static void allocate_image_memory(struct ph_image *image) {
     initial_resident_size = kobox_resident_initial_bytes(image->ram_size,
         PH_IMAGE_PHYSICAL_BASE, image->size, metadata_bytes);
     PH_CHECK(initial_resident_size != 0);
+    if (image->disk_root)
+        initial_resident_size = disk_resident_size(initial_resident_size, image->ram_size,
+                                                   ph_machine_ram());
     PH_OK(memory_populate(image, 0, initial_resident_size / PH_PAGE_SIZE));
 #endif
     image->base = image->window.base;

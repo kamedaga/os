@@ -1,4 +1,6 @@
 #define _GNU_SOURCE
+#include "seccomp.h"
+#include "../runtime/lpr_seccomp_bpf.h"
 #include "descriptors.h"
 #include <signal.h>
 #include <stdlib.h>
@@ -87,6 +89,8 @@ static void save_context(greg_t *g, const registers *r)
 static long restore(registers *r)
 {
     const struct frame *frame = (void *)r->rsp;
+    if (linux_pku && !guest_accessible(frame, sizeof *frame, PACHA_VM_READ))
+        _Exit(128 + SIGSEGV);
     const greg_t *g = frame->context.uc_mcontext.gregs;
     uint64_t saved;
     memcpy(&saved, &frame->context.uc_sigmask, sizeof saved);
@@ -99,9 +103,8 @@ static long restore(registers *r)
     return r->rax;
 }
 
-void receive_signal(registers *r, unsigned sig, int sender)
+static void deliver(registers *r, unsigned sig, const siginfo_t *info)
 {
-    job_call(LPRS_CHECK, sig, 0);
     struct action a = actions[sig];
     if (a.handler == 1 || (!a.handler && sig == SIGCHLD)) return;
     if (!a.handler) _Exit(128 + sig);
@@ -111,11 +114,11 @@ void receive_signal(registers *r, unsigned sig, int sender)
     uintptr_t base = (top - sizeof(struct frame)) & ~15ull;
     if (on_stack(top - 1) && !on_stack(base - 8)) _Exit(128 + SIGSEGV);
     struct frame *frame = (void *)base;
+    if (linux_pku && !guest_accessible((void *)(base - 8), sizeof *frame + 8, PACHA_VM_WRITE))
+        _Exit(128 + SIGSEGV);
     memset(frame, 0, sizeof *frame);
     frame->context.uc_stack = alternate;
-    frame->info.si_signo = sig;
-    frame->info.si_pid = sender;
-    frame->info.si_uid = current_credentials()->user.real;
+    frame->info = *info;
     uint64_t old = suspended ? suspend_mask : mask;
     suspended = 0;
     memcpy(&frame->context.uc_sigmask, &old, sizeof old);
@@ -135,6 +138,27 @@ void receive_signal(registers *r, unsigned sig, int sender)
     r->rdi = sig;
     r->rsi = (uintptr_t)&frame->info;
     r->rdx = (uintptr_t)&frame->context;
+}
+
+void receive_signal(registers *r, unsigned sig, int sender)
+{
+    job_call(LPRS_CHECK, sig, 0);
+    siginfo_t info = {.si_signo = sig};
+    info.si_pid = sender;
+    info.si_uid = current_credentials()->user.real;
+    deliver(r, sig, &info);
+}
+
+void seccomp_trap(registers *r, unsigned data)
+{
+    if ((mask & (1ull << (SIGSYS - 1))) || actions[SIGSYS].handler <= 1)
+        _Exit(-SIGSYS);
+    siginfo_t info = {.si_signo = SIGSYS, .si_errno = data, .si_code = 1};
+    info.si_call_addr = (void *)r->rip;
+    info.si_syscall = r->rax;
+    info.si_arch = LPR_SECCOMP_AUDIT_ARCH_X86_64;
+    restart = -1;
+    deliver(r, SIGSYS, &info);
 }
 
 static int altstack(uintptr_t sp, const stack_t *in, stack_t *out)
@@ -158,6 +182,7 @@ static int altstack(uintptr_t sp, const stack_t *in, stack_t *out)
  * 到着しても元の絶対期限は変えない。 */
 static long sleep_for(int clock, int flags, const struct timespec *request, struct timespec *left)
 {
+    if (clock == CLOCK_BOOTTIME) clock = CLOCK_MONOTONIC;
     if (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC) return -EINVAL;
     if (flags & ~TIMER_ABSTIME) return -EINVAL;
     if (!request) return -EFAULT;

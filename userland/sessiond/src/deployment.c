@@ -1,4 +1,6 @@
-#include "deployment.h"
+#include "topology.h"
+#include "../../termd/include/termd/client_native.h"
+#include "../../termd/include/termd/delegate.h"
 #include "../include/policy.h"
 #include "../../filed/include/filed/derive.h"
 #include <errno.h>
@@ -6,14 +8,63 @@
 #include <stdlib.h>
 #include <string.h>
 
-extern const unsigned char filed_sandbox[], termd_sandbox[];
-extern const size_t filed_length, termd_length;
+extern const unsigned char filed_sandbox[], termd_sandbox[], netd_sandbox[];
+extern const size_t filed_length, termd_length, netd_length;
 
-static struct session *named(const char *name)
+static struct user_resources *users;
+
+/* Linux 資格情報を持たない管理クライアントを UID 0 と混同しない。 */
+static struct user_resources native;
+
+static struct user_resources *resources_for(uint32_t uid)
 {
-    if (!*name) return NULL;
-    for (struct session *s = sessions; s; s = s->next)
-        if (s->deployment && !strcmp(s->deployment->plan.name, name)) return s;
+    for (struct user_resources *user = users; user; user = user->next) {
+        if (user->uid == uid) {
+            return user;
+        }
+    }
+    struct user_resources *user = calloc(1, sizeof *user);
+    if (!user) {
+        return NULL;
+    }
+    user->uid = uid;
+    user->next = users;
+    users = user;
+    return user;
+}
+
+static void release_empty_user(struct user_resources *user)
+{
+    if (!user || user == &native || user->deployments || user->lans || user->outlets) {
+        return;
+    }
+    struct user_resources **slot = &users;
+    while (*slot != user) {
+        slot = &(*slot)->next;
+    }
+    *slot = user->next;
+    free(user);
+}
+
+static void free_plan(struct deployment *d)
+{
+    release_empty_user(d->owner);
+    kobox_clear_key(&d->plan.outlet);
+    free(d->identity);
+    free(d->payload);
+    free(d);
+}
+
+static struct session *named(const struct user_resources *owner, const char *name)
+{
+    if (!*name) {
+        return NULL;
+    }
+    for (struct deployment *d = owner->deployments; d; d = d->next) {
+        if (!strcmp(d->plan.name, name)) {
+            return d->session;
+        }
+    }
     return NULL;
 }
 
@@ -40,7 +91,7 @@ static int resolve(const struct deployment *d, const char *name)
 static int configure(struct deployment *d, size_t size)
 {
     struct cap_plan *p = &d->plan;
-    if (p->files > CAP_PARENT || p->terminal > CAP_PARENT ||
+    if (p->files > CAP_PARENT || p->terminal > CAP_PARENT || p->network > CAP_PARENT ||
         (p->terminal == CAP_SANDBOX) != !!p->ptys) return -EPERM;
     if (p->op != CAP_CREATE && !p->files) {
         if (!p->program_size && !p->program_offset && !p->loader_size)
@@ -65,11 +116,20 @@ static int configure(struct deployment *d, size_t size)
         d->nodes[TERMINAL].size = termd_length;
         d->pending |= 1u << TERMINAL;
     } else if (p->terminal) d->ready |= 1u << TERMINAL;
+    if (p->network == CAP_SANDBOX) {
+        d->nodes[NETWORK].name = "netd";
+        d->nodes[NETWORK].elf = netd_sandbox;
+        d->nodes[NETWORK].size = netd_length;
+        d->pending |= 1u << NETWORK;
+    }
     for (unsigned i = 0; i < CAP_SERVICES; ++i) {
         struct cap_image *image = &p->images[i];
         if (!image->name[0]) continue;
         if (!valid_name(image->name) || resolve(d, image->name) >= 0 ||
-            !strcmp(image->name, "filed") || !strcmp(image->name, "termd")) return -EINVAL;
+            !strcmp(image->name, "filed") || !strcmp(image->name, "termd") ||
+            !strcmp(image->name, "netd")) {
+            return -EINVAL;
+        }
         if (image->offset < sizeof *p || image->offset % 8 || image->offset > size ||
             !image->size || image->size > size - image->offset) return -EINVAL;
         struct node *n = &d->nodes[CUSTOM + i];
@@ -86,7 +146,8 @@ static int configure(struct deployment *d, size_t size)
             if (!*input) continue;
             if (!valid_name(input)) return -EINVAL;
             int source = resolve(d, input);
-            if (source < 0) return -EPERM;
+            /* netd の管理端は資格情報を発行する Supervisor にだけ渡す。 */
+            if (source < 0 || source == NETWORK) return -EPERM;
             d->dependencies[CUSTOM + i] |= 1u << source;
         }
     }
@@ -110,7 +171,13 @@ static int launch_node(struct session *s, unsigned i)
     int connection = -1;
     struct capsule_blob policy = {POLICY_ADDRESS, &d->plan.ptys, sizeof d->plan.ptys};
     int rc = 0;
-    if (i < CUSTOM) {
+    if (i == NETWORK) {
+        connection = isolated_network(d);
+        if (connection < 0) {
+            return connection;
+        }
+        rc = capsule_grant(&spec, connection, POLICY_INPUT, PACHA_R_CALL);
+    } else if (i < CUSTOM) {
         int input = i == FILES ? d->files : d->terminal;
         rc = capsule_grant(&spec, input, POLICY_INPUT, PACHA_R_CALL);
         if (i == FILES) {
@@ -132,14 +199,10 @@ static int launch_node(struct session *s, unsigned i)
             int input = d->nodes[source].client;
             if (source == TERMINAL && input < 0) input = d->terminal;
             if (source == FILES) {
-                unsigned u = d->profile.init.uid, g = d->profile.init.gid;
-                struct file_credentials ids = {
-                    .user = {u, u, u, u},
-                    .group = {g, g, g, g},
-                    .mask = 0022,
-                    .security = d->profile.init.security,
-                };
-                if (connection < 0) connection = file_derive(input < 0 ? d->files : input, &ids);
+                if (connection < 0) {
+                    int issuer = input < 0 ? d->files : input;
+                    connection = file_derive(issuer, d->identity);
+                }
                 input = connection;
             }
             rc = input < 0 ? input : capsule_grant(&spec, input, POLICY_INPUT + j, PACHA_R_CALL);
@@ -155,27 +218,39 @@ static int launch_node(struct session *s, unsigned i)
     return rc;
 }
 
-static int respond(struct session *s, int status)
+/* CLI には入出力と今回の Job の終了待ちだけを返す。
+ * 子 sessiond の管理端は Supervisor にだけ渡す。 */
+static int respond(struct session *s, int status, const struct pacha_message *streams)
 {
     struct deployment *d = s->deployment;
     struct cap_answer result = {status, d->plan.op, s->id};
     struct pacha_message msg;
     ipc_message(&msg, &result, sizeof result);
-    if (!status && d->plan.op != CAP_CREATE) {
-        if (d->terminal >= 0) ipc_attach(&msg, d->terminal, PACHA_R_CALL);
-        ipc_attach(&msg, d->child_control, PACHA_R_CALL);
+    if (streams) {
+        for (unsigned i = 0; i < streams->count; ++i) {
+            ipc_attach(&msg, streams->fd[i], streams->rights[i]);
+        }
         ipc_attach(&msg, s->env.placement.job, PACHA_R_WAIT | PACHA_R_INSPECT);
     }
-    int rc = pacha_sys_ipc_reply(s->pending_reply, msg);
-    if (rc) pacha_sys_fd_close(s->pending_reply);
+    int rc = ipc_send(s->pending_reply, &msg);
+    pacha_sys_fd_close(s->pending_reply);
     s->pending_reply = -1;
     return rc;
 }
 
+void deployment_started(struct session *s)
+{
+    if (s->deployment && s->deployment->plan.detached && respond(s, 0, NULL)) {
+        terminate(s, PACHA_CANCELLED);
+    }
+}
+
 void deployment_fail(struct session *s, int reason)
 {
-    if (s->pending_reply >= 0) respond(s, reason < 0 ? reason : -EIO);
+    if (s->pending_reply >= 0) respond(s, reason < 0 ? reason : -EIO, NULL);
 }
+
+static void start_program(struct session *s);
 
 static void advance(struct session *s)
 {
@@ -196,6 +271,10 @@ static void advance(struct session *s)
 
     if (d->nodes[FILES].client >= 0) d->files = d->nodes[FILES].client;
     if (d->nodes[TERMINAL].client >= 0) d->terminal = d->nodes[TERMINAL].client;
+    if (d->nodes[NETWORK].client >= 0) {
+        d->network = d->nodes[NETWORK].client;
+    }
+    s->network = d->network;
     if (!s->shared_budget && d->local.control < 0) {
         int rc = local_start(&d->local, s, d->files, d->terminal);
         if (rc) {
@@ -205,13 +284,17 @@ static void advance(struct session *s)
         return;
     }
     s->state = SESSION_PREPARED;
-    /* 子へのコピー後は、常駐する環境に起動時のELFを残さない。 */
-    if (!s->packed) {
-        free(d->payload);
-        d->payload = NULL;
+    if (d->plan.op != CAP_CREATE) {
+        start_program(s);
+        return;
     }
-    if (d->plan.op == CAP_CREATE) s->deadline = PACHA_FOREVER;
-    if (respond(s, 0)) terminate(s, PACHA_CANCELLED);
+
+    free(d->payload);
+    d->payload = NULL;
+    s->deadline = PACHA_FOREVER;
+    if (respond(s, 0, NULL)) {
+        terminate(s, PACHA_CANCELLED);
+    }
 }
 
 void deployment_event(struct session *s, unsigned event)
@@ -262,46 +345,105 @@ void deployment_event(struct session *s, unsigned event)
     }
 }
 
-int deployment_enter(struct session *s, int input)
+static int open_terminal(int port, int pair[2])
+{
+    struct term_request request = {
+        .operation = TERM_OPEN,
+        .command = TERM_DELEGATE_MASTER,
+    };
+    struct term_reply reply;
+    return term_exchange(port, &request, &reply, pair);
+}
+
+static int make_pipe(struct pacha_pair *pipe)
+{
+    struct pacha_pair_create create = {
+        {{-1, 0, PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER}, PACHA_IO_BYTES},
+        PACHA_R_WRITE | PACHA_R_WAIT | PACHA_R_TRANSFER,
+    };
+    return pacha_sys_io_pipe(create, pipe) ? -EMFILE : 0;
+}
+
+static void start_program(struct session *s)
 {
     struct deployment *d = s->deployment;
-    if (s->state != SESSION_PREPARED || d->plan.op == CAP_CREATE) return PACHA_BUSY;
-    if ((d->terminal >= 0) != (input >= 0)) return PACHA_INVALID;
-    int rc;
-    if (input >= 0) {
-        rc = launch(events, s, input, d->files, 1);
+    struct pacha_message streams = {0};
+    struct pacha_pair input = {-1, -1}, output = {-1, -1};
+    struct pacha_pair diagnostic = {-1, -1};
+    int tty[2] = {-1, -1};
+    bool terminal = d->terminal >= 0 && !d->plain && !d->plan.detached;
+    int error;
+    if (terminal) {
+        error = open_terminal(d->terminal, tty);
+        if (!error) {
+            ipc_attach(&streams, tty[0], PACHA_R_CALL | PACHA_R_WAIT);
+        }
     } else {
-        /* 端末なしでも管理端は保持し、標準入力だけをEOFにする。 */
-        struct pacha_pair pipe;
-        struct pacha_pair_create create = {
-            {{-1, 0, PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER}, 64}, PACHA_R_WRITE
-        };
-        rc = pacha_sys_io_pipe(create, &pipe);
-        if (!rc) {
-            rc = launch(events, s, pipe.first, d->files, 0);
-            pacha_sys_fd_close(pipe.first);
-            pacha_sys_fd_close(pipe.second);
+        error = make_pipe(&input);
+        if (!error && !d->plan.detached) {
+            error = make_pipe(&output);
+            if (!error) {
+                error = make_pipe(&diagnostic);
+            }
+            if (!error) {
+                /* 端末なしの SSH でも標準エラーを要求元だけに返す。 */
+                ipc_attach(&streams, output.first, PACHA_R_READ | PACHA_R_WAIT);
+                ipc_attach(&streams, input.second, PACHA_R_WRITE | PACHA_R_WAIT);
+                ipc_attach(&streams, diagnostic.first, PACHA_R_READ | PACHA_R_WAIT);
+            }
         }
     }
-    if (rc) terminate(s, rc);
-    else {
+
+    if (!error) {
+        s->control = d->plan.detached ? -1 : d->child_control;
+        s->output = output.second;
+        s->diagnostic = diagnostic.second;
+        error = launch(events, s, terminal ? tty[1] : input.first, d->files, terminal);
+        s->control = -1;
+        s->output = -1;
+        s->diagnostic = -1;
+    }
+    if (!error) {
         s->state = SESSION_STARTING;
         s->deadline = now() + s->profile->timeout_ns;
+        /* 常駐時は標準入力を EOF とし、Supervisor の準備完了まで返信を保留する。 */
+        if (!d->plan.detached && respond(s, 0, &streams)) {
+            error = PACHA_CANCELLED;
+        }
     }
-    return rc;
+
+    int files[] = {
+        tty[0], tty[1], input.first, input.second,
+        output.first, output.second, diagnostic.first, diagnostic.second,
+    };
+    for (unsigned i = 0; i < sizeof files / sizeof *files; ++i) {
+        if (files[i] >= 0) {
+            pacha_sys_fd_close(files[i]);
+        }
+    }
+    if (error) {
+        terminate(s, error);
+    }
 }
 
 void deployment_close(struct session *s)
 {
     struct deployment *d = s->deployment;
     if (!d) return;
+
+    struct deployment **slot = &d->owner->deployments;
+    while (*slot != d) {
+        slot = &(*slot)->next;
+    }
+    *slot = d->next;
+
     local_close(&d->local);
+    network_close(d);
     for (unsigned i = 0; i < MAX_NODES; ++i) {
         capsule_service_close(&d->nodes[i].service);
         if (d->nodes[i].client >= 0) pacha_sys_fd_close(d->nodes[i].client);
     }
-    free(d->payload);
-    free(d);
+    free_plan(d);
 }
 
 /* execは既存環境の予算を使う。終了時に止めるのは今回のPID空間だけで、
@@ -322,27 +464,136 @@ static int prepare_exec(struct session *s, const struct session *owner)
     return watch(events, s->env.placement.job, PACHA_EXITED, s->id, SESSION_EXIT);
 }
 
-static int build(struct deployment *d, size_t bytes, struct ipc_inbox *box)
+/* 起動設定は Linux 側から書き換えられる。資格情報は Supervisor が別に
+ * 添付した Memory からだけ読み、非同期の起動中も有効なコピーを保持する。 */
+static int copy_identity(struct deployment *d, const struct pacha_message *request,
+                         uint32_t groups)
+{
+    if (request->count != 2 || request->rights[1] != PACHA_R_READ) {
+        return -EPERM;
+    }
+
+    const struct file_credentials *source = credential_view(request->fd[1], groups);
+    if (!source) {
+        return -EINVAL;
+    }
+    size_t size = credential_bytes(groups);
+    struct file_credentials *ids = malloc(size);
+    if (ids) {
+        memcpy(ids, source, size);
+    }
+    credential_unmap(source, groups);
+    if (!ids) {
+        return -ENOMEM;
+    }
+    d->identity = ids;
+    if (ids->count != groups || !ids->security.context[0] ||
+        !memchr(ids->security.context, 0, FILE_CONTEXT_BYTES)) {
+        return -EINVAL;
+    }
+
+    return 0;
+}
+
+/* プロファイルは上限として使う。既存の Capsule への exec でも、
+ * 作成時に落とした権限や no_new_privs による制限を維持する。 */
+static void prepare_identity(struct deployment *d, const struct deployment *parent)
+{
+    struct file_credentials *ids = d->identity;
+    struct lprs_start *start = &d->profile.init;
+    struct linux_caps *caps = &ids->caps;
+    caps->bounding &= start->bounding;
+    if (parent) {
+        caps->bounding &= parent->identity->caps.bounding;
+        caps->no_new_privs |= parent->identity->caps.no_new_privs;
+    }
+    caps->permitted &= start->permitted & caps->bounding;
+    caps->effective &= start->effective & caps->permitted;
+    caps->inheritable &= caps->bounding;
+    caps->ambient &= caps->permitted & caps->inheritable;
+    ids->labels = (struct process_labels){0};
+    strcpy(ids->labels.previous, ids->security.context);
+    memset(ids->security.fscreate, 0, sizeof ids->security.fscreate);
+
+    start->uid = ids->user.effective;
+    start->gid = ids->group.effective;
+    start->security = ids->security;
+    start->bounding = caps->bounding;
+    start->permitted = caps->permitted;
+    start->effective = caps->effective;
+    start->inherited_identity = 1;
+}
+
+/* 設定の中の名前を一つでも調べる前に所有者を確定する。
+ * query_uid は親だけが保持する照会端でのみ受け付ける。 */
+static int select_owner(struct deployment *d, const struct pacha_message *request,
+                        const struct cap_command *command, int query)
+{
+    if (query) {
+        if (d->plan.op != CAP_TREE) {
+            return -EPERM;
+        }
+        d->owner = resources_for(command->query_uid);
+    } else if (request->count == 2) {
+        int error = copy_identity(d, request, command->groups);
+        if (error) {
+            return error;
+        }
+        d->owner = resources_for(d->identity->user.effective);
+    } else {
+        d->owner = &native;
+    }
+    return d->owner ? 0 : -ENOMEM;
+}
+
+static int build(struct deployment *d, size_t bytes, int *completion)
 {
     struct cap_plan *p = &d->plan;
-    if (!p->name[0] || named(p->name)) return -EEXIST;
+    if (p->detached && p->op != CAP_EXEC) {
+        return -EINVAL;
+    }
+    d->network_manager = -1;
+    for (unsigned i = 0; i < CAP_INTERFACES; ++i) {
+        d->links[i] = -1;
+    }
+    int validation = validate_network(d->owner, p, bytes);
+    if (validation) {
+        return validation;
+    }
+    if (!p->name[0] || named(d->owner, p->name)) return -EEXIST;
     if (!p->program[0] || p->program[0] != '/' || p->program[sizeof p->program - 1] ||
         p->arguments[sizeof p->arguments - 1] || p->arguments[sizeof p->arguments - 2])
         return -EINVAL;
     if (p->bytes > UINT32_MAX || p->pages > UINT32_MAX) return -EOVERFLOW;
-    struct session *parent = named(p->parent);
+    struct session *parent = named(d->owner, p->parent);
     if (p->parent[0] && (!parent || parent->state != SESSION_PREPARED ||
         parent->deployment->plan.op != CAP_CREATE)) return -ENOENT;
     d->local = (struct local_manager){CAPSULE_SERVICE_INIT, -1, -1};
     const struct local_info *here = local_info();
     d->files = FILES_GRANT;
     d->terminal = PTMX_GRANT;
+    d->network = network_grant;
     if (p->op == CAP_EXEC) {
         if (!parent) return -ENOENT;
         for (unsigned i = 0; i < CAP_SERVICES; ++i)
             if (p->images[i].name[0]) return -EPERM;
         d->child_control = parent->deployment->local.control;
-        p->files = p->terminal = CAP_PARENT;
+        p->files = p->terminal = p->network = CAP_PARENT;
+    }
+    if (p->network == CAP_PARENT) {
+        if (parent) {
+            d->network = parent->deployment->network;
+        } else {
+            p->network = CAP_DIRECT;
+        }
+        if (d->network < 0) {
+            p->network = CAP_NONE;
+        }
+    }
+    if (p->network == CAP_NONE) {
+        d->network = -1;
+    } else if (d->network < 0) {
+        return -EPERM;
     }
     /* 明示したdirectはsessiondが委譲する。省略時は親の利用端を共有する。 */
     if (p->files == CAP_PARENT || p->terminal == CAP_PARENT) {
@@ -367,7 +618,11 @@ static int build(struct deployment *d, size_t bytes, struct ipc_inbox *box)
     int rc = configure(d, bytes);
     if (rc) return rc;
     d->profile = profiles[0];
-    if (!d->profile.desktop) return -EPERM;
+    if (!d->profile.desktop || !d->identity || *completion < 0) {
+        return -EPERM;
+    }
+    prepare_identity(d, parent ? parent->deployment : NULL);
+
     struct profile *profile = &d->profile;
     profile->init.guest_fd = p->guest_fd;
     profile->init.ticket = p->ticket;
@@ -389,7 +644,7 @@ static int build(struct deployment *d, size_t bytes, struct ipc_inbox *box)
     }
     if (p->pages) profile->workload.pages = p->pages;
     if (p->bytes) profile->workload.bytes = p->bytes;
-    if ((rc = reserve_files(MAX_NODES * 3))) return rc;
+    if ((rc = reserve_files(MAX_NODES * 3 + p->interface_count + 1))) return rc;
     struct session *s = new_session(profile);
     if (!s) return -ENOMEM;
     if (parent) s->parent = parent->workload.placement;
@@ -405,33 +660,58 @@ static int build(struct deployment *d, size_t bytes, struct ipc_inbox *box)
         return rc == PACHA_QUOTA ? -EDQUOT : -EIO;
     }
     s->deployment = d;
+    d->session = s;
+    d->next = d->owner->deployments;
+    d->owner->deployments = d;
     s->next = sessions;
     sessions = s;
     s->state = SESSION_PREPARING;
     s->deadline = now() + profile->timeout_ns;
-    s->pending_reply = box->delivery.reply;
-    box->delivery.reply = -1;
+    s->pending_reply = *completion;
+    *completion = -1;
     advance(s);
     return 0;
 }
 
-static int manage(struct deployment *d, size_t bytes, struct ipc_inbox *box)
+static int manage(struct deployment *d, size_t bytes, int *completion)
 {
     struct cap_plan *p = &d->plan;
-    p->output[0] = 0;
+    struct user_resources *owner = d->owner;
     if (!valid_name(p->name) || !valid_name(p->parent)) return -EINVAL;
+    if (!valid_name(p->uplink.name) || !valid_name(p->provide)) return -EINVAL;
+    if (!valid_name(p->group.name)) {
+        return -EINVAL;
+    }
+    int error = topology_validate(owner, p);
+    if (error) {
+        return error;
+    }
     switch (p->op) {
     case CAP_CREATE: case CAP_RUN: case CAP_EXEC:
-        return build(d, bytes, box);
+        return build(d, bytes, completion);
+    case CAP_NETWORK_TREE:
+        return topology_tree(owner, p);
+    case CAP_NETWORK_DOWN:
+        return topology_down(owner, p);
+    case CAP_EXIT_CREATE:
+    case CAP_EXIT_DESTROY:
+    case CAP_EXIT_LIST:
+        return uplink_command(owner, p);
+    case CAP_LAN_CREATE:
+    case CAP_LAN_DESTROY:
+    case CAP_LAN_LIST:
+        return lan_command(owner, p);
     case CAP_LIST: case CAP_TREE: case CAP_INSPECT:
-        return describe(p);
+        return describe(owner, p);
     case CAP_STOP: case CAP_DESTROY: {
-        struct session *s = named(p->name);
+        struct session *s = named(owner, p->name);
         if (!s) return -ENOENT;
         if (p->op == CAP_STOP && s->deployment->plan.op == CAP_CREATE) {
-            for (struct session *child = sessions; child; child = child->next)
-                if (child->shared_budget && !strcmp(child->deployment->plan.parent, p->name))
-                    terminate(child, PACHA_CANCELLED);
+            for (struct deployment *child = owner->deployments; child; child = child->next) {
+                if (child->session->shared_budget && !strcmp(child->plan.parent, p->name)) {
+                    terminate(child->session, PACHA_CANCELLED);
+                }
+            }
         } else terminate(s, PACHA_CANCELLED);
         return 0;
     }
@@ -440,39 +720,90 @@ static int manage(struct deployment *d, size_t bytes, struct ipc_inbox *box)
     }
 }
 
+static void submit_plan(const struct pacha_message *msg, int query, struct cap_plan *shared,
+                        const struct cap_command *cmd, struct cap_answer *result, int *completion)
+{
+    size_t bytes = cmd->size;
+    struct deployment *d = calloc(1, sizeof *d);
+    if (!d) {
+        result->status = -ENOMEM;
+        return;
+    }
+    memcpy(&d->plan, shared, sizeof d->plan);
+    kobox_clear_key(&shared->outlet);
+    size_t length = bytes - sizeof *shared;
+    if (length) {
+        d->payload = malloc(length);
+        if (!d->payload) {
+            result->status = -ENOMEM;
+            free_plan(d);
+            return;
+        }
+        memcpy(d->payload, shared + 1, length);
+    }
+
+    result->op = d->plan.op;
+    d->plan.output[0] = 0;
+    d->plain = cmd->plain;
+    result->status = select_owner(d, msg, cmd, query);
+    int original = *completion;
+    if (!result->status) {
+        result->status = manage(d, bytes, completion);
+    }
+    if (original >= 0 && *completion < 0) {
+        /* 起動完了時に返信する。以降は session が d を所有する。 */
+        return;
+    }
+    memcpy(shared->output, d->plan.output, sizeof d->plan.output);
+    free_plan(d);
+}
+
+static struct cap_answer execute_plan(const struct pacha_message *msg, int query, int *completion)
+{
+    struct cap_command command;
+    memcpy(&command, msg->data, sizeof command);
+    struct cap_answer result = {.status = -EPERM};
+    if (command.op != CAP_COMMAND || msg->rights[0] != CAP_BUFFER_RIGHTS) {
+        return result;
+    }
+
+    struct cap_plan *shared = cap_map(msg->fd[0], command.size);
+    if (shared) {
+        submit_plan(msg, query, shared, &command, &result, completion);
+        cap_unmap(shared, command.size);
+    }
+    return result;
+}
+
+/* native の同期呼出と親からの照会には起動用の返信端を渡さない。 */
 void deployment_request(struct ipc_inbox *box, int query)
 {
     const struct pacha_message *msg = &box->delivery.message;
-    struct cap_command cmd;
-    memcpy(&cmd, msg->data, sizeof cmd);
     struct cap_answer result = {.status = -EPERM};
-    if (cmd.op == CAP_COMMAND && msg->count == 1 && msg->rights[0] == CAP_BUFFER_RIGHTS) {
-        struct cap_plan *shared = cap_map(msg->fd[0], cmd.size);
-        if (shared) {
-            /* 検証中に要求が書き換わっても、検証したコピーだけを起動に使う。 */
-            size_t length = cmd.size - sizeof *shared;
-            struct deployment *d = calloc(1, sizeof *d);
-            result.status = -ENOMEM;
-            if (d) d->payload = malloc(length);
-            if (!d || (!d->payload && length)) {
-                free(d);
-            } else {
-                memcpy(&d->plan, shared, sizeof d->plan);
-                if (length) memcpy(d->payload, shared + 1, length);
-                result.op = d->plan.op;
-                result.status = query && result.op != CAP_TREE ? -EPERM : manage(d, cmd.size, box);
-                if (box->delivery.reply >= 0) {
-                    memcpy(shared->output, d->plan.output, sizeof d->plan.output);
-                    free(d->payload);
-                    free(d);
-                }
-            }
-            cap_unmap(shared, cmd.size);
-        }
+    int completion = -1;
+    if (msg->count == 1) {
+        result = execute_plan(msg, query, &completion);
     }
-    if (box->delivery.reply >= 0) {
+    struct pacha_message reply;
+    ipc_message(&reply, &result, sizeof result);
+    ipc_reply(box, &reply);
+}
+
+/* Supervisor は認証済みの資格情報を添付し、要求元は専用の受信端で待つ。 */
+void deployment_submit(struct ipc_inbox *box)
+{
+    struct pacha_message request = box->delivery.message;
+    if (request.size != sizeof(struct cap_command) || request.count != 3 ||
+        request.rights[1] != PACHA_R_READ || request.rights[2] != PACHA_R_SEND) {
+        return;
+    }
+    int completion = ipc_detach(box, 2);
+    request.count = 2;
+    struct cap_answer result = execute_plan(&request, 0, &completion);
+    if (completion >= 0) {
         struct pacha_message reply;
         ipc_message(&reply, &result, sizeof result);
-        ipc_reply(box, &reply);
+        ipc_send(completion, &reply);
+        pacha_sys_fd_close(completion);
     }
 }

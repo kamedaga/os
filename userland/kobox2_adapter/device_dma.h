@@ -24,7 +24,9 @@ struct ph_dma_config {
     void *ram;
     int32_t ram_fd;
     size_t ram_length;
-    /* 実際に委譲された装置から取得する。 */
+    /* ドライバの希望値。0なら従来の小さい窓を使用する。 */
+    uint64_t window_bytes;
+    /* 以下は実際に確保したpoolの範囲。 */
     uint64_t aperture_start;
     uint64_t aperture_end;
     struct ph_dma_mapping *mappings;

@@ -11,6 +11,8 @@ sys.path.insert(0, str(here.parent / "root"))
 import build as native
 from compile import name, number, require, table, validate_elf
 
+ALL_CAPS = (1 << 41) - 1
+
 
 def storage_context(value, field):
     # 型名の存在と代行権限は、ポリシーを保持する kobox2 が確認する。
@@ -26,6 +28,33 @@ def storage_context(value, field):
     return value
 
 
+def configure_capabilities(key, profile, profiles):
+    default_bounding = ALL_CAPS
+    if "desktop_entry" in profile:
+        entry = profile["desktop_entry"]
+        require(profile.get("desktop") and isinstance(entry, str) and entry in profiles,
+                f"{key}: unknown desktop entry")
+        target = profiles[entry]
+        require(entry != key and target.get("program") and "service" not in target,
+                f"{key}: expected a separate Linux desktop entry")
+
+        # 別の Supervisor で起動する Capsule にも、既定ではログイン側の上限を使う。
+        # 認証プロセス自身の Permitted と Effective は引き継がない。
+        default_bounding = target.get("cap_bounding", ALL_CAPS)
+
+    bounding = number(profile.get("cap_bounding", default_bounding),
+                      key + ".cap_bounding", 0, ALL_CAPS)
+    default_permitted = bounding if profile["uid"] == 0 else 0
+    permitted = number(profile.get("cap_permitted", default_permitted),
+                       key + ".cap_permitted", 0, ALL_CAPS)
+    effective = number(profile.get("cap_effective", permitted),
+                       key + ".cap_effective", 0, ALL_CAPS)
+
+    require(not (permitted & ~bounding or effective & ~permitted),
+            f"{key}: expected effective <= permitted <= bounding capability sets")
+    profile.update(cap_bounding=bounding, cap_permitted=permitted, cap_effective=effective)
+
+
 def parse(path):
     config = tomllib.loads(path.read_text())
     table(config, {"profile"}, "catalog")
@@ -34,7 +63,7 @@ def parse(path):
     fields = ("supervisor_bytes", "supervisor_pages", "workload_bytes", "workload_pages")
     for key, item in profiles.items():
         require(len(name(key, "profile")) < 48, f"{key}: profile name too long")
-        table(item, {"desktop", "desktop_entry", "service", "init", "program", "args", "uid", "gid",
+        table(item, {"desktop", "desktop_entry", "gpu", "input", "service", "init", "program", "args", "uid", "gid",
                      "cap_bounding", "cap_permitted", "cap_effective", "context", "fscreate",
                      "ready_timeout_ms", "stop_timeout_ms", *fields}, key)
         for field in fields:
@@ -48,19 +77,12 @@ def parse(path):
                 f"{key}: invalid program")
         for field in ("uid", "gid"):
             item[field] = number(item.get(field, 1000), key + "." + field, 0, 2**32 - 2)
+        require(type(item.get("input", False)) is bool, f"{key}: invalid input grant")
+        require(item.get("gpu", "none") in ("none", "render", "primary"), f"{key}: invalid GPU access")
         desktop = item.get("desktop", False)
         require(isinstance(desktop, bool) and (not desktop or
                 (key == next(iter(profiles)) and program and "service" not in item)),
                 f"{key}: desktop requires a primary Linux profile with external services")
-        # 初期の権限は起動側が決める。利用者から受け取る実行引数には含めない。
-        valid = (1 << 41) - 1
-        bounding = number(item.get("cap_bounding", valid), key + ".cap_bounding", 0, valid)
-        permitted = number(item.get("cap_permitted", 0 if item["uid"] else bounding),
-                           key + ".cap_permitted", 0, valid)
-        effective = number(item.get("cap_effective", permitted), key + ".cap_effective", 0, valid)
-        require(not (permitted & ~bounding or effective & ~permitted),
-                f"{key}: expected effective <= permitted <= bounding capability sets")
-        item.update(cap_bounding=bounding, cap_permitted=permitted, cap_effective=effective)
 
         for field in ("context", "fscreate"):
             item[field] = storage_context(item.get(field, ""), f"{key}.{field}")
@@ -85,16 +107,8 @@ def parse(path):
             number(svc.get("port"), key + ".service.port", 5, 255)
             number(svc.get("capacity"), key + ".service.capacity", 1)
             require(svc.get("self", []) in ([], ["SPAWN"]), f"{key}: invalid self rights")
-    # Desktop の最初のプログラムだけに必要な資格情報を、Capsule の既定値と分ける。
     for key, profile in profiles.items():
-        if "desktop_entry" not in profile:
-            continue
-        entry = profile["desktop_entry"]
-        require(profile.get("desktop") and isinstance(entry, str) and entry in profiles,
-                f"{key}: unknown desktop entry")
-        target = profiles[entry]
-        require(entry != key and target.get("program") and "service" not in target,
-                f"{key}: expected a separate Linux desktop entry")
+        configure_capabilities(key, profile, profiles)
     return profiles
 
 
@@ -117,7 +131,7 @@ def link(profiles, target):
 
     _, size = embed("supervisor_image", supervisor)
     declarations.append(f"const size_t supervisor_bytes = {size};")
-    for label in ("filed", "termd"):
+    for label in ("filed", "termd", "netd"):
         binary = out / f"{label}-sandbox.elf"
         source = "src" if label == "filed" else "native"
         native.link(here.parent / label / source / "sandbox.c", binary)
@@ -148,8 +162,10 @@ def link(profiles, target):
         context = "".join(f"\\{b:03o}" for b in p["context"].encode())
         fscreate = "".join(f"\\{b:03o}" for b in p["fscreate"].encode())
         arguments = "".join(f"\\{b:03o}" for b in p["args"])
+        input_grant = int(p.get("input", False))
+        gpu = {"none": 0, "render": 1, "primary": 2}[p.get("gpu", "none")]
         rows.append(f'    {{ .desktop = {int(p.get("desktop", False))}, {service}.name = "{key}", .image = {symbol}, '
-                    f'.init = {{.image_bytes = {size}, .uid = {p["uid"]}, .gid = {p["gid"]}, '
+                    f'.init = {{.input = {input_grant}, .gpu = {gpu}, .image_bytes = {size}, .uid = {p["uid"]}, .gid = {p["gid"]}, '
                     f'.security = {{.context = "{context}", .fscreate = "{fscreate}"}}, '
                     f'.bounding = {p["cap_bounding"]}ULL, .permitted = {p["cap_permitted"]}ULL, '
                     f'.effective = {p["cap_effective"]}ULL, .program = "{program}", .arguments = "{arguments}"}}, '
@@ -188,7 +204,8 @@ def link(profiles, target):
 def link_manager(target, extra=()):
     out = native.out / "sessiond"
     native.link(here / "src/main.c", target, [here / "src/launch.c", here / "src/deployment.c", here / "src/local.c",
-                                           here / "src/tree.c", out / "catalog.c", *extra],
+                                           here / "src/tree.c", here / "src/network.c", here / "src/uplink.c",
+                                           here / "src/topology.c", out / "catalog.c", *extra],
                 [out / "images.o"], [here / "src"])
 
 

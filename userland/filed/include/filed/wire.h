@@ -48,6 +48,9 @@ enum file_op {
     FILE_POLICY_QUERY,
     FILE_DELEGATE,
     FILE_ACCEPT,
+    FILE_RX,
+    FILE_ADOPT,
+    FILE_EXEC_BUNDLE,
 };
 
 /* ポリシー照会端ではファイル名やオープンフラグを受け取らない。 */
@@ -70,11 +73,19 @@ struct file_request {
                 int64_t offset;
                 /* OPEN では呼出元が共有する現在の umask を指定できる。 */
                 struct { uint32_t creation_mask, use_mask; };
+                struct { uint32_t no_new_privs, interpreter; };
             };
             uint64_t directory;
         };
     };
     uint32_t flags, mode;
+};
+
+/* 短いパスは接続要求と一緒に渡せる。長さは NUL 込み。
+ * 実行専用端の FILE_EXEC では結果の窓に実行属性も返す。 */
+struct file_inline_open {
+    struct file_request request;
+    char path[PACHA_IPC_BYTES - sizeof(struct file_request)];
 };
 
 struct file_info {
@@ -89,7 +100,16 @@ struct file_response {
     struct file_info info;
 };
 
+struct file_exec_bundle_reply {
+    int32_t result;
+    uint32_t size;
+    uint32_t rx_offset;
+    uint32_t rx_length;
+    char interp[32];
+};
+
 _Static_assert(sizeof(struct file_response) <= PACHA_IPC_BYTES, "File reply too large");
+_Static_assert(sizeof(struct file_exec_bundle_reply) <= PACHA_IPC_BYTES, "Exec reply too large");
 
 static inline unsigned char *file_map_window(int fd, size_t bytes)
 {

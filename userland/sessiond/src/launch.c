@@ -1,4 +1,5 @@
-#include "manager.h"
+#include "deployment.h"
+#include "../../filed/include/filed/credential_memory.h"
 #include <pacha/channel.h>
 
 int reserve_files(unsigned extra)
@@ -68,26 +69,44 @@ int launch(int set, struct session *s, int input, int files, int terminal)
     const struct profile *p = s->profile;
     struct capsule_placement placement = {s->env.placement.job, s->supervisor_factory};
     struct lprs_start init = p->init;
+    if (local_info()) init.gpu = init.input = 0;
     init.terminal = terminal;
     init.control = s->control >= 0;
-    struct capsule_blob blobs[] = {
+    init.report_lifecycle = !s->deployment;
+    int ptmx = s->deployment ? s->deployment->terminal : PTMX_GRANT;
+    init.ptmx = ptmx >= 0 && (s->deployment || init.control);
+    init.network = s->network >= 0;
+    struct capsule_blob blobs[4] = {
         {LPRS_HEADER, &init, sizeof init},
         {LPRS_IMAGE, p->image, p->init.image_bytes},
-        {LPRS_PACKED, s->packed, ((init.program_size + 7u) & ~7u) + init.loader_size},
     };
+    unsigned count = 2;
+    if (s->packed) {
+        size_t size = ((init.program_size + 7u) & ~7u) + init.loader_size;
+        blobs[count++] = (struct capsule_blob){LPRS_PACKED, s->packed, size};
+    }
+    if (init.inherited_identity) {
+        const struct file_credentials *ids = s->deployment->identity;
+        blobs[count++] = (struct capsule_blob){LPRS_IDENTITY, ids, credential_bytes(ids->count)};
+    }
     struct capsule_spec spec = {
         .name = p->name, .elf = supervisor_image, .size = supervisor_bytes,
         .placement = &placement, .inherit_affinity = 1,
         .self_rights = PACHA_R_SPAWN | PACHA_R_INSPECT,
-        .blobs = blobs, .blob_count = s->packed ? 3 : 2,
+        .blobs = blobs, .blob_count = count,
     };
     unsigned rights = PACHA_R_READ | PACHA_R_TRANSFER;
     if (init.program[0]) {
         rights = terminal ? PACHA_R_CALL : PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER;
     }
     int error = capsule_grant(&spec, input, 0, rights);
-    for (int fd = 1; !error && fd < 3; ++fd) {
-        error = capsule_grant(&spec, fd, fd, PACHA_R_WRITE | PACHA_R_TRANSFER);
+    if (!error) {
+        int output = s->output >= 0 ? s->output : 1;
+        error = capsule_grant(&spec, output, 1, PACHA_R_WRITE | PACHA_R_TRANSFER);
+    }
+    if (!error) {
+        int diagnostic = s->diagnostic >= 0 ? s->diagnostic : 2;
+        error = capsule_grant(&spec, diagnostic, 2, PACHA_R_WRITE | PACHA_R_TRANSFER);
     }
     if (!error) {
         error = capsule_grant(&spec, s->workload.placement.job, LPRS_JOB, LPRS_JOB_RIGHTS);
@@ -97,6 +116,18 @@ int launch(int set, struct session *s, int input, int files, int terminal)
     }
     if (!error && init.program[0]) {
         error = capsule_grant(&spec, POLICY_GRANT, LPRS_POLICY, PACHA_R_CALL);
+    }
+    if (!error && init.ptmx) {
+        error = capsule_grant(&spec, ptmx, LPRS_PTMX, PACHA_R_CALL);
+    }
+    if (!error && init.input)
+        error = capsule_grant(&spec, INPUT_GRANT, LPRS_INPUT, PACHA_R_CALL | PACHA_R_TRANSFER);
+    if (!error && init.gpu)
+        error = capsule_grant(&spec, GPU_RENDER_GRANT, LPRS_GPU_RENDER, PACHA_R_CALL | PACHA_R_TRANSFER);
+    if (!error && init.gpu == 2)
+        error = capsule_grant(&spec, GPU_PRIMARY_GRANT, LPRS_GPU_PRIMARY, PACHA_R_CALL | PACHA_R_TRANSFER);
+    if (!error && init.network) {
+        error = capsule_grant(&spec, s->network, LPRS_NETWORK, PACHA_R_CALL);
     }
     if (!error && init.control) {
         error = capsule_grant(&spec, s->control, CAP_CONTROL, PACHA_R_SEND);

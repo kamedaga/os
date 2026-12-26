@@ -69,6 +69,7 @@ int sys_thread_init(struct sys_runtime *, struct sys_node *, struct task *, stru
                     uint32_t words, uint64_t entry, uint64_t stack, uint32_t limit);
 int64_t sys_execution(struct sys_context *);
 int64_t sys_channels(struct sys_context *);
+void sys_reap_idle_futexes(struct sys_runtime *);
 int sys_page_request(struct sys_context *);
 int64_t sys_delay(struct sys_context *, uint64_t deadline);
 int64_t sys_vm(struct sys_context *);
@@ -78,6 +79,8 @@ int watch_pool_init(struct sys_runtime *);
 int watch_validate(uint16_t, uint32_t);
 int64_t subscription_call(struct sys_context *);
 void subscription_abort(struct sys_context *);
+void watch_once_attach(struct sys_context *);
+void watch_once_detach(struct sys_context *);
 int64_t sys_watch(struct sys_context *);
 int64_t sys_recheck(struct sys_context *);
 #endif

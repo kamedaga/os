@@ -179,6 +179,10 @@ pub fn writeMsr(number: u32, value: u64) void {
         : .{ .memory = true });
 }
 
+// BSPがAP起動前に確定する。移動後もユーザーが同じ命令を使えることを保証する。
+var fsgsbase: bool = false;
+export var pku_enabled: bool = false;
+
 pub fn init(index: usize) u64 {
     descriptors(index);
     const cr4 = asm volatile ("mov %%cr4, %[out]"
@@ -192,6 +196,12 @@ pub fn init(index: usize) u64 {
     const extended = cpuid(0x80000001).d;
     if (extended & (1 << 20) == 0) fault.stop("NX is required");
     if (extended & (1 << 11) == 0) fault.stop("SYSCALL is required");
+    const supported = cpuid(0).a >= 7 and cpuid(7).b & 1 != 0;
+    if (index == 0) fsgsbase = supported;
+    if (supported != fsgsbase) fault.stop("FSGSBASE mismatch");
+    const pku = cpuid(0).a >= 7 and cpuid(7).c & (1 << 3) != 0;
+    if (index == 0) pku_enabled = pku;
+    if (pku != pku_enabled) fault.stop("PKU mismatch");
     const bits = cpuid(0x80000008).a & 0xff;
     if (bits < 32 or bits > 52) fault.stop("Invalid physical address width");
 
@@ -250,8 +260,11 @@ pub fn enableUser() u32 {
     );
     // 有効化する拡張状態を保存領域に収まるx87・SSE・AVXに限定する。
     const xsave = features.c & (1 << 26) != 0;
-    // OSFXSRとOSXMMEXCPTを有効化し、FS/GSの更新は検査済みのTLS要求に限定する。
+    // ユーザー側のCPUID判定と命令の可否を全CPUで一致させる。
     var flags = (cr4 | 0x600) & ~@as(u64, (1 << 16) | (1 << 18) | (1 << 22));
+    // PKRU は Thread ごとに別途退避する。XRSTOR で変更させないため XCR0[9] は立てない。
+    if (pku_enabled) flags |= 1 << 22;
+    if (fsgsbase) flags |= 1 << 16;
     if (xsave) flags |= 1 << 18;
     asm volatile ("mov %[in], %%cr4"
         :
@@ -276,17 +289,38 @@ pub fn enableUser() u32 {
     return mask;
 }
 
+fn readFsBase() u64 {
+    if (!fsgsbase) return readMsr(0xc0000100);
+    return asm volatile ("rdfsbase %[fs]"
+        : [fs] "=r" (-> u64),
+    );
+}
+
 export fn user_bases(bases: *[2]u64, save: bool) void {
     // SYSCALL・ユーザーIRQのSWAPGS後はGS_BASEがCPU固有領域を指す。
     // ユーザー側のGSは交換相手のMSRから読む。ここでGSを再ロードしてはならない。
     if (save) {
-        bases.* = .{ readMsr(0xc0000100), readMsr(0xc0000102) };
+        bases.* = .{ readFsBase(), readMsr(0xc0000102) };
     } else {
-        asm volatile ("mov %%ax, %%fs"
-            :
-            : [zero] "{ax}" (@as(u16, 0)),
-            : .{ .memory = true });
-        writeMsr(0xc0000100, bases[0]);
-        writeMsr(0xc0000102, bases[1]);
+        // 移動先CPUの実値を照合する。ユーザーがFS選択子を変更していた場合は
+        // 同じ基底でも選択子を消し、その操作で変わり得る基底を再設定する。
+        const fs = asm volatile ("mov %%fs, %[out]"
+            : [out] "=r" (-> u16),
+        );
+        if (fs != 0) {
+            asm volatile ("mov %%ax, %%fs"
+                :
+                : [zero] "{ax}" (@as(u16, 0)),
+                : .{ .memory = true });
+        }
+        if (fsgsbase) {
+            asm volatile ("wrfsbase %[base]"
+                :
+                : [base] "r" (bases[0]),
+                : .{ .memory = true });
+        } else if (fs != 0 or readFsBase() != bases[0]) {
+            writeMsr(0xc0000100, bases[0]);
+        }
+        if (readMsr(0xc0000102) != bases[1]) writeMsr(0xc0000102, bases[1]);
     }
 }

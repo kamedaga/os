@@ -1,0 +1,28 @@
+# sessiond の通常の Capsule と、Desktop からだけ起動できる PID 1 を区別する。
+[profile.shell]
+desktop = true
+desktop_entry = "north"
+init = "../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 8192
+ready_timeout_ms = 6000
+
+[profile.north]
+gpu = "primary"
+uid = 0
+gid = 0
+init = "../../.artifacts/phase3-root/lpr.elf"
+program = "/sbin/init"
+supervisor_bytes = 16777216
+supervisor_pages = 4096
+# Xfce から Thunar と GVfs を起動すると管理領域だけで約 69 MiB を使う。
+# 親の 128 MiB には North の監督用 16 MiB と shell 一組の 24 MiB も残す。
+workload_bytes = 88080384
+# 2548×1270 の Xfce で Paint と Thunar を併用すると 576 MiB では不足する。
+# 描画とアプリを含む North 全体の上限は 1 GiB（4 KiB ページ）。管理領域は別枠。
+workload_pages = 262144
+ready_timeout_ms = 30000

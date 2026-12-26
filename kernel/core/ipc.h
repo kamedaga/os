@@ -30,10 +30,10 @@ struct endpoint {
     struct endpoint *peer;
     struct sys_node *node; /* 対の両端から同じ回収記録を指す。 */
     struct wait_source source;
-    struct wait_queue receivers, notifications;
+    struct wait_queue receivers, notifications, pollers;
     struct ipc_node *head, *tail, *free;
     uint64_t pending;
-    uint64_t observers; /* FDの取消後も監視の後始末までは格納領域を残す。 */
+    uint64_t observers; /* 監視中の通信を編集区間に限定する。 */
     uint32_t capacity;
     bool closed;
     struct ipc_slot slots[];

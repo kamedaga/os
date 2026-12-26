@@ -34,6 +34,8 @@ int main(void)
         if (services[i].sessions.bytes) capacity += 2;
         for (unsigned j = 0; j < services[i].port_count; ++j) s->clients[j] = PACHA_NO_FD;
         capacity += services[i].port_count;
+        if (services[i].device_fd) ++capacity;
+        if (services[i].virtio_input) capacity += 2;
         if (services[i].storage) {
             struct pacha_fd_info task;
             s->inherit_mount = !pacha_sys_fd_inspect(PH_MOUNT_TASK, &task) && task.type == PACHA_TASK;

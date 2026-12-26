@@ -42,12 +42,12 @@ unsigned vm_index_at(uint64_t va, unsigned level)
 
 /*@ assigns \nothing;
     ensures \result != 0 <==>
-        (4096 <= va && va < USER_END && bytes > 0 && va + bytes <= USER_END &&
+        (va < USER_END && bytes > 0 && va + bytes <= USER_END &&
          va % 4096 == 0 && bytes % 4096 == 0);
 */
 static bool valid_range(uint64_t va, uint64_t bytes)
 {
-    return va >= PAGE_SIZE && va < USER_END && bytes && bytes <= USER_END - va &&
+    return va < USER_END && bytes && bytes <= USER_END - va &&
            va % PAGE_SIZE == 0 && bytes % PAGE_SIZE == 0;
 }
 
@@ -90,6 +90,22 @@ int space_ack(struct address_space *s, uint32_t cpu, uint64_t epoch)
     return x86_ack(&s->cpus[cpu], space_root(s), s->epoch, epoch);
 }
 
+/* 最上位の枝だけが CPU から下位表への入口になる。退避中も論理表と
+ * 索引を残し、同期完了後は編集で増減した枝を含めて復元する。 */
+static void set_user_root(struct address_space *s, bool present)
+{
+    struct vm_table *root = s->root;
+    for (unsigned word = 0; word < 256 / 64; ++word) {
+        uint64_t bits = root->mapped[word];
+        while (bits) {
+            unsigned i = word * 64 + (unsigned)__builtin_ctzll(bits);
+            uint64_t pte = present ? x86_pte(physical(s, vm_at(root, i)->child->hardware), 0, true) : 0;
+            x86_store(&root->hardware[i], pte);
+            bits &= bits - 1;
+        }
+    }
+}
+
 int vm_freeze(struct address_space *s)
 {
     if (!s->frozen) {
@@ -98,9 +114,7 @@ int vm_freeze(struct address_space *s)
             return error;
         /* 下位表はまだ保持する。全CPUの確認前に下位表を返すと古い変換から
          * 再割当済みの物理ページへアクセスできてしまう。 */
-        for (unsigned i = 0; i < 256; ++i)
-            if (vm_at(s->root, i)->value & BRANCH)
-                x86_store(&s->root->hardware[i], 0);
+        set_user_root(s, false);
         s->frozen = true;
     }
     return x86_synced(s->cpus, s->cpu_count, s->epoch) ? OK : AGAIN;
@@ -134,6 +148,17 @@ void vm_publish(struct address_space *s, struct vm_table *table, unsigned i)
         unsigned prot = hardware_access(e->value);
         pte = x86_pte(frame_phys(s->pool->ram, e->page), prot, false);
     }
+    /* 鍵は物理ページではなく個々の葉に属する。COW後も同じ鍵を再公開する。 */
+    if (pte && !(e->value & BRANCH))
+        pte |= ((e->value & KEY_BITS) >> KEY_SHIFT) << 59;
+    if (table == s->root) {
+        /* fault による展開、複製、範囲編集のすべてで公開と索引を揃える。 */
+        uint64_t bit = UINT64_C(1) << (i % 64);
+        if (e->value & BRANCH)
+            table->mapped[i / 64] |= bit;
+        else
+            table->mapped[i / 64] &= ~bit;
+    }
     x86_store(&table->hardware[i], pte);
 }
 
@@ -143,8 +168,7 @@ int space_resume(struct address_space *s)
         return OK;
     if (!x86_synced(s->cpus, s->cpu_count, s->epoch))
         return AGAIN;
-    for (unsigned i = 0; i < 256; ++i)
-        vm_publish(s, s->root, i);
+    set_user_root(s, true);
     s->frozen = false;
     return OK;
 }
@@ -212,15 +236,46 @@ int space_create(struct address_space *s, struct vm_pool *pool, struct factory *
     return OK;
 }
 
-static void map_put(struct address_space *s, struct vm_mapping *m)
+static bool shared_writable(const struct vm_mapping *m)
 {
+    return !m->private && (m->ceiling & VM_WRITE);
+}
+
+static bool map_put(struct address_space *s, struct vm_mapping *m)
+{
+    bool collect = false;
     if (m && !--m->refs) {
-        if (m->memory)
-            memory_put(m->memory);
-        if (m->mmio)
+        if (m->memory) {
+            /* 分割・複製した葉が一つでも残れば再び書き込める。最後の
+             * map_put まで予約時の件数を維持し、失敗時も同じ経路で戻す。 */
+            if (shared_writable(m))
+                --m->memory->write_mappings;
+            --m->memory->mappings;
+            collect = memory_put(m->memory);
+        }
+        if (m->mmio) {
             device_unmap(m->mmio);
+            collect = true;
+        }
+        /* 複製元の Factory はこの写像の課金だけで生きている場合がある。 */
+        if (m->charge.owner != s->owner)
+            collect = true;
         vm_unslot(&s->pool->mappings, m);
     }
+    return collect;
+}
+
+static bool clear_leaf(struct address_space *s, struct vm_entry *e)
+{
+    /* 空間自身の Factory は根の表が保持する。別の Factory から継承した
+     * ページは最後の参照を返すとその Factory まで回収可能になり得る。 */
+    bool foreign = e->page && e->page->refs == 1 && e->page->charge.owner != s->owner;
+    vm_forget_write(e);
+    if (e->page)
+        page_drop(s->pool->ram, e->page);
+    bool collect = map_put(s, e->map);
+    *e = (struct vm_entry){0};
+    return foreign || collect;
 }
 
 void vm_clear_entry(struct address_space *s, struct vm_entry *e)
@@ -229,12 +284,9 @@ void vm_clear_entry(struct address_space *s, struct vm_entry *e)
         for (unsigned i = 0; i < 512; ++i)
             vm_clear_entry(s, vm_at(e->child, i));
         free_table(s, e->child);
-    } else {
-        if (e->page)
-            page_drop(s->pool->ram, e->page);
-        map_put(s, e->map);
-    }
-    *e = (struct vm_entry){0};
+        *e = (struct vm_entry){0};
+    } else
+        clear_leaf(s, e);
 }
 
 int space_destroy(struct address_space *s)
@@ -266,6 +318,10 @@ int vm_split(struct address_space *s, struct vm_entry *e, unsigned level)
     if (error)
         return error;
     if (e->map) {
+        /* fault による展開では rebuild を通らない。公開前に予約も引き継ぐ。 */
+        if (level == 1)
+            for (unsigned i = 0; i < VM_SLOTS / 64; ++i)
+                child->mapped[i] = UINT64_MAX;
         e->map->refs += 511;
         for (unsigned i = 0; i < 512; ++i) {
             struct vm_entry *entry = vm_at(child, i);
@@ -309,6 +365,13 @@ static void rebuild(struct address_space *s, struct vm_table *table, unsigned le
         if (e->value & BRANCH) {
             rebuild(s, e->child, level - 1, va, next < end ? next : end);
             vm_collapse(s, e, level);
+        } else if (!level) {
+            /* バッチ確定後に論理表から作るので、失敗時も同じ経路で一致する。 */
+            uint64_t bit = UINT64_C(1) << (i % 64);
+            if (e->map)
+                table->mapped[i / 64] |= bit;
+            else
+                table->mapped[i / 64] &= ~bit;
         }
         vm_publish(s, table, i);
         va = next;
@@ -317,7 +380,7 @@ static void rebuild(struct address_space *s, struct vm_table *table, unsigned le
 
 void vm_finish_edit(struct address_space *s)
 {
-    /* 複製と共有元の変更では、離れた複数の枝も一度に更新する。 */
+    /* 共有元の変更では、離れた複数の枝も一度に更新する。 */
     rebuild(s, s->root, 3, 0, USER_END);
     s->frozen = false;
 }
@@ -337,16 +400,17 @@ struct vm_entry *vm_lookup(const struct address_space *s, uint64_t va, uint64_t 
 
 int space_query(const struct address_space *s, uint64_t va, struct vm_info *out)
 {
-    if (va < PAGE_SIZE || va >= USER_END)
+    if (va >= USER_END)
         return INVALID;
     uint64_t span;
     struct vm_entry *e = vm_lookup(s, va, &span);
     uint64_t start = va & ~(span - 1);
-    *out = (struct vm_info){ .start = start ? start : PAGE_SIZE, .end = start + span };
+    *out = (struct vm_info){ .start = start, .end = start + span };
     if (e->map) {
         out->id = e->map->id;
         out->offset = vm_offset(e);
         out->protection = e->value & ACCESS_BITS;
+        out->key = (e->value & KEY_BITS) >> KEY_SHIFT;
         out->ceiling = e->map->ceiling;
         out->private = e->map->private;
         out->resident = e->page != NULL || (e->value & MMIO_LEAF);
@@ -355,16 +419,36 @@ int space_query(const struct address_space *s, uint64_t va, struct vm_info *out)
     return OK;
 }
 
+/* 自動配置には写像の同一性は不要。実体化で細分化された範囲も、
+ * 空きと予約の境界までまとめて飛ばす。 */
+static bool mapped_run(const struct address_space *s, uint64_t va, uint64_t *end)
+{
+    struct vm_table *table = s->root;
+    for (unsigned level = 3; level; --level) {
+        struct vm_entry *e = vm_at(table, vm_index_at(va, level));
+        if (!(e->value & BRANCH)) {
+            *end = (va & ~(width(level) - 1)) + width(level);
+            return e->map != NULL;
+        }
+        table = e->child;
+    }
+    unsigned i = vm_index_at(va, 0);
+    uint64_t word = table->mapped[i / 64] >> (i % 64);
+    bool mapped = word & 1;
+    uint64_t change = mapped ? ~word : word;
+    unsigned pages = change ? (unsigned)__builtin_ctzll(change) : 64 - i % 64;
+    *end = va + pages * PAGE_SIZE;
+    return mapped;
+}
+
 static int gap(const struct address_space *s, uint64_t first, uint64_t limit,
                uint64_t bytes, const struct vm_mapping *pending, uint64_t *address)
 {
     /* 候補の末尾を越えるまで均一な空きを連結する。巨大な予約も一項目で飛ばせる。 */
     uint64_t cursor = first;
     while (first < limit && bytes <= USER_END - first) {
-        uint64_t span;
-        struct vm_entry *e = vm_lookup(s, cursor, &span);
-        uint64_t end = (cursor & ~(span - 1)) + span;
-        if (e->map) {
+        uint64_t end;
+        if (mapped_run(s, cursor, &end)) {
             first = cursor = end;
             continue;
         }
@@ -385,12 +469,13 @@ static int gap(const struct address_space *s, uint64_t first, uint64_t limit,
     return NO_MEMORY;
 }
 
-enum edit_kind { INSERT, REPLACE, REMOVE, PROTECT, REGENERATE };
+enum edit_kind { INSERT, REPLACE, REMOVE, PROTECT, REKEY, REGENERATE };
 struct edit {
     enum edit_kind kind;
     uint64_t start, end, offset;
     unsigned prot;
     struct vm_mapping *map;
+    bool *collect;
 };
 
 /* 第1巡で必要な枝と権限を全て確認する。第2巡には失敗し得る処理を残さない。 */
@@ -422,23 +507,27 @@ static int edit_range(struct address_space *s, struct vm_table *table, unsigned 
                 return BUSY;
             if (op->kind == REGENERATE && (!e->map || !e->map->private))
                 return INVALID;
-            if (op->kind == PROTECT && !e->map)
+            if ((op->kind == PROTECT || op->kind == REKEY) && !e->map)
                 return FAULT;
             if (op->kind == PROTECT && (op->prot & ~e->map->ceiling))
                 return DENIED;
             /* DMAは共有元と物理ページを保持しており、CPUの番地を外しても転送できる。
              * user copyとfutexは番地を使用中なので、同時に固定されていれば撤去しない。 */
-            if (op->kind != PROTECT && page_cpu_pinned(e->page))
+            if (op->kind != PROTECT && op->kind != REKEY && page_cpu_pinned(e->page))
                 return BUSY;
         } else if (op->kind == REGENERATE) {
+            vm_forget_write(e);
             if (e->page)
                 page_drop(s->pool->ram, e->page);
             e->page = NULL;
-            e->value &= OFFSET_MASK | ACCESS_BITS;
+            e->value &= OFFSET_MASK | ACCESS_BITS | KEY_BITS;
+        } else if (op->kind == REKEY) {
+            e->value = (e->value & ~(uint64_t)KEY_BITS) | op->prot;
         } else if (op->kind == PROTECT) {
             e->value = (e->value & ~(uint64_t)ACCESS_BITS) | op->prot;
         } else {
-            vm_clear_entry(s, e);
+            if (clear_leaf(s, e) && op->collect)
+                *op->collect = true;
             if (op->map) {
                 ++op->map->refs;
                 e->map = op->map;
@@ -471,11 +560,25 @@ int space_regenerate(struct address_space *s, uint64_t va, uint64_t bytes)
     return edit_one(s, &(struct edit){ .kind = REGENERATE, .start = va, .end = va + bytes });
 }
 
-int space_unmap(struct address_space *s, uint64_t va, uint64_t bytes)
+int vm_unmap(struct address_space *s, uint64_t va, uint64_t bytes, bool *collect)
 {
     if (!valid_range(va, bytes))
         return INVALID;
-    return edit_one(s, &(struct edit){ .kind = REMOVE, .start = va, .end = va + bytes });
+    return edit_one(s, &(struct edit){ .kind = REMOVE, .start = va, .end = va + bytes,
+                                       .collect = collect });
+}
+
+int space_unmap(struct address_space *s, uint64_t va, uint64_t bytes)
+{
+    return vm_unmap(s, va, bytes, NULL);
+}
+
+int space_key(struct address_space *s, uint64_t va, uint64_t bytes, uint64_t key)
+{
+    if (!valid_range(va, bytes) || key > 15)
+        return INVALID;
+    return edit_one(s, &(struct edit){ .kind = REKEY, .start = va, .end = va + bytes,
+                                       .prot = (unsigned)key << KEY_SHIFT });
 }
 
 int space_protect(struct address_space *s, uint64_t va, uint64_t bytes, unsigned prot)
@@ -487,7 +590,7 @@ int space_protect(struct address_space *s, uint64_t va, uint64_t bytes, unsigned
 
 static int validate_source(const struct address_space *s, const struct vm_region *r)
 {
-    if (!valid_range(PAGE_SIZE, r->length) || r->offset % PAGE_SIZE ||
+    if (!valid_range(0, r->length) || r->offset % PAGE_SIZE ||
         !valid_protection(r->protection) || !valid_protection(r->ceiling) ||
         r->placement < VM_FIXED || r->placement > VM_HINT)
         return INVALID;
@@ -521,6 +624,7 @@ static int reserve_map(struct address_space *s, const struct vm_region *r,
         return error;
     uint64_t va = r->address;
     if (r->placement == VM_HINT) {
+        /* 自動配置ではNULL参照を検出できるよう、先頭ページは明示指定に限る。 */
         uint64_t hint = va ? va : PAGE_SIZE;
         if (hint % PAGE_SIZE || hint >= USER_END)
             return INVALID;
@@ -553,8 +657,14 @@ static int reserve_map(struct address_space *s, const struct vm_region *r,
             return error;
         if (r->source->object->type == OBJ_DEVICE)
             m->mmio = (struct device *)r->source->object;
-        else
+        else {
             m->memory = (struct shared_memory *)r->source->object;
+            /* 各写像は object_get 済みなので、件数は参照数の上限を超えない。
+             * 予約の失敗も最後の解除も map_put で同じ参照を返す。 */
+            ++m->memory->mappings;
+            if (shared_writable(m))
+                ++m->memory->write_mappings;
+        }
     }
     return vm_issue_id(s->pool, &m->id);
 }
@@ -566,8 +676,8 @@ static struct edit map_edit(const struct vm_region *r, struct vm_mapping *m)
                           .offset = r->offset, .prot = r->protection, .map = m };
 }
 
-int space_map(struct address_space *s, const struct vm_region *regions, uint32_t count,
-              uint64_t *addresses)
+int vm_map(struct address_space *s, const struct vm_region *regions, uint32_t count,
+           uint64_t *addresses, bool *collect)
 {
     if (!regions || !addresses || !count)
         return INVALID;
@@ -589,6 +699,9 @@ int space_map(struct address_space *s, const struct vm_region *regions, uint32_t
     if (!error)
         for (struct vm_mapping *m = pending; m; m = m->next) {
             struct edit op = map_edit(&regions[--count], m);
+            /* 予約の巻き戻しでは元の FD が参照を保持する。確定時だけ
+             * 置換先の最後の参照が消え得るので、撤去と同じ判定を使う。 */
+            op.collect = collect;
             if (edit_range(s, s->root, 3, &op, op.start, op.end, true))
                 __builtin_trap();
             addresses[count] = m->address;
@@ -605,6 +718,12 @@ int space_map(struct address_space *s, const struct vm_region *regions, uint32_t
     return error;
 }
 
+int space_map(struct address_space *s, const struct vm_region *regions, uint32_t count,
+              uint64_t *addresses)
+{
+    return vm_map(s, regions, count, addresses, NULL);
+}
+
 static int move_chunks(struct address_space *s, uint64_t src, uint64_t dst,
                        uint64_t bytes, bool commit)
 {
@@ -615,17 +734,22 @@ static int move_chunks(struct address_space *s, uint64_t src, uint64_t dst,
             return FAULT;
         struct edit op = { .kind = INSERT, .start = dst, .end = dst + span,
                            .map = from->map, .offset = vm_offset(from),
-                           .prot = from->value & ACCESS_BITS };
+                           .prot = from->value & (ACCESS_BITS | KEY_BITS) };
         int error = edit_range(s, s->root, 3, &op, dst, dst + span, commit);
         if (error)
             return error;
         if (commit && from->page) {
             /* 実ページの参照を移す。移動元を外すときに二重返却しない。 */
-            uint64_t ignored;
-            struct vm_entry *to = vm_lookup(s, dst, &ignored);
+            struct vm_table *table = s->root;
+            for (unsigned level = 3; level; --level)
+                table = vm_at(table, vm_index_at(dst, level))->child;
+            unsigned index = vm_index_at(dst, 0);
+            struct vm_entry *to = vm_at(table, index);
             to->page = from->page;
             to->value = from->value;
+            vm_move_write(from, table, index);
             from->page = NULL;
+            from->value &= ~(uint64_t)WRITABLE;
         }
         src += span;
         dst += span;

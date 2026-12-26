@@ -1,117 +1,14 @@
-cmake_minimum_required(VERSION 3.16)
-if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
-  set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/../cmake/pachaos-native.toolchain.cmake")
-endif()
-project(netd C ASM)
+cmake_minimum_required(VERSION 3.20)
+project(netd NONE)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-set(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-include("${REPO_ROOT}/userland/cmake/pachaos_native.cmake")
-set(NETD_LIBUINET_ARCHIVE "${REPO_ROOT}/.artifacts/libuinet-pachaos/lib/libuinet.a")
-set(NETD_LIBUINET_INCLUDE "${REPO_ROOT}/.artifacts/libuinet-pachaos/include")
-set(NETD_MBEDTLS_ARCHIVE "${REPO_ROOT}/.artifacts/mbedtls-pachaos/lib/libmbedtls-pachaos.a")
-set(NETD_MBEDTLS_INCLUDE "${REPO_ROOT}/.artifacts/mbedtls-pachaos/include")
-
-set(NETD_SOURCES
-  ${REPO_ROOT}/userland/libipc/src/ipc.c
-  ${REPO_ROOT}/userland/libipc/src/status.c
-  ${REPO_ROOT}/userland/libfiled_client/src/module_image.c
-  ${REPO_ROOT}/userland/libpacha/src/syscall.c
-  ${REPO_ROOT}/userland/libpacha/src/log.c
-  ${REPO_ROOT}/userland/libpacha/src/trace.c
-  ${REPO_ROOT}/userland/gpud/launch.c
-  ${REPO_ROOT}/userland/kobox2_owner/boot.c
-  ${REPO_ROOT}/userland/gpud/launch_native.c
-  ${REPO_ROOT}/userland/gpud/arch/x86_64/launch_image.c
-  ${REPO_ROOT}/userland/gpud/bootstrap.c
-  ${REPO_ROOT}/userland/gpud/process.c
-  ${REPO_ROOT}/userland/gpud/process_native.c
-  ${REPO_ROOT}/userland/gpud/lifecycle.c
-  ${REPO_ROOT}/userland/kobox2_adapter/ipc.c
-  ${REPO_ROOT}/userland/kobox2_adapter/bootstrap.c
-  ${REPO_ROOT}/kobox2/src/controller/controller.c
-  ${REPO_ROOT}/kobox2/src/closure.c
-  ${REPO_ROOT}/kobox2/protocol/src/closure_manifest.c
-  ${REPO_ROOT}/kobox2/protocol/src/resource_grant.c
-  ${REPO_ROOT}/kobox2/protocol/src/sha256.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/kobox2_frame_client.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/kobox2_package.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/kobox2_nic.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_files.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_bus.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/wifi_control.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/dhcp.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/libuinet_backend.c
-  ${REPO_ROOT}/userland/gpud/discovery_filed.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/link_namespace.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/link.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/mbedtls_compat.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/metrics.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/netlink_socket.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/network_config.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/packet_io.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/socket_service.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/status_file.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/upper.c
-)
-
+# コンソール起動と単独ビルドで、同じ native libc と新 ABI のソースを使う。
+set(image "${CMAKE_CURRENT_BINARY_DIR}/netd.elf")
 add_custom_command(
-  OUTPUT "${NETD_LIBUINET_ARCHIVE}"
-  COMMAND bash "${REPO_ROOT}/pack/scripts/build_libuinet_pachaos.sh"
-  DEPENDS
-    "${REPO_ROOT}/pack/scripts/build_libuinet_pachaos.sh"
-    "${REPO_ROOT}/pack/scripts/download_libuinet.sh"
-    "${REPO_ROOT}/pack/scripts/apply_libuinet_pachaos_overlay.sh"
-    "${REPO_ROOT}/third_party/libuinet/pachaos_overlay/lib/libuinet/api_include/uinet_pachaos_api.h"
-    "${REPO_ROOT}/third_party/libuinet/pachaos_overlay/lib/libuinet/uinet_if_pachaos.c"
-    "${REPO_ROOT}/third_party/libuinet/pachaos_overlay/lib/libuinet/uinet_if_pachaos.h"
-    "${REPO_ROOT}/third_party/libuinet/pachaos_overlay/lib/libuinet/uinet_pachaos_host.c"
-  WORKING_DIRECTORY "${REPO_ROOT}"
+  OUTPUT "${image}"
+  COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/build_netd.py" "${image}"
+  DEPENDS build_netd.py ../kobox2_owner/build_driver.py ../root/build.py
+  DEPFILE "${image}.d"
   VERBATIM
 )
-
-add_custom_command(
-  OUTPUT "${NETD_MBEDTLS_ARCHIVE}"
-  COMMAND bash "${REPO_ROOT}/pack/scripts/build_mbedtls_pachaos.sh"
-  DEPENDS
-    "${REPO_ROOT}/pack/scripts/build_mbedtls_pachaos.sh"
-    "${REPO_ROOT}/pack/scripts/download_mbedtls.sh"
-  WORKING_DIRECTORY "${REPO_ROOT}"
-  VERBATIM
-)
-
-pachaos_native_executable(netd
-  SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c"
-    ${NETD_SOURCES}
-    "${REPO_ROOT}/userland/libfiled_client/src/client.c"
-    "${REPO_ROOT}/kobox2/protocol/src/filesystem.c"
-  INCLUDE_DIRECTORIES
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${NETD_LIBUINET_INCLUDE}"
-    "${NETD_MBEDTLS_INCLUDE}"
-    "${REPO_ROOT}/userland/gpud"
-    "${REPO_ROOT}/userland/filed/include"
-    "${REPO_ROOT}/userland/libfiled_client/include"
-    "${REPO_ROOT}/userland/libipc/include"
-    "${REPO_ROOT}/userland/libpacha/include"
-    "${REPO_ROOT}/kobox2/include"
-    "${REPO_ROOT}/kobox2/linux-sandbox/kobox"
-    "${REPO_ROOT}/kobox2/protocol/include"
-    "${REPO_ROOT}/kobox2/protocol/generated/include"
-  COMPILE_OPTIONS
-    -D__pachaos__
-    -DNETD_WITH_LIBUINET
-    -Wno-unused-parameter
-    -Wno-unused-variable
-    -Wno-unused-function
-    -Wno-sign-compare
-    -Wno-pointer-sign
-    -Wno-missing-field-initializers
-    -Wno-deprecated-non-prototype
-  LINK_INPUTS
-    "${NETD_LIBUINET_ARCHIVE}"
-    "${NETD_MBEDTLS_ARCHIVE}")
-# The archive include trees are written by the same commands as the archives,
-# so every object waits for them.
-add_custom_target(netd_archives DEPENDS "${NETD_LIBUINET_ARCHIVE}" "${NETD_MBEDTLS_ARCHIVE}")
-add_dependencies(netd netd_archives)
+add_custom_target(netd ALL DEPENDS "${image}")

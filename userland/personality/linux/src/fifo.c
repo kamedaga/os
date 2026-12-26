@@ -33,8 +33,13 @@ static long request(int op, const char *path, int flags, struct stat *st)
     while (*path == '/') ++path;
     while (path[0] == '.' && path[1] == '/') path += 2;
     if (!*path) return -ENOENT;
-    if (strlen(path) >= sizeof req.path) return op == LPRS_FIFO_CREATE ? -ENAMETOOLONG : -ENOENT;
-    strcpy(req.path, path);
+    size_t length = strnlen(path, sizeof req.path);
+    if (length == sizeof req.path) return op == LPRS_FIFO_CREATE ? -ENAMETOOLONG : -ENOENT;
+    /* unix_named と同じ正規化済みの名前で調べる。作成時には省略しない。 */
+    if (op != LPRS_FIFO_CREATE &&
+        (!lpr_possible_length(length + 2) || !lpr_possible_path(path, length)))
+        return -ENOENT;
+    memcpy(req.path, path, length + 1);
     struct pacha_message msg;
     ipc_message(&msg, &req, sizeof req);
     struct ipc_inbox box = IPC_INBOX_INIT;
@@ -73,10 +78,15 @@ long fifo_path(registers *r)
         if (rc != -ENOENT) return rc;
         return request(LPRS_FIFO_CREATE, path, arg, NULL);
     }
-    case SYS_open: case SYS_openat: return request(LPRS_FIFO_OPEN, path, arg, NULL);
+    case SYS_open: case SYS_openat:
+        if (!lpr_named_active()) return -ENOENT;
+        return request(LPRS_FIFO_OPEN, path, arg, NULL);
     case SYS_stat: case SYS_lstat: case SYS_newfstatat:
+        if (!lpr_named_active()) return -ENOENT;
         return request(LPRS_FIFO_STAT, path, 0, (void *)arg);
-    case SYS_unlink: case SYS_unlinkat: return request(LPRS_FIFO_UNLINK, path, 0, NULL);
+    case SYS_unlink: case SYS_unlinkat:
+        if (!lpr_named_active()) return -ENOENT;
+        return request(LPRS_FIFO_UNLINK, path, 0, NULL);
     default: return -ENOENT;
     }
 }

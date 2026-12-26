@@ -401,7 +401,12 @@ static int master(struct device_slot *s, bool enabled)
     return master_error;
 }
 
-static const struct dma_ops dma = {table_bytes, switch_table, master, NULL};
+static const struct dma_ops dma = {
+    .window_bytes = 19 * P,
+    .bytes = table_bytes,
+    .switch_table = switch_table,
+    .master = master,
+};
 
 static int dma_ranges(int fd, unsigned direction, const struct pacha_dma_source *sources,
                       unsigned count, uint64_t iova)
@@ -430,7 +435,7 @@ static int dma_owner(void)
     struct pacha_alloc a = {{-1, 0, R_DMA | R_CONFIG | R_INSPECT}, 7};
     int fd = device(PACHA_DEVICE_CLAIM, 2, &a);
     assert(fd >= 0 && device(PACHA_DEVICE_INSPECT, fd, &(uint64_t){PACHA_DMA_INFO}) == OK);
-    assert(result.resource.bytes == DMA_LIMIT && result.resource.attributes == DMA_BATCH_BYTES);
+    assert(result.resource.bytes == dma.window_bytes && result.resource.attributes == DMA_BATCH_BYTES);
     assert(device(PACHA_DEVICE_ENABLE, fd, &(uint64_t){1}) == INVALID);
     return fd;
 }
@@ -439,7 +444,7 @@ static int dma_pool(int fd)
 {
     struct pacha_alloc a = {{-1, 0, R_DMA | R_CONFIG}, UINT64_MAX};
     assert(device(PACHA_DEVICE_POOL, fd, &a) == INVALID);
-    a.amount = DMA_LIMIT + P;
+    a.amount = dma.window_bytes + P;
     assert(device(PACHA_DEVICE_POOL, fd, &a) == LIMIT);
     a.amount = 8 * P;
     int pool = device(PACHA_DEVICE_POOL, fd, &a);

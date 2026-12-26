@@ -17,7 +17,24 @@ static int check(int status)
 #include "../kobox2_adapter/device_authority.h"
 
 /* バスの権限は起動Taskに留める。候補が複数あるときに列挙順で装置を選ばない。 */
-static int claim_storage(void)
+static int matches_device(int target, const struct pacha_resource *resource)
+{
+    unsigned class = resource->attributes >> 8;
+    switch (target) {
+    case PACHA_BOOT_STORAGE: return class == 0x010802;
+    case PACHA_BOOT_NETWORK: return (class >> 16) == 2;
+    /* Both modern VirtIO input functions share the same PCI ID. Only
+     * claim the two slots assigned by the North QEMU profile. */
+    case PACHA_BOOT_KEYBOARD: case PACHA_BOOT_MOUSE:
+        return resource->start == UINT32_C(0x10521af4) &&
+               resource->id == (target == PACHA_BOOT_KEYBOARD ? 6u : 7u) * 8;
+    case PACHA_BOOT_GPU:
+        return (class >> 8) == 0x0380 && resource->start == UINT32_C(0x10501af4);
+    default: return 0;
+    }
+}
+
+static int claim_device(int target)
 {
     struct pacha_cursor cursor = {PACHA_PCI, 0};
     struct pacha_resource resource;
@@ -25,9 +42,9 @@ static int claim_storage(void)
     uint64_t id = 0;
     do {
         check(call(PACHA_SYS_DEVICE, PACHA_DEVICE_LIST, BUS, IN(cursor), OUT(resource)));
-        if ((resource.attributes >> 8) == 0x010802) {
+        if (matches_device(target, &resource)) {
             if (found) {
-                LOG_TEXT("Ambiguous boot NVMe device\n");
+                LOG_TEXT("Ambiguous boot PCI device\n");
                 stop(PACHA_INVALID);
             }
             id = resource.id;
@@ -36,7 +53,7 @@ static int claim_storage(void)
         cursor.cursor = resource.next;
     } while (cursor.cursor);
     if (!found) {
-        LOG_TEXT("Missing boot NVMe device\n");
+        LOG_TEXT("Missing boot PCI device\n");
         stop(PACHA_INVALID);
     }
     struct pacha_alloc claim = {{NONE, 0, PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER}, id};
@@ -53,7 +70,8 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
     if (status_module != PACHA_BAD_FD) check(status_module);
     int has_module = status_module == 0 && module.type == PACHA_MEMORY;
 #endif
-    /* 入力装置がなくてもFD 0を予約し、書き手のいないパイプでEOFを返す。
+    /* FD 0 は常に予約する。端末入力が未接続の構成では書込み端を閉じて EOF を返す。
+     * 接続中の null は入力が来ないだけで、未接続とは区別する。
      * ログは書込みだけを渡し、親のバス、電源、ログ読取り権を継承させない。 */
     struct pacha_pair_create pipe = {{{NONE, 0, PACHA_R_READ | PACHA_R_WAIT | PACHA_R_TRANSFER}, 1}, PACHA_R_WRITE};
 #ifdef INITIAL_SERIAL_INPUT
@@ -61,7 +79,7 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
 #endif
     _Alignas(8) struct pacha_pair input;
     check(call(PACHA_SYS_IO, PACHA_IO_PIPE, NONE, IN(pipe), OUT(input)));
-#ifndef INITIAL_SERIAL_INPUT
+#if !defined(INITIAL_SERIAL_INPUT) && !defined(INITIAL_NULL_INPUT)
     close_fd(input.second);
 #endif
     uint64_t rights = PACHA_R_MAP;
@@ -103,7 +121,25 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
 #endif
 #ifdef INITIAL_STORAGE
     if (!has_module) stop(PACHA_INVALID);
-    int storage = claim_storage();
+#ifdef INITIAL_NETWORK
+    int nic = claim_device(PACHA_BOOT_NETWORK);
+    files[file_count++] = (struct pacha_initial_fd){nic, PACHA_BOOT_NETWORK,
+        PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER};
+#endif
+#ifdef INITIAL_GPU
+    int gpu = claim_device(PACHA_BOOT_GPU);
+    files[file_count++] = (struct pacha_initial_fd){gpu, PACHA_BOOT_GPU,
+        PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER};
+#endif
+#ifdef INITIAL_INPUT
+    int keyboard = claim_device(PACHA_BOOT_KEYBOARD);
+    int mouse = claim_device(PACHA_BOOT_MOUSE);
+    files[file_count++] = (struct pacha_initial_fd){keyboard, PACHA_BOOT_KEYBOARD,
+        PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER};
+    files[file_count++] = (struct pacha_initial_fd){mouse, PACHA_BOOT_MOUSE,
+        PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER};
+#endif
+    int storage = claim_device(PACHA_BOOT_STORAGE);
     files[file_count++] = (struct pacha_initial_fd){storage, PACHA_BOOT_STORAGE,
                                                     PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER};
 #endif
@@ -119,6 +155,16 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
     close_fd(input.first);
 #ifdef INITIAL_STORAGE
     close_fd(storage);
+#ifdef INITIAL_INPUT
+    close_fd(keyboard);
+    close_fd(mouse);
+#endif
+#ifdef INITIAL_GPU
+    close_fd(gpu);
+#endif
+#ifdef INITIAL_NETWORK
+    close_fd(nic);
+#endif
 #endif
 #ifdef INITIAL_SUPERVISOR
     if (has_module) close_fd(4);
@@ -163,6 +209,11 @@ __attribute__((section(".initial"))) _Noreturn void _start(void)
     check(serial_input(input.second, wait));
 #endif
     check(call(PACHA_SYS_WAIT, PACHA_WAIT_ONCE, NONE, IN(wait), EMPTY));
+#ifdef INITIAL_NULL_INPUT
+    /* QEMU の null は無入力のまま接続が続く。子の終了まで書込み端を
+     * 保持し、EOF による連続起床も UART の定期読取りも発生させない。 */
+    close_fd(input.second);
+#endif
     struct pacha_task_info status;
     check(call(PACHA_SYS_TASK, PACHA_TASK_INSPECT, child, EMPTY, OUT(status)));
     close_fd(child);

@@ -22,6 +22,18 @@ struct fifo_ref {
     bool connected;
 };
 
+void fifo_path_lengths(const struct fifo_table *table, uint64_t lengths[2])
+{
+    for (const struct named_pipe *p = table->names; p; p = p->next)
+        if (*p->name) lprs_record_length(lengths, strlen(p->name) + 2);
+}
+
+void fifo_path_bloom(const struct fifo_table *table, uint64_t bloom[8])
+{
+    for (const struct named_pipe *p = table->names; p; p = p->next)
+        if (*p->name) lprs_bloom_record(bloom, p->name, (unsigned)strlen(p->name));
+}
+
 static void prune(struct fifo_table *table, struct named_pipe *pipe)
 {
     if (pipe->readers || pipe->writers) {
@@ -78,16 +90,19 @@ static void remove_ref(struct fifo_table *table, struct fifo_ref **link)
     free(r);
 }
 
-void fifo_exit(struct fifo_table *table, int pid)
+bool fifo_exit(struct fifo_table *table, int pid)
 {
+    bool removed = false;
     struct fifo_ref **link = &table->refs;
     while (*link) {
         if ((*link)->pid == pid) {
             remove_ref(table, link);
+            removed = true;
         } else {
             link = &(*link)->next;
         }
     }
+    return removed;
 }
 
 int fifo_inherit(struct fifo_table *table, int parent, int child)

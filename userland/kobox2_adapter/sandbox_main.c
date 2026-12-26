@@ -9,12 +9,11 @@
 #include "block_policy.h"
 #include "boot.h"
 #include "usb_input_service.h"
-#include "net_frame_service.h"
+#include "net_socket_service.h"
 #include "block_service.h"
 #include "usb_storage_service.h"
 #include "firmware_bundle.h"
 #include "entropy.h"
-#include "wifi_host.h"
 #include "fs_queue.h"
 #include "audio_service.h"
 #include <kobox2/module_progress.h>
@@ -99,7 +98,7 @@ static struct ph_usb_input_service usb_input;
 static struct ph_audio_service audio_service;
 #endif
 #if PH_SANDBOX_NET
-static struct ph_net_frame_service net_frames;
+static struct ph_net_socket_service net_sockets;
 #endif
 #if PH_SANDBOX_BLOCK && !PH_SANDBOX_PCI_INPUT
 static struct ph_block_service block_io;
@@ -240,9 +239,6 @@ static int exchange_intel_opregion(void *image, int publish)
 
 static void prepare_device(const struct kobox_linux_boot_layout *layout, void *context) {
     (void)context;
-#if PH_SANDBOX_WIFI
-    ph_wifi_host_prepare();
-#endif
 #if PH_SANDBOX_FS
     /* Every native grant has its own DMA/IRQ port and synthetic PCI domain.
      * The domain is transport topology, never a guessed hardware identity. */
@@ -260,6 +256,10 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
 #else
     const struct ph_device_config config = {.device_fd = device_grant.fd,
                                             .generation = device_grant.generation,
+#if PH_SANDBOX_GPU
+                                            /* GEMの裏付けに使えるRAMに合わせてIOVAを要求する。 */
+                                            .dma_window_bytes = layout->task.memory.ram_size,
+#endif
 #if PH_SANDBOX_TOUCHPAD
                                             .allow_intx = true,
 #endif
@@ -272,6 +272,9 @@ static void prepare_device(const struct kobox_linux_boot_layout *layout, void *c
                                             .memory = layout->task.memory,
                                             .irq_cookie_sequence = &irq_cookie_sequence};
     PH_OK(ph_device_init(&device, &config));
+#if PH_SANDBOX_GPU
+    ph_number("GPU DMA window MiB", device.dma.config.window_bytes >> 20);
+#endif
 #if PH_SANDBOX_I915
     void (*set_opregion)(int (*)(void *, int)) =
         ph_image_lookup(&ph_core, "kobox_linux_i915_set_opregion");
@@ -386,6 +389,7 @@ static void run_service(void *context) {
     owner.channel_id = config->fs_owner_channel_id;
     PH_OK(ph_fs_queue_init(&fs_queue, &ph_core, &data, &owner,
         &kb2_vq_x86_64_atomics, &service));
+    fs_queue.lifecycle = &lifecycle;
     PH_OK(ph_lifecycle_start_service(&lifecycle, &bootstrap_ipc, &service));
 #elif PH_SANDBOX_PCI_INPUT
     struct ph_lifecycle_service service;
@@ -409,13 +413,9 @@ static void run_service(void *context) {
     PH_OK(ph_lifecycle_start_service(&lifecycle, &bootstrap_ipc, &service));
 #elif PH_SANDBOX_NET
     struct ph_lifecycle_service service;
-    PH_OK(ph_net_frame_service_init(&net_frames, &ph_core,
+    PH_OK(ph_net_socket_service_init(&net_sockets, &ph_core,
         bootstrap_ipc.generation, &service));
-#if PH_SANDBOX_WIFI
-    PH_OK(ph_lifecycle_start_monitored_service(&lifecycle, &bootstrap_ipc, &service));
-#else
     PH_OK(ph_lifecycle_start_service(&lifecycle, &bootstrap_ipc, &service));
-#endif
 #elif PH_SANDBOX_PCI_GPU
     struct ph_lifecycle_service service;
     PH_OK(ph_gpu_sessions_init(
@@ -487,7 +487,6 @@ static void run_service(void *context) {
 #if PH_SANDBOX_WIFI
     launch.firmware = firmware_files;
     launch.firmware_count = firmware_count;
-    launch.wireless = ph_wifi_host_config();
 #endif
 #elif PH_SANDBOX_PCI_GPU
     launch.device = &device_launch;
@@ -507,7 +506,7 @@ static void run_service(void *context) {
 #if PH_SANDBOX_NET
     /* Failed Linux cleanup must not close/reuse a callback's native FD. In
      * that terminal case process teardown reclaims it with the whole port. */
-    if (!report.cleanup_result) PH_OK(ph_net_frame_service_finish(&net_frames));
+    if (!report.cleanup_result) PH_OK(ph_net_socket_service_finish(&net_sockets));
 #endif
 #if PH_SANDBOX_NET || PH_SANDBOX_PCI_GPU || PH_SANDBOX_BLOCK || PH_SANDBOX_FS || PH_SANDBOX_AUDIO || PH_SANDBOX_POWER
     if (result) {
@@ -535,11 +534,6 @@ static void run_service(void *context) {
     ph_number("package modules unloaded", report.unloaded);
     ph_number("package module result", report.result);
     ph_number("package module cleanup", report.cleanup_result);
-#if PH_SANDBOX_WIFI
-    /* Failed Linux cleanup retains its binding and executable. Native owner
-     * failure/reaping then retires PCI/DMA authority; never free it early. */
-    if (!report.cleanup_result) ph_wifi_host_finish();
-#endif
     PH_OK(result);
     PH_CHECK(report.loaded == modules.count && report.unloaded == modules.count && !report.result &&
              !report.cleanup_result && lifecycle.token);
@@ -634,6 +628,9 @@ void ph_main(void) {
     const struct ph_sandbox_config *config = (void *)PH_SANDBOX_CONFIG_ADDRESS;
     /* Reject a different launch extent before reading storage or device policy. */
     PH_CHECK(config->size == (PH_SANDBOX_POWER ? sizeof(struct ph_power_sandbox_config) : sizeof(*config)));
+#if PH_SANDBOX_NET && !PH_SANDBOX_WIFI
+    ph_core.ram_size = 128ul << 20;
+#endif
 #if PH_SANDBOX_WIFI
     PH_CHECK(config->ram_bytes >= (384ul << 20) && config->ram_bytes <= (2ul << 30));
     ph_core.ram_size = config->ram_bytes;
@@ -660,10 +657,12 @@ void ph_main(void) {
         config->fs_channel_id != config->fs_owner_channel_id &&
         config->fs_root_kind <= PH_FS_ROOT_TMPFS && config->ram_bytes && config->ram_bytes <= SIZE_MAX);
     ph_core.ram_size = (size_t)config->ram_bytes;
+    ph_core.disk_root = config->fs_root_kind == PH_FS_ROOT_DISK;
     fs_mount_config = (struct kobox_linux_fs_mount_config){
         .size = sizeof(fs_mount_config), .generation = config->identity.generation,
-        .root_kind = config->fs_root_kind};
+        .root_kind = config->fs_root_kind, .userspace_esp = config->userspace_esp};
     memcpy(fs_mount_config.root_partuuid, config->root_partuuid, sizeof(config->root_partuuid));
+    memcpy(fs_mount_config.esp_partuuid, config->esp_partuuid, sizeof(config->esp_partuuid));
     memcpy(fs_mount_config.root_uuid, config->root_uuid, sizeof(config->root_uuid));
     memcpy(fs_mount_config.root_fstype, config->root_fstype, sizeof(config->root_fstype));
 #endif
@@ -685,7 +684,7 @@ void ph_main(void) {
               config->artifact_count == (PH_SANDBOX_DEVICE ? 13u : 2u)) &&
              config->resource_count == (PH_SANDBOX_FS ? config->storage_device_count :
                 PH_SANDBOX_TOUCHPAD ? 2u : (PH_SANDBOX_DEVICE || PH_SANDBOX_PS2 || PH_SANDBOX_POWER) ? 1u : 0u));
-#if PH_SANDBOX_PCI_GPU || PH_SANDBOX_WIFI || PH_SANDBOX_PCI_INPUT || PH_SANDBOX_POWER
+#if PH_SANDBOX_PCI_GPU || PH_SANDBOX_PCI_INPUT || PH_SANDBOX_POWER
     PH_CHECK(config->log_endpoint_fd == 0 ||
              config->log_endpoint_fd == PH_SANDBOX_LOG_FD);
     ph_boot_set_log_fd((pacha_fd_t)config->log_endpoint_fd);

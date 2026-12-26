@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include "seccomp.h"
 #include "virtual.h"
 #include "../../../filed/include/filed/credential_memory.h"
 #include <pacha/channel.h>
@@ -73,6 +74,15 @@ void append_regions(struct virtual_file *v, uintptr_t start, uintptr_t end, cons
         }
         uint64_t stop = region.end < end ? region.end : end;
         if (stop <= start) break;
+        /* 同じ写像内でのページ単位の分割を Linux の別々の VMA にしない。 */
+        while (stop < end) {
+            struct pacha_region next;
+            if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){stop}, &next) ||
+                next.start != stop || next.end <= stop || next.protection != region.protection ||
+                next.private_copy != region.private_copy ||
+                next.offset != region.offset + stop - region.start) break;
+            stop = next.end < end ? next.end : end;
+        }
         int prot = region.protection;
         append_text(v, "%08lx-%08lx %c%c%c%c %08lx 00:00 0 %s\n", start, stop,
                     prot & 1 ? 'r' : '-', prot & 2 ? 'w' : '-', prot & 4 ? 'x' : '-',
@@ -87,20 +97,33 @@ static void status(struct virtual_file *v, const struct lprs_proc *p, int tid)
     append_text(v, "Name:\t%s\nState:\t%c (%s)\nTgid:\t%d\nPid:\t%d\nPPid:\t%d\n",
                 p->name, p->state, state, p->pid, tid, p->parent);
     const struct file_credentials *ids;
-    if (read_credentials(p->pid, tid, &ids)) {
+    struct lprs_identity info;
+    if (read_credentials(p->pid, tid, &ids, &info)) {
         v->error = -ENOENT;
+        return;
+    }
+    int maps = current_user_maps();
+    if (maps < 0) {
+        credential_unmap(ids, ids->count);
+        v->error = maps;
         return;
     }
     struct file_ids u = ids->user, g = ids->group;
     append_text(v, "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nGroups:\t",
-                u.real, u.effective, u.saved, u.fs, g.real, g.effective, g.saved, g.fs);
+                mapped_id(maps, USER_MAP_UID, u.real), mapped_id(maps, USER_MAP_UID, u.effective),
+                mapped_id(maps, USER_MAP_UID, u.saved), mapped_id(maps, USER_MAP_UID, u.fs),
+                mapped_id(maps, USER_MAP_GID, g.real), mapped_id(maps, USER_MAP_GID, g.effective),
+                mapped_id(maps, USER_MAP_GID, g.saved), mapped_id(maps, USER_MAP_GID, g.fs));
     for (unsigned i = 0; i < ids->count; ++i)
-        append_text(v, "%u ", ids->groups[i]);
+        append_text(v, "%u ", mapped_id(maps, USER_MAP_GID, ids->groups[i]));
     append_text(v, "\nThreads:\t%d\n", p->threads);
-    const struct linux_caps *c = &ids->caps;
+    const struct linux_caps *c = info.private_users ? &info.local_caps : &ids->caps;
     append_text(v, "CapInh:\t%016lx\nCapPrm:\t%016lx\nCapEff:\t%016lx\n"
                 "CapBnd:\t%016lx\nCapAmb:\t%016lx\nNoNewPrivs:\t%u\n",
                 c->inheritable, c->permitted, c->effective, c->bounding, c->ambient, c->no_new_privs);
+    unsigned mode, count;
+    if (p->pid == process_id() && seccomp_status(tid, &mode, &count))
+        append_text(v, "Seccomp:\t%u\nSeccomp_filters:\t%u\n", mode, count);
     credential_unmap(ids, ids->count);
 }
 
@@ -158,7 +181,7 @@ static int attributes(struct virtual_file *v, int pid, int tid, const char *rest
     }
 
     const struct file_credentials *ids;
-    int error = read_credentials(pid, tid, &ids);
+    int error = read_credentials(pid, tid, &ids, NULL);
     if (error) {
         return error;
     }
@@ -179,6 +202,36 @@ static int attributes(struct virtual_file *v, int pid, int tid, const char *rest
     }
     credential_unmap(ids, ids->count);
     return v->error;
+}
+
+static int proc_info(int pid, int tid, struct lprs_proc *p)
+{
+    struct lprs_request req = {LPRS_PROC_INFO, pid, tid};
+    if (exchange(&req, sizeof req, p, sizeof *p)) return -EIO;
+    return p->pid < 0 ? p->pid : 0;
+}
+
+int thread_name(char *name, bool set)
+{
+    if (!name) return -EFAULT;
+    if (set) {
+        struct lprs_path msg = {.request.op = LPRS_SET_COMM};
+        /* 短い文字列の終端直後が未マップでも読み越さない。 */
+        bool readable = guest_accessible(name, LPRS_COMM_BYTES - 1, PACHA_VM_READ);
+        for (unsigned i = 0; i < LPRS_COMM_BYTES - 1; ++i) {
+            if (!readable && !guest_accessible(name + i, 1, PACHA_VM_READ)) return -EFAULT;
+            msg.path[i] = name[i];
+            if (!msg.path[i]) break;
+        }
+        struct lprs_response reply;
+        if (exchange(&msg, sizeof msg, &reply, sizeof reply)) return -EIO;
+        return reply.result;
+    }
+    if (!guest_accessible(name, LPRS_COMM_BYTES, PACHA_VM_WRITE)) return -EFAULT;
+    struct lprs_proc p;
+    int rc = proc_info(process_id(), thread_id(), &p);
+    if (!rc) memcpy(name, p.name, sizeof p.name);
+    return rc;
 }
 
 static int task_directory(struct virtual_file *v, const struct lprs_proc *p, const char *rest)
@@ -209,10 +262,55 @@ static int task_directory(struct virtual_file *v, const struct lprs_proc *p, con
         add_entry(v, "comm", DT_REG);
     } else if (!strncmp(rest, "/attr", 5)) {
         return attributes(v, p->pid, tid, rest + 5);
-    } else if (!strcmp(rest, "/status")) status(v, p, tid);
-    else if (!strcmp(rest, "/comm")) append_text(v, "%s\n", p->name);
-    else return -ENOENT;
+    } else if (!strcmp(rest, "/status") || !strcmp(rest, "/comm")) {
+        struct lprs_proc task;
+        int rc = proc_info(p->pid, tid, &task);
+        if (rc) return rc;
+        if (!strcmp(rest, "/status")) status(v, &task, tid);
+        else append_text(v, "%s\n", task.name);
+    } else return -ENOENT;
     return v->error;
+}
+
+static int user_map_file(struct virtual_file *v, int pid, int kind)
+{
+    int maps = job_call(LPRS_USER_MAP, pid, 0);
+    if (maps < 0) return maps;
+    v->map_kind = kind;
+    v->map_pid = pid;
+    v->st.st_mode = S_IFREG | 0644;
+    if (kind == USER_MAP_DENY_GROUPS)
+        append_text(v, "%s\n", maps & USER_MAP_DENY_GROUPS ? "deny" : "allow");
+    else if (!(maps & USER_MAP_PRIVATE))
+        append_text(v, "%10u %10u %10u\n", 0u, 0u, UINT32_MAX);
+    else if (maps & kind)
+        append_text(v, "%10u %10u %10u\n", 0u, 0u, 1u);
+    return v->error;
+}
+
+long write_user_map(const struct virtual_file *v, const void *buf, size_t bytes)
+{
+    /* 受理するのは単一の root 写像か、setgroups の不可逆な禁止のみ。 */
+    if (!bytes || bytes > 64) return -EINVAL;
+    char line[65];
+    memcpy(line, buf, bytes);
+    size_t n = bytes;
+    if (line[n - 1] == '\n') --n;
+    if (memchr(line, 0, n)) return -EINVAL;
+    line[n] = 0;
+    if (v->map_kind == USER_MAP_DENY_GROUPS) {
+        if (strcmp(line, "deny")) return -EPERM;
+    } else {
+        const char *p = line;
+        for (int i = 0; i < 3; ++i) {
+            if (i && *p != ' ' && *p != '\t') return -EINVAL;
+            p += strspn(p, " \t");
+            if (*p++ != (i == 2 ? '1' : '0')) return -EPERM;
+        }
+        if (p[strspn(p, " \t")]) return -EINVAL;
+    }
+    int rc = job_call(LPRS_USER_MAP, v->map_pid, v->map_kind);
+    return rc ? rc : (long)bytes;
 }
 
 int proc_lookup(struct virtual_file *v, int follow)
@@ -246,16 +344,16 @@ int proc_lookup(struct virtual_file *v, int follow)
         }
     }
     if (pid < 1) return -ENOENT;
-    struct lprs_request req = {LPRS_PROC_INFO, pid, 0};
     struct lprs_proc p;
-    if (exchange(&req, sizeof req, &p, sizeof p)) return -EIO;
-    if (p.pid < 0) return p.pid;
+    int info_error = proc_info(pid, 0, &p);
+    if (info_error) return info_error;
     v->st.st_uid = p.uid;
     v->st.st_gid = p.gid;
     v->st.st_mode = S_IFREG | 0444;
     if (!slash) {
         v->st.st_mode = S_IFDIR | 0555;
-        const char *files[] = {"stat", "status", "comm", "cmdline", "mounts", NULL};
+        const char *files[] = {"stat", "status", "comm", "cmdline", "mounts", "mountinfo", "cgroup",
+                               "oom_score_adj", "uid_map", "gid_map", "setgroups", NULL};
         for (int i = 0; files[i]; ++i) add_entry(v, files[i], DT_REG);
         add_entry(v, "attr", DT_DIR);
         add_entry(v, "task", DT_DIR);
@@ -273,6 +371,15 @@ int proc_lookup(struct virtual_file *v, int follow)
         return attributes(v, pid, tid, name + 4);
     }
     if (!strncmp(name, "task", 4)) return task_directory(v, &p, name + 4);
+    if (!strcmp(name, "uid_map")) return user_map_file(v, pid, USER_MAP_UID);
+    if (!strcmp(name, "gid_map")) return user_map_file(v, pid, USER_MAP_GID);
+    if (!strcmp(name, "setgroups")) return user_map_file(v, pid, USER_MAP_DENY_GROUPS);
+    if (!strcmp(name, "oom_score_adj")) {
+        v->st.st_mode = S_IFREG | 0644;
+        v->oom_pid = pid;
+        return 0;
+    }
+    if (!strcmp(name, "cgroup")) return cgroup_membership(v, pid);
     if (!strcmp(name, "status")) status(v, &p, pid);
     else if (!strcmp(name, "comm")) append_text(v, "%s\n", p.name);
     else if (!strcmp(name, "stat")) {
@@ -282,7 +389,9 @@ int proc_lookup(struct virtual_file *v, int follow)
                     p.user_ns / 10000000, p.kernel_ns / 10000000, p.threads);
         for (int i = 21; i <= 52; ++i) append_text(v, " 0");
         append_text(v, "\n");
-    } else if (!strcmp(name, "mounts")) {
+    } else if (!strcmp(name, "mounts") || !strcmp(name, "mountinfo")) {
+        v->mounts = true;
+        v->mountinfo = !strcmp(name, "mountinfo");
         append_mounts(v);
     } else if (!strncmp(name, "fd", 2) && pid == process_id()) {
         return descriptors(v, name + 2, follow);
@@ -301,7 +410,6 @@ int proc_lookup(struct virtual_file *v, int follow)
             append_bytes(v, text, path - 1);
         } else if (!strcmp(name, "maps")) {
             append_image(v, text);
-            append_areas(v);
         } else if (p.state != 'Z') append_bytes(v, text + path, bytes - path);
     } else return -ENOENT;
     return v->error;

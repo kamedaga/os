@@ -2,24 +2,36 @@
 #include "internal.h"
 
 /*@ assigns \nothing;
-    ensures \result != 0 <==> PAGE_SIZE <= value < USER_END;
+    ensures \result != 0 <==> 0 <= value < USER_END;
 */
 static bool user_address(uint64_t value)
 {
-    return value >= PAGE_SIZE && value < USER_END;
+    return value < USER_END;
+}
+
+/* FSGSBASEで設定した上位の正準値も割込みをまたいで保持する。
+ * 基底はカーネルから参照しない。非正準値は復元命令で#GPになる。 */
+/*@ assigns \nothing;
+    ensures \result != 0 <==> (base < USER_END || base >= UINT64_MAX - USER_END + 1);
+*/
+static bool canonical_base(uint64_t base)
+{
+    return base < USER_END || base >= UINT64_MAX - USER_END + 1;
 }
 
 /*@ requires \valid_read(r);
     assigns \nothing;
-    ensures \result != 0 ==> PAGE_SIZE <= r->rip < USER_END && PAGE_SIZE <= r->rsp < USER_END;
-    ensures \result != 0 ==> r->fs < USER_END && r->gs < USER_END;
+    ensures \result != 0 ==> 0 <= r->rip < USER_END && 0 <= r->rsp < USER_END;
+    ensures \result != 0 ==> (r->fs < USER_END || r->fs >= UINT64_MAX - USER_END + 1);
+    ensures \result != 0 ==> (r->gs < USER_END || r->gs >= UINT64_MAX - USER_END + 1);
     ensures \result != 0 ==> (r->rflags & 0x3202) == 0x202;
 */
 bool valid_context(const struct pacha_context *r)
 {
     /* IOPL、NT、VMなどを復帰先から指定させない。割込み許可は常に維持する。 */
-    return user_address(r->rip) && user_address(r->rsp) && r->fs < USER_END &&
-           r->gs < USER_END && (r->rflags & 0x202) == 0x202 && !(r->rflags & ~UINT64_C(0x240fd7));
+    return user_address(r->rip) && user_address(r->rsp) &&
+           canonical_base(r->fs) && canonical_base(r->gs) &&
+           (r->rflags & 0x202) == 0x202 && !(r->rflags & ~UINT64_C(0x240fd7));
 }
 
 static int initial_files(struct sys_context *c, struct task *t)
@@ -361,9 +373,18 @@ int64_t sys_execution(struct sys_context *c)
             n->context = c->in.context_io.context;
         c->out.context = n->context;
         return OK;
+    case PACHA_THREAD_SIGNAL_DEFER:
+        if (c->in.value.value & ~(uint64_t)(PACHA_DEFER_IPC | PACHA_DEFER_WAIT))
+            return INVALID;
+        return sys_machine(c);
     case PACHA_THREAD_SIGNAL_STATE:
         if ((c->in.signal_state.handler && !user_address(c->in.signal_state.handler)) ||
             (c->in.signal_state.restore && !user_address(c->in.signal_state.restore)))
+            return INVALID;
+        return sys_machine(c);
+    case PACHA_THREAD_ENTER:
+        if (!c->in.domain.handler || !user_address(c->in.domain.handler) ||
+            !valid_context(&c->in.domain.context))
             return INVALID;
         return sys_machine(c);
     case PACHA_THREAD_TLS:

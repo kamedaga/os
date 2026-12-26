@@ -10,7 +10,6 @@ struct sys_runtime;
 
 /* 最初の2MiBを空け、未設定のアドレス0への転送を常に拒否する。 */
 #define DMA_BASE UINT64_C(0x200000)
-#define DMA_LIMIT (64 * UINT64_C(1024) * 1024)
 #define DMA_BATCH_BYTES UINT64_C(0x200000)
 #define DMA_MAX_ALIGNMENT UINT64_C(0x200000)
 _Static_assert(DMA_BASE % DMA_MAX_ALIGNMENT == 0, "DMA base must support all IOVA alignments");
@@ -38,6 +37,8 @@ struct dma_mapping {
  * 無効化が完了した操作番号を返す。未完了なら待たずにAGAINを返す。
  * masterは変換の確定後にだけ呼び、MSIとDMAの送信許可を合成する。 */
 struct dma_ops {
+    /* 変換表がDMA_BASEから表せる長さ。実際の表はpool作成時の要求量で課金する。 */
+    uint64_t window_bytes;
     size_t (*bytes)(const struct device_slot *, uint64_t limit);
     int (*switch_table)(struct device_slot *, const struct dma_domain *, uint64_t op, uint64_t *done);
     int (*master)(struct device_slot *, bool active);

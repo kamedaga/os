@@ -55,8 +55,11 @@ void iommu_post(struct iommu *unit, const struct descriptor *commands, unsigned 
 enum { ENTRIES = PAGE_SIZE / sizeof(uint64_t), LEAF_BYTES = ENTRIES * PAGE_SIZE };
 _Static_assert(PACHA_TO_DEVICE == 1 && PACHA_FROM_DEVICE == 2 && PACHA_BIDIRECTIONAL == 3,
                "DMA directions must match IOMMU read and write permissions");
-_Static_assert(DMA_BASE % LEAF_BYTES == 0 && DMA_BASE + DMA_LIMIT <= ENTRIES * LEAF_BYTES,
-               "DMA window must fit the first IOMMU page directory");
+/* build() は最初のディレクトリだけに葉を接続する。先頭の予約分を除いた
+ * 範囲だけを公開し、装置の用途別のpoolサイズはドライバに委ねる。 */
+#define DIRECTORY_BYTES ((uint64_t)ENTRIES * LEAF_BYTES)
+_Static_assert(DMA_BASE % LEAF_BYTES == 0 && DMA_BASE < DIRECTORY_BYTES,
+               "DMA base must start at a leaf in the first directory");
 
 static struct iommu *controller(const struct device_slot *s)
 {
@@ -143,8 +146,11 @@ static bool queue_empty(const struct iommu *unit)
 static int completion(struct iommu *unit)
 {
     struct in_flight *flight = &unit->flight;
+    /* 初回は起動コードから引き継いだキューを検査する。以後はこの
+     * 編集区間だけが Tail を進め、完了語と Head・Tail の一致を
+     * 確認したときだけ owner を外す。次の発行前に同じ MMIO を読み直さない。 */
     if (!flight->owner)
-        return queue_empty(unit) ? OK : IO;
+        return flight->operation || queue_empty(unit) ? OK : IO;
     uint32_t *word = (uint32_t *)(unit->direct + unit->completion);
     iommu_clean(word, sizeof *word);
     if (*(volatile uint32_t *)word != flight->token || !queue_empty(unit))
@@ -176,6 +182,14 @@ static int switch_table(struct device_slot *s, const struct dma_domain *domain,
         p->stop_deadline = 0;
     } else if (!unit->ready(unit) || config_read(p, 0, 4) != s->info.start) {
         return hold(p, operation, "Live DMA identity or IOMMU mismatch");
+    }
+    /* 撤去が完了するまで IOVA は再利用しない。非存在をキャッシュせず
+     * 書込みバッファの排出も不要なら、追加は葉の書戻しだけで完了する。
+     * 他の無効化が進行中なら通常経路で発行元と完了番号を照合する。 */
+    if (live && !domain->removing && unit->add_without_invalidation && !flight->owner) {
+        update_leaves(s, domain);
+        *done = operation;
+        return OK;
     }
     int error = completion(unit);
     if (!error && p->completed != operation) {
@@ -220,7 +234,13 @@ static void retry(void)
     kick(&boot_runtime()->scheduler->cpus[0]);
 }
 
-static const struct dma_ops ops = {table_bytes, switch_table, master, retry};
+static const struct dma_ops ops = {
+    .window_bytes = DIRECTORY_BYTES - DMA_BASE,
+    .bytes = table_bytes,
+    .switch_table = switch_table,
+    .master = master,
+    .retry = retry,
+};
 
 void iommu_install(struct iommu *unit, unsigned index, unsigned domains)
 {

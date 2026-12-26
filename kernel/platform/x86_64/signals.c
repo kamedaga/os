@@ -5,15 +5,32 @@ static struct signal_context *signals(struct thread *th)
     return &((struct execution *)node_of(th)->execution)->signals;
 }
 
-static bool accepts(const struct signal_context *s, uint64_t number)
+/* 送信時と登録直後の配送判定を揃える。保留対象の待機では配送を
+ * 再試行せず、通常の完了処理がpendingを解いてから信号を取り出す。 */
+static bool delivery_enabled(const struct sys_node *n)
 {
-    return number && s->settings.handler && !s->frame &&
-           !(s->settings.mask & (UINT64_C(1) << (number - 1)));
+    const struct execution *state = (const struct execution *)n->execution;
+    const struct signal_context *s = &state->signals;
+    if (!s->settings.handler || s->frame)
+        return false;
+    if (!state->call.pending)
+        return true;
+    switch (state->call.regs.rax) {
+    case PACHA_SYS_IPC: return !(s->defer & PACHA_DEFER_IPC);
+    case PACHA_SYS_WAIT: return !(s->defer & PACHA_DEFER_WAIT);
+    default: return true;
+    }
+}
+
+static bool accepts(struct thread *th, uint64_t number)
+{
+    return !th->exiting && number && delivery_enabled(node_of(th)) &&
+           !(signals(th)->settings.mask & (UINT64_C(1) << (number - 1)));
 }
 
 static bool interrupt_wait(struct thread *th, uint64_t number)
 {
-    if (th->exiting || !accepts(signals(th), number))
+    if (!accepts(th, number))
         return false;
     if (th->state == RUNNING)
         kick(th->cpu);
@@ -44,6 +61,7 @@ static int64_t configure(struct sys_context *c)
     /* 特権フラグの検査後に一度だけ消費する。XRSTORの入力をユーザーの
      * フレームに置くと未対応ビットでカーネル内に例外を起こせる。 */
     page_copy(state->xstate, s->saved, sizeof s->saved);
+    state->domain = s->interrupted;
     current()->context = frame.context;
     s->frame = 0;
     return SYS_RESTORED;
@@ -68,7 +86,7 @@ int64_t signal_call(struct sys_context *c)
         struct thread *paused = NULL;
         for (struct thread *p = t->threads; p; p = p->next_member) {
             if (thread_paused(p)) {
-                if (!p->exiting && accepts(signals(p), a.number) && node_of(p)->execution->pending)
+                if (accepts(p, a.number) && node_of(p)->execution->pending)
                     paused = p;
             } else if (interrupt_wait(p, a.number)) {
                 return OK;
@@ -92,9 +110,9 @@ int64_t signal_call(struct sys_context *c)
  * Task宛ての保留ビットを落とすのは編集権を持つ配送側だけ。 */
 static struct signal_queue *next_signal(struct sys_node *n, uint64_t *number)
 {
-    struct signal_context *s = signals(&n->thread);
-    if (!s->settings.handler || s->frame)
+    if (!delivery_enabled(n))
         return NULL;
+    struct signal_context *s = signals(&n->thread);
     struct signal_queue *q = &s->pending;
     uint64_t ready = signal_visible(q, s->settings.mask);
     if (!ready) {
@@ -120,8 +138,10 @@ static bool install(struct sys_node *n, struct pacha_signal_frame *frame)
     if (!s->settings.handler || s->frame || generation_next(&s->generation))
         return false;
     /* 通常スタックのred zoneとハンドラの戻り番地を上書きしない。 */
+    if (!s->settings.restore && n->context.rsp < 128)
+        return false;
     uint64_t top = s->settings.restore ? s->settings.restore : n->context.rsp - 128;
-    if (top < PAGE_SIZE + sizeof *frame + 24)
+    if (top < sizeof *frame + 24)
         return false;
     uint64_t address = (top - sizeof *frame) & ~UINT64_C(15);
     struct address_space *space = n->thread.task->space;
@@ -137,6 +157,10 @@ static bool install(struct sys_node *n, struct pacha_signal_frame *frame)
     user_write(&span, frame, sizeof *frame);
     user_unpin(&span);
     page_copy(s->saved, state->xstate, sizeof s->saved);
+    /* 退避した実行モードはユーザーが書ける信号フレームから復元しない。 */
+    s->interrupted = state->domain;
+    state->domain = (struct domain){.pkru = state->domain.handler ?
+                                    state->domain.caller_pkru : state->domain.pkru};
     s->frame = address;
     n->context.rip = s->settings.handler;
     n->context.rsp = address - 8;

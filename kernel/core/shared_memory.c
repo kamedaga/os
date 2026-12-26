@@ -28,10 +28,13 @@ int vm_pool_init(struct vm_pool *pool, struct buddy *ram)
     if (slab_init(&pool->tables, ram, sizeof(struct vm_table)) ||
         slab_init(&pool->mappings, ram, sizeof(struct vm_mapping)) ||
         slab_init(&pool->records, ram, sizeof(struct memory_record)) ||
-        slab_init(&pool->links, ram, sizeof(struct pager_link)))
+        slab_init(&pool->links, ram, sizeof(struct pager_link)) ||
+        slab_init(&pool->write_aliases, ram, sizeof(struct vm_write_alias)))
         return INVALID;
     return OK;
 }
+
+_Static_assert(offsetof(struct vm_write_alias, charge) == 0, "Alias must begin with a charge");
 
 /* 各型の先頭に課金記録を置く。Slabの空き領域を使用者へ二重に課金しない。 */
 _Static_assert(offsetof(struct vm_table, charge) == 0 &&
@@ -83,10 +86,30 @@ int memory_create(struct shared_memory *m, struct vm_pool *pool, struct factory 
     return OK;
 }
 
-/* 穴には記録を作らない。オフセット順なので部分破棄と書戻しは同じ順序で辿れる。 */
+/* 連続しない参照でも全ページを辿らずに済むよう、各256 KiB区間の
+ * 先頭の実体だけを別の列にもつなぐ。穴には索引用の領域も確保しない。 */
+static uint64_t block(uint64_t offset)
+{
+    return offset / (64 * PAGE_SIZE);
+}
+
+static struct memory_record **block_position(struct shared_memory *m, uint64_t offset)
+{
+    struct memory_record **p = &m->blocks;
+    while (*p && block((*p)->offset) < block(offset))
+        p = &(*p)->next_block;
+    return p;
+}
+
 static struct memory_record **position(struct shared_memory *m, uint64_t offset)
 {
     struct memory_record **p = &m->records;
+    if (m->cursor && m->cursor->offset < offset)
+        p = &m->cursor->next;
+    if (*p && block((*p)->offset) < block(offset)) {
+        for (struct memory_record *r = m->blocks; r && r->offset < offset; r = r->next_block)
+            p = &r->next;
+    }
     while (*p && (*p)->offset < offset)
         p = &(*p)->next;
     return p;
@@ -94,8 +117,13 @@ static struct memory_record **position(struct shared_memory *m, uint64_t offset)
 
 struct memory_record *memory_find(struct shared_memory *m, uint64_t offset)
 {
+    if (m->cursor && m->cursor->offset == offset)
+        return m->cursor;
     struct memory_record *r = *position(m, offset);
-    return r && r->offset == offset ? r : NULL;
+    if (!r || r->offset != offset)
+        return NULL;
+    m->cursor = r;
+    return r;
 }
 
 int memory_install(struct shared_memory *m, uint64_t offset, struct frame *page,
@@ -111,8 +139,21 @@ int memory_install(struct shared_memory *m, uint64_t offset, struct frame *page,
     struct memory_record *r = slot;
     r->offset = offset;
     r->page = page;
+    /* 同一区間に直前のレコードがあれば、新しい先頭にはなり得ない。 */
+    if (!m->cursor || m->cursor->offset > offset || block(m->cursor->offset) != block(offset)) {
+        struct memory_record **head = block_position(m, offset);
+        if (!*head || block((*head)->offset) != block(offset)) {
+            r->next_block = *head;
+            *head = r;
+        } else if ((*head)->offset > offset) {
+            r->next_block = (*head)->next_block;
+            (*head)->next_block = NULL;
+            *head = r;
+        }
+    }
     r->next = *p;
     *p = r;
+    m->cursor = r;
     *out = r;
     return OK;
 }
@@ -141,10 +182,24 @@ int memory_fault(struct shared_memory *m, uint64_t offset, struct memory_record 
 
 static void remove_records(struct shared_memory *m, uint64_t start, uint64_t end)
 {
+    /* 削除時に探索の起点が解放されても次回は必ず先頭から辿れる。 */
+    m->cursor = NULL;
     struct memory_record **p = position(m, start);
+    struct memory_record **head = block_position(m, start);
+    /* 最初の区間の先頭が残る場合、その次の区間から索引を更新する。 */
+    if (*head && (*head)->offset < start)
+        head = &(*head)->next_block;
     while (*p && (*p)->offset < end) {
         struct memory_record *r = *p;
         *p = r->next;
+        if (*head == r) {
+            if (r->next && block(r->next->offset) == block(r->offset)) {
+                r->next->next_block = r->next_block;
+                *head = r->next;
+            } else {
+                *head = r->next_block;
+            }
+        }
         if (r->origin) {
             /* 貸出中の元記録は固定済み。参照を外す前に利用を再開できる状態へ戻す。 */
             if (r->destination) {
@@ -178,16 +233,21 @@ int memory_reap(struct shared_memory *m)
     return OK;
 }
 
-void memory_put(struct shared_memory *m)
+bool memory_put(struct shared_memory *m)
 {
-    if (object_put(&m->object) && memory_reap(m) != OK)
+    if (!object_put(&m->object))
+        return false;
+    if (memory_reap(m) != OK)
         __builtin_trap();
+    return true;
 }
 
 static int change(struct shared_memory *m, uint64_t start, uint64_t end, enum alias_op op)
 {
     for (struct memory_record *r = *position(m, page_base(start)); r && r->offset < end; r = r->next) {
-        if (page_pinned(r->page) || r->writeback || r->lent)
+        /* 共有先の撤去だけならDMA元の物理ページもその参照も残る。 */
+        if (r->writeback || r->lent ||
+            (r->destination ? page_cpu_pinned(r->page) : page_pinned(r->page)))
             return BUSY;
         /* 共有先の縮小で元ページの末尾まで消してはならない。 */
         if (r->page->shares && (!r->destination || r->offset < start))

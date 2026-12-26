@@ -10,6 +10,8 @@ struct executable {
     struct fs_exec_attributes attributes;
     unsigned char *bytes;
     int memory;
+    int rx_memory;
+    unsigned rx_offset, rx_length;
     size_t length;
 };
 
@@ -36,7 +38,8 @@ struct exec_plan {
 int exec_credentials(struct file_credentials *next, const struct fs_exec_attributes *file);
 void discard_exec(struct exec_plan *plan);
 void load_image(struct exec_plan **pending, struct credentials *caller,
-                bool initial, int role, bool threaded, struct ipc_inbox *box);
+                bool initial, int role, bool threaded, const struct lprs_path *input,
+                struct ipc_inbox *box);
 
 struct replacement {
     uint64_t blocked;
@@ -45,4 +48,4 @@ struct replacement {
 };
 
 int start_replacement(struct exec_plan *plan, const struct lprs_start *start,
-                      int args_fd, struct replacement *out);
+                      int args_fd, int names_fd, struct replacement *out);

@@ -6,7 +6,9 @@
 
 struct session *sessions;
 static uint64_t last_id;
+static struct pacha_pair commands;
 int events;
+int network_grant = PACHA_NO_FD;
 
 void check(int status, const char *operation)
 {
@@ -28,7 +30,8 @@ int watch(int set, int fd, unsigned condition, uint64_t id, enum notification ev
     /* 同一バッチに解放前の通知が残っても、再利用されたFDやアドレスに届かない。 */
     struct pacha_watch_control add = {
         .operation = PACHA_WATCH_ADD, .fd = fd, .conditions = condition,
-        .flags = (event == CONTROL || event == QUERY) ? 0 : PACHA_ONESHOT, .cookie = (id << COOKIE_BITS) | event,
+        .flags = (event == CONTROL || event == QUERY || event == COMMAND) ? 0 : PACHA_ONESHOT,
+        .cookie = (id << COOKIE_BITS) | event,
     };
     return pacha_sys_wait_control(set, add);
 }
@@ -46,7 +49,8 @@ struct session *new_session(const struct profile *p)
     struct session *s = malloc(sizeof *s);
     if (!s) return NULL;
     *s = (struct session){
-        .parent = {SESSIONS_JOB, SESSIONS_POOL}, .control = -1,
+        .parent = {SESSIONS_JOB, SESSIONS_POOL}, .control = -1, .output = -1, .diagnostic = -1,
+        .network = PACHA_NO_FD,
         .profile = p, .id = ++last_id,
         .state = p->service.image ? SESSION_PREPARING : SESSION_STARTING,
         .env = CAPSULE_INIT, .workload = CAPSULE_INIT,
@@ -61,6 +65,7 @@ static int create(const struct profile *p, struct session **out, int input, int 
     struct session *s = new_session(p);
     if (!s) return PACHA_NO_MEMORY;
     s->control = control;
+    s->network = network_grant;
     int error = prepare(events, s);
     if (!error && !p->service.image) error = launch(events, s, input, files, terminal);
     s->control = -1;
@@ -108,23 +113,11 @@ static int dispatch(const struct session_request *req, struct session **out,
                     const struct pacha_message *msg)
 {
     if (req->operation == SESSION_DESKTOP) {
-        if (local_info() || msg->count != 2 || msg->rights[0] != (PACHA_R_CALL | PACHA_R_TRANSFER) ||
-            msg->rights[1] != CAP_SEND_GRANT ||
-            !profiles[0].desktop) return PACHA_DENIED;
-        return create(&profiles[desktop_entry], out, msg->fd[0], FILES_GRANT, 1, msg->fd[1]);
-    }
-    if (req->operation == SESSION_ENTER) {
-        struct session *s = *find(req->id);
-        if (!s || !s->deployment || !msg->count || msg->count > 2) return PACHA_DENIED;
-        if (msg->rights[msg->count - 1] != CAP_SEND_GRANT) return PACHA_DENIED;
-        if (msg->count == 2 && msg->rights[0] != (PACHA_R_CALL | PACHA_R_TRANSFER)) {
+        if (local_info() || msg->count != 1 || !profiles[0].desktop ||
+            msg->rights[0] != (PACHA_R_CALL | PACHA_R_TRANSFER)) {
             return PACHA_DENIED;
         }
-        *out = s;
-        s->control = msg->fd[msg->count - 1];
-        int rc = deployment_enter(s, msg->count == 2 ? (int)msg->fd[0] : -1);
-        s->control = -1;
-        return rc;
+        return create(&profiles[desktop_entry], out, msg->fd[0], FILES_GRANT, 1, commands.first);
     }
     if (msg->count && req->operation != SESSION_CREATE && req->operation != SESSION_START)
         return PACHA_INVALID;
@@ -199,7 +192,7 @@ static void serve(int query)
     ipc_release(&box);
     if (error && !response.status &&
         (request.operation == SESSION_CREATE || request.operation == SESSION_START ||
-         request.operation == SESSION_ENTER || request.operation == SESSION_DESKTOP))
+         request.operation == SESSION_DESKTOP))
         terminate(s, PACHA_CANCELLED);
 }
 
@@ -225,8 +218,25 @@ static void publish(struct session *s)
             s->profile->service.name, (unsigned long long)s->id);
 }
 
+static void receive_command(void)
+{
+    struct ipc_inbox box = IPC_INBOX_INIT;
+    struct pacha_receive limit = {PACHA_IPC_BYTES, PACHA_IPC_FDS, 0};
+    int error = ipc_receive(commands.second, limit, &box);
+    if (error == PACHA_AGAIN) {
+        return;
+    }
+    check(error, "command.receive");
+    deployment_submit(&box);
+    ipc_release(&box);
+}
+
 static void notify(uint64_t cookie)
 {
+    if (cookie == COMMAND) {
+        receive_command();
+        return;
+    }
     if (cookie == CONTROL || cookie == QUERY) {
         serve(cookie == QUERY);
         return;
@@ -241,8 +251,10 @@ static void notify(uint64_t cookie)
     }
     if (event == SESSION_EXIT) {
         *link = s->next;
-        fprintf(stderr, "sessiond: %s session %llu terminated\n",
-                s->profile->name, (unsigned long long)s->id);
+        if (!s->deployment) {
+            fprintf(stderr, "sessiond: %s session %llu terminated\n",
+                    s->profile->name, (unsigned long long)s->id);
+        }
         s->state = SESSION_STOPPING;
         collect(s);
         free(s);
@@ -271,6 +283,7 @@ static void notify(uint64_t cookie)
         else {
             s->state = SESSION_RUNNING;
             s->deadline = PACHA_FOREVER;
+            deployment_started(s);
         }
     }
 }
@@ -291,13 +304,57 @@ static uint64_t expire(void)
 
 int main(void)
 {
+    /* 任意の起動 FD は、動的に FD を割り当てる前に一度だけ確認する。 */
+    struct pacha_fd_info info;
+    const struct local_info *here = local_info();
+    /* 起動時に渡されなかった番号を後から別の端点として委譲しない。
+     * ローカル管理者にはシステムの表示権限を継承させない。 */
+    if (!here) {
+        unsigned gpu = 0;
+        for (unsigned i = 0; i < profile_count; ++i)
+            if (profiles[i].init.gpu > gpu) gpu = profiles[i].init.gpu;
+        const int ports[] = {GPU_RENDER_GRANT, GPU_PRIMARY_GRANT};
+        const uint64_t rights = PACHA_R_CALL | PACHA_R_TRANSFER;
+        for (unsigned i = 0; i < profile_count; ++i) {
+            if (!profiles[i].init.input) continue;
+            check(pacha_sys_fd_inspect(INPUT_GRANT, &info), "input.grant");
+            if (info.type != PACHA_ENDPOINT || (info.rights & rights) != rights)
+                check(PACHA_DENIED, "input.rights");
+            break;
+        }
+        for (unsigned i = 0; i < gpu; ++i) {
+            check(pacha_sys_fd_inspect(ports[i], &info), "gpu.grant");
+            if (info.type != PACHA_ENDPOINT || (info.rights & rights) != rights)
+                check(PACHA_DENIED, "gpu.rights");
+        }
+    }
+    if (here ? here->network :
+        (!pacha_sys_fd_inspect(NETWORK_GRANT, &info) && info.type == PACHA_ENDPOINT &&
+         (info.rights & PACHA_R_CALL))) {
+        if (here) {
+            network_grant = NETWORK_GRANT;
+            network_creator = NETWORK_CREATOR;
+        } else {
+            check(network_prepare(), "network.prepare");
+        }
+    }
+    /* 利用端と作成端の取得後も初回の起動要求と返信権を同時に受け取れるようにする。 */
+    check(reserve_files(0), "session.descriptors");
     check(local_prepare(), "local.image");
     events = pacha_sys_wait_bind((struct pacha_create){
         PACHA_NO_FD, 0, PACHA_R_CONTROL | PACHA_R_WAIT
     });
     check(events, "wait.bind");
-    check(watch(events, SESSIONS_CONTROL, PACHA_READABLE | PACHA_PEER_CLOSED, 0, CONTROL), "control.watch");
-    if (local_info()) check(watch(events, QUERY_PORT, PACHA_READABLE, 0, QUERY), "query.watch");
+    if (here) {
+        commands.second = SESSIONS_CONTROL;
+        check(watch(events, QUERY_PORT, PACHA_READABLE, 0, QUERY), "query.watch");
+    } else {
+        check(watch(events, SESSIONS_CONTROL, PACHA_READABLE | PACHA_PEER_CLOSED,
+                    0, CONTROL), "control.watch");
+        check(ipc_pair(32, PACHA_R_SEND | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT,
+                       &commands), "command.pair");
+    }
+    check(watch(events, commands.second, PACHA_READABLE, 0, COMMAND), "command.watch");
     check(capsule_ready(), "ready");
     for (;;) {
         struct pacha_event batch[PACHA_BATCH];

@@ -1,0 +1,26 @@
+shutdown_ms = 45000
+stop_when_ready = true
+
+[service.filed]
+image = "../../../.artifacts/phase3-root/filed.elf"
+self = ["SPAWN"]
+storage = true
+ready_timeout_ms = 30000
+provides = [{ name = "files", file_manager = true, fd = 7, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.gpud]
+image = "../../../.artifacts/phase3-root/gpud.elf"
+self = ["SPAWN"]
+gpu = true
+ready_timeout_ms = 60000
+provides = [{ name = "render", fd = 7, rights = ["RECV","WAIT"], capacity = 8 },
+            { name = "primary", fd = 8, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.render_probe]
+image = "../../../.artifacts/phase3-root/gpud-probe.elf"
+uses = [{from="gpud.render",fd=5,rights=["CALL"]}]
+
+[service.primary_probe]
+ready_timeout_ms = 30000
+image = "../../../.artifacts/phase3-root/gpud-primary.elf"
+uses = [{from="gpud.primary",fd=5,rights=["CALL"]}]

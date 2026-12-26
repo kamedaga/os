@@ -1,12 +1,9 @@
-/* seccomp(2) behaviour a Linux guest can observe, checked the same way on a
- * Linux host and on PachaOS (isolated LPR). Build static:
- *   musl-gcc -static -O2 -pthread -o seccomp_guest_test seccomp_guest_test.c
- * Run without arguments. On PachaOS the program re-executes itself under the
- * isolated runtime first (PACHA_PR_EXEC_LPR); on Linux that prctl is EINVAL
- * and the checks run directly. Every check runs in its own child process,
- * because seccomp state can only be added, never removed. Prints one line per
- * check and "summary pass=N fail=M"; exit status 0 only when nothing failed. */
+/* Run without arguments on Linux, with "run" on the current PachaOS LPR.
+ * Each check runs in a child because filters cannot be removed.
+ * A passing compatibility test does not imply isolation from native calls. */
 #define _GNU_SOURCE
+#include <cpuid.h>
+#include <sys/mman.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/audit.h>
@@ -143,6 +140,32 @@ static int t_install_errors(void)
     return 0;
 }
 
+/* ローダーによる書換えの後で作った syscall も同じフィルターを通す。 */
+static int check_pku(void)
+{
+    unsigned a, b, c, d;
+    if (!on_pachaos || !__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & (1u << 4)))
+        return 0;
+    __asm__ volatile("rdpkru" : "=a"(a), "=d"(d) : "c"(0));
+    CHECK(a == 1, "guest pkru=%x", a);
+    unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED, "code page");
+    const unsigned char code[] = {0xb8, SYS_getppid, 0, 0, 0, 0x0f, 0x05, 0xc3};
+    memcpy(page, code, sizeof code);
+    CHECK(!mprotect(page, 4096, PROT_READ | PROT_EXEC), "publish code");
+    CHECK(((long (*)(void))page)() == -77, "direct syscall filter");
+    CHECK(!mprotect(page, 4096, PROT_READ | PROT_WRITE), "reopen page");
+    page[0] = 0x0f;
+    page[1] = 0x01;
+    page[2] = 0xef;
+    CHECK(mprotect(page, 4096, PROT_READ | PROT_EXEC) == -1 && errno == EACCES,
+          "unsafe code refused");
+    page[0] = 0xc3;
+    CHECK(!munmap(page, 4096), "unmap code");
+    return 0;
+}
+
 static int t_errno(void)
 {
     long mode, filters, nnp;
@@ -151,6 +174,7 @@ static int t_errno(void)
     CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0, "nnp");
     CHECK(install(SYS_getppid, SECCOMP_RET_ERRNO | 77, 0) == 0, "install errno=%d", errno);
     CHECK(syscall(SYS_getppid) == -1 && errno == 77, "getppid errno=%d", errno);
+    CHECK(!check_pku(), "PKU");
     CHECK(syscall(SYS_getpid) > 0, "getpid");
     CHECK(prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == 2, "prctl get");
     proc_status(&mode, &filters, &nnp);
@@ -162,6 +186,31 @@ static int t_errno(void)
     CHECK(filters == 2, "filters %ld", filters);
     /* Strict cannot replace filter mode. */
     CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_STRICT, 0, 0, 0) == -1 && errno == EINVAL, "strict");
+    return 0;
+}
+
+static int t_prctl_filter(void)
+{
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_getppid, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | 43),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog prog = {.len = 4, .filter = code};
+    CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog, 0, 0) == 0, "prctl filter");
+    code[2].k = SECCOMP_RET_ALLOW;
+    CHECK(syscall(SYS_getppid) == -1 && errno == 43, "filter was not copied");
+    return 0;
+}
+
+static int t_fast_ids(void)
+{
+    const int ids[] = {SYS_getpid, SYS_gettid, SYS_getuid, SYS_geteuid, SYS_getgid, SYS_getegid};
+    for (unsigned i = 0; i < sizeof ids / sizeof ids[0]; ++i) {
+        CHECK(install(ids[i], SECCOMP_RET_ERRNO | 42, 0) == 0, "install %d", ids[i]);
+        CHECK(syscall(ids[i]) == -1 && errno == 42, "fast id %d", ids[i]);
+    }
     return 0;
 }
 
@@ -463,6 +512,8 @@ static const struct check checks[] = {
     { "action-avail", t_action_avail, 0, 0 },
     { "install-errors", t_install_errors, 0, 0 },
     { "errno", t_errno, 0, 0 },
+    { "prctl-filter", t_prctl_filter, 0, 0 },
+    { "fast-ids", t_fast_ids, 0, 0 },
     { "chain-precedence", t_chain_precedence, 0, 0 },
     { "log-trace", t_log_trace, 0, 0 },
     { "trap", t_trap, 0, 0 },
@@ -487,17 +538,10 @@ int main(int argc, char **argv)
     self_path = argv[0][0] == '/' ? argv[0] : realpath(argv[0], 0);
     setvbuf(stdout, 0, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "exec-check")) return exec_check();
-    if (argc == 1) {
-        /* PachaOS: continue under the isolated runtime. */
-        char *next[] = { (char *)self_path, "run", 0 };
-        prctl(PACHA_PR_EXEC_LPR, (unsigned long)self_path, (unsigned long)next,
-            (unsigned long)environ, (unsigned long)"isolated");
-        if (errno != EINVAL) {
-            printf("isolated exec failed: errno %d\n", errno);
-            return 2;
-        }
-    } else {
-        on_pachaos = 1;
+    on_pachaos = argc > 1 && !strcmp(argv[1], "run");
+    if (on_pachaos && prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 0 && getuid() != 0) {
+        CHECK(install(SYS_getppid, SECCOMP_RET_ALLOW, 0) == -1 && errno == EACCES,
+              "unprivileged installation without no_new_privs");
     }
     const char *only = argc > 2 ? argv[2] : 0;
     for (unsigned i = 0; i < sizeof(checks) / sizeof(checks[0]); ++i) {
@@ -509,7 +553,7 @@ int main(int argc, char **argv)
         }
         pid_t pid = fork();
         if (pid == 0) {
-            /* Required for an unprivileged filter; always set on PachaOS. */
+            /* Unprivileged filter installation requires no_new_privs. */
             if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(1);
             _exit(c->fn() ? 1 : 0);
         }

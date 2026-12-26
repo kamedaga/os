@@ -16,6 +16,7 @@ struct iommu {
     uintptr_t direct;
     unsigned levels;
     bool amd;
+    bool add_without_invalidation;
     uint64_t leaf_flags;
     struct descriptor *queue;
     unsigned tail;

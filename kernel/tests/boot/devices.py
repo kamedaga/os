@@ -45,6 +45,7 @@ def arguments(devices, trace):
     events = trace.parent / "pci.events"
     events.write_text("pci_cfg_write\nioapic_set_irq\nvtd_ir_remap_type\ne1000e_irq_msix_notify_vec\n"
                       "vtd_dmar_translate\nvtd_dmar_fault\nvtd_inv_desc_wait_sw\nvtd_inv_desc_iotlb_global\n"
+                      "vtd_inv_desc_iotlb_domain\n"
                       "amdvi_completion_wait\namdvi_translation_result\namdvi_all_inval\namdvi_invalid_dte\n"
                       "amdvi_devtab_inval\namdvi_pages_inval\namdvi_ir_remap_msi\namdvi_ir_irte_val\n")
     args += ["-trace", f"events={events},file={trace}"]
@@ -249,8 +250,11 @@ def inspect_transfers(log, data, mode, snapshots):
     minimum = (6 if mode in amd else 10) + (184 if mode in dual else 0)
     if mode in amd and (data.count("amdvi_all_inval") != 1 or data.count("amdvi_devtab_inval") != len(tokens) - 1):
         raise RuntimeError("Unexpected AMD-Vi device invalidation")
+    invalidations = data.count(invalidate)
+    if mode in vtd:
+        invalidations += data.count("vtd_inv_desc_iotlb_domain")
     if (len(tokens) <= minimum or tokens != list(range(1, len(tokens) + 1)) or
-            data.count(invalidate) != len(tokens) - int(mode in amd)):
+            invalidations != len(tokens) - int(mode in amd)):
         raise RuntimeError("Missing or out-of-order invalidation completion")
 
 

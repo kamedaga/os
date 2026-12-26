@@ -15,6 +15,16 @@ enum {
     SECURE_MASK = 0xff,
 };
 
+/* access(2) は実 ID に合わせて検査用の実効集合を選ぶ。
+ * 元のスレッドに設定された資格情報は変更しない。 */
+uint64_t access_capabilities(const struct file_credentials *ids)
+{
+    if (ids->caps.securebits & NO_SETUID_FIXUP) {
+        return ids->caps.effective;
+    }
+    return ids->user.real == 0 ? ids->caps.permitted : 0;
+}
+
 /* Supervisor 自身が代行する操作で使うビット。VFS 内の判定は
  * kobox2 が登録済みの Linux 資格情報で行う。 */
 bool may_use_capability(const struct file_credentials *ids, unsigned cap)
@@ -28,6 +38,7 @@ bool may_use_capability(const struct file_credentials *ids, unsigned cap)
         [LC_SETGID] = "setgid",
         [LC_SETUID] = "setuid",
         [LC_SETPCAP] = "setpcap",
+        [LC_NET_ADMIN] = "net_admin",
         [LC_IPC_OWNER] = "ipc_owner",
         [LC_SYS_PTRACE] = "sys_ptrace",
         [LC_SYS_ADMIN] = "sys_admin",

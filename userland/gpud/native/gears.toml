@@ -1,0 +1,10 @@
+[profile.gears]
+init = "../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/mesa-gears"
+args = ["--seconds", "3"]
+gpu = "primary"
+supervisor_bytes = 16777216
+supervisor_pages = 4096
+workload_bytes = 67108864
+workload_pages = 163840
+ready_timeout_ms = 15000

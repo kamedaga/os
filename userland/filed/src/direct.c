@@ -15,10 +15,7 @@ static int wait_used(void *context, uint32_t id)
 {
     (void)id;
     struct file_direct *d = context;
-    int rc = ph_ipc_wait(&d->bell, 1, 0, 1, PACHA_FOREVER);
-    if (rc < 0)
-        return rc;
-    return ph_ipc_notify_consume(d->bell);
+    return ph_ipc_notify_wait(d->bell, PACHA_FOREVER);
 }
 
 int file_direct_open(int port, struct file_direct *d)
@@ -44,8 +41,15 @@ int file_direct_open(int port, struct file_direct *d)
     if (!reply.result && box.delivery.message.count == 2) {
         memcpy(&d->binding, d->session.window, sizeof d->binding);
         rc = ph_storage_queue_map(&d->queue, &d->binding.config, box.delivery.message.fd[0]);
-        if (!rc)
+        if (!rc) {
             d->bell = ipc_detach(&box, 1);
+            /* 専用キューでは次の要求までに相手が休眠すると、短い連続
+             * 操作が毎回通知待ちになる。別 CPU で応答できる場合だけ
+             * ポーリングを延ばす。単一 CPU ではすぐ実行権を譲る。 */
+            struct pacha_system_info info;
+            if (!pacha_sys_system_info(&info))
+                d->queue.channel.spin_ticks = info.cpus > 1 ? 150000 : 0;
+        }
     }
     ipc_release(&box);
     if (rc)
@@ -62,6 +66,19 @@ int file_direct_call(struct file_direct *d,
 {
     const struct ph_fs_channel_wait wait = {d, notify, wait_used};
     return ph_fs_channel_call(&d->queue.channel, input, size, output, capacity, used, &wait);
+}
+
+int file_direct_call_split(struct file_direct *d,
+                           const void *input,
+                           size_t size,
+                           kb2_fs_response_t *reply,
+                           void *data,
+                           size_t capacity,
+                           size_t *used)
+{
+    const struct ph_fs_channel_wait wait = {d, notify, wait_used};
+    return ph_fs_channel_call_split(&d->queue.channel, input, size, reply, data, capacity, used,
+                                    &wait);
 }
 
 int file_direct_close(struct file_direct *d)

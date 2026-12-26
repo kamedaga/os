@@ -19,6 +19,7 @@ static unsigned client_bound, client_released, client_closed, wait_calls;
 static unsigned snapshot_polls;
 static int many_clients;
 static unsigned data_calls, owner_calls, sends, allocations;
+static unsigned allocation_calls;
 static unsigned released;
 static uint64_t routed_client;
 struct ph_image ph_core = {.ram_size = 512u << 20};
@@ -30,6 +31,7 @@ static int client_readable[2]; /* WAIT_MANY reports this doorbell readable. */
 static int client_latched[2]; /* The kernel notify latch of this doorbell. */
 static kobox_linux_fs_publish_fn mock_publish;
 static struct kobox_linux_fs_shared_ops mock_shared;
+static int mock_shared_port;
 static uint64_t shared_busy = 0;
 static unsigned shared_queries, shared_revokes;
 static int shared_revoke_failure;
@@ -84,7 +86,7 @@ static unsigned profile_lines;
 
 void *ph_alloc(size_t bytes) {
     void *memory = calloc(1, bytes);
-    assert(memory); allocations++; return memory;
+    assert(memory); allocations++; allocation_calls++; return memory;
 }
 void ph_free(void *memory, size_t bytes) {
     (void)bytes; assert(allocations); allocations--; free(memory);
@@ -119,6 +121,10 @@ void ph_console_write(const void *data, size_t b) {
 }
 #endif
 
+void ph_lifecycle_notify(struct ph_lifecycle *lifecycle) {
+    (void)lifecycle;
+    abort();
+}
 int ph_pager_open(void) { return 0; }
 int ph_pager_close(int fd) { assert(fd == 0); return 0; }
 int ph_pager_receive(int port, struct ph_page_request *request) {
@@ -126,6 +132,12 @@ int ph_pager_receive(int port, struct ph_page_request *request) {
 }
 int ph_pager_supply(int port, uint64_t id, int ram, uint64_t pfn) {
     (void)port; (void)id; (void)ram; (void)pfn; abort();
+}
+int ph_pager_supply_pages(int port, uint64_t id, int ram,
+                          const uint64_t *pfns, size_t count) {
+    assert(port == mock_shared_port && id == 42 && ram == ph_core.ram_fd);
+    assert(count == 3 && pfns[0] == 3 && pfns[1] == 9 && pfns[2] == 2);
+    return 2;
 }
 int ph_pager_fail(int port, uint64_t id, int error) {
     (void)port; (void)id; (void)error; abort();
@@ -201,6 +213,17 @@ int ph_ipc_notify_consume(int fd) {
     if (!client_latched[fd - 100]) return -EAGAIN;
     client_latched[fd - 100] = 0;
     return 0;
+}
+int ph_wait_set_open(void) { return -ENOSYS; }
+int ph_wait_set_close(int set) { (void)set; return 0; }
+int ph_wait_set_control(int set, uint32_t op, int fd, uint32_t cond, uint64_t cookie) {
+    (void)set; (void)op; (void)fd; (void)cond; (void)cookie; return -ENOSYS;
+}
+int ph_wait_set_next(int set, struct ph_wait_event *events, size_t max_events, uint64_t deadline) {
+    (void)set; (void)events; (void)max_events; (void)deadline; return -ENOSYS;
+}
+void ph_cpu0_set_idle_wait(int (*wait_fn)(void *), void (*wake_fn)(void *), void *ctx) {
+    (void)wait_fn; (void)wake_fn; (void)ctx;
 }
 int ph_ipc_packet_release(struct ph_ipc_packet *packet) {
     for (size_t i = 0; i < packet->fd_count; ++i) assert(packet->fds[i].fd == PH_IPC_NO_FD);
@@ -902,6 +925,23 @@ static void many_client_wait(struct ph_fs_queue *queue, struct ph_lifecycle_serv
     many_clients = 0; free(clients);
 }
 
+static void check_batch_supply(struct ph_fs_queue *queue)
+{
+    const uint64_t pages[] = {3, 9, 2};
+    const uint64_t invalid[] = {3, ph_core.ram_size / 4096};
+    void *context = mock_shared.context;
+    mock_shared_port = queue->pager_port;
+    queue->pager_event = (struct ph_page_request){.cookie = 7, .id = 42, .offset = 4096};
+
+    assert(mock_shared.supply_pages(context, 8, 42, 42, 4096, pages, 3) == -ESTALE);
+    assert(mock_shared.supply_pages(context, 7, 41, 42, 4096, pages, 3) == -ESTALE);
+    assert(mock_shared.supply_pages(context, 7, 42, 41, 4096, pages, 3) == -ESTALE);
+    assert(mock_shared.supply_pages(context, 7, 42, 42, 0, pages, 3) == -ESTALE);
+    assert(mock_shared.supply_pages(context, 7, 42, 42, 4096, invalid, 2) == -EIO);
+    assert(mock_shared.supply_pages(context, 7, 42, 42, 4096, pages, 3) == 2);
+    queue->pager_event = (struct ph_page_request){0};
+}
+
 int main(void) {
     struct ph_fs_queue queue;
     struct ph_lifecycle_service service;
@@ -919,6 +959,7 @@ int main(void) {
     assert(service.prepare(service.context, &panel) == PH_LIFECYCLE_SERVICE_IDLE);
     assert(panel.fds[0].fd == PH_IPC_NO_FD && !panel_attached);
     assert(service.advance(service.context, &io, NULL, false) >= 0 && panel_attached);
+    check_batch_supply(&queue);
     uint64_t shared_id, shared_pages[] = { 1, UINT64_MAX };
     assert(!mock_shared.create(mock_shared.context, 7, 999, shared_pages, 2, 1, &shared_id));
     /* 公開前のFDは参照がなくても回収しない。 */
@@ -1016,6 +1057,24 @@ int main(void) {
         assert(!kb2_fs_response_decode(response, used, &decoded) && !decoded.result);
     }
     assert(data_calls == 5 && owner_calls == 6);
+    /* A request fitting one page needs no temporary mapping. Both paths
+     * must release the inventory charge after the worker takes its copy. */
+    unsigned char padded[PH_PAGE_SIZE + 1] = {0};
+    for (size_t size = PH_PAGE_SIZE; size <= sizeof padded; ++size) {
+        kb2_fs_request_t r = {.opcode = KB2_FILESYSTEM_OP_PREAD, .generation = 7,
+            .sequence = size, .client = 7, .credential_generation = 1, .length = 16};
+        assert(!kb2_fs_request_encode(padded, size, size, &r));
+        struct ph_fs_channel_wait callbacks = {.context = &drivers[0],
+            .notify = notify, .wait = wait};
+        unsigned calls = allocation_calls;
+        size_t charged = queue.inventory_bytes, used;
+        assert(!ph_fs_channel_call(&drivers[0].channel, padded, size, response,
+                                   sizeof response, &used, &callbacks));
+        kb2_fs_response_t decoded;
+        assert(!kb2_fs_response_decode(response, used, &decoded) && decoded.result == 16);
+        assert(allocation_calls - calls == (size > PH_PAGE_SIZE));
+        assert(queue.inventory_bytes == charged);
+    }
     direct_clients(&service, &drivers[1]);
     many_client_wait(&queue, &service);
     {

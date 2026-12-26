@@ -31,6 +31,8 @@ int filed_storage_request(struct filed_runtime *,
 int filed_storage_open(
     struct filed_runtime *, uint64_t, const char *, uint64_t, uint64_t, uint32_t, uint64_t *);
 int filed_storage_stat(struct filed_runtime *, uint64_t, filed_storage_stat_t *);
+int filed_storage_map_read_stat(struct filed_runtime *, uint64_t, filed_storage_stat_t *);
+int filed_storage_rx_stat(struct filed_runtime *, uint64_t, filed_storage_stat_t *);
 int filed_storage_snapshot_stat(struct filed_runtime *, uint64_t, filed_storage_stat_t *);
 int filed_storage_snapshot_pread(struct filed_runtime *,
                                  uint64_t,
@@ -76,6 +78,8 @@ int filed_storage_executable_mapping(struct filed_runtime *, uint64_t);
 /* These handles belong only to the authenticated owner execution namespace.
  * Never return them to a client or pass them to ordinary file operations. */
 int filed_storage_exec_at(struct filed_runtime *, uint64_t, const char *, unsigned, uint64_t *);
+int filed_storage_exec_probe(struct filed_runtime *, const char *, unsigned, const void *req,
+                             void *attrs, filed_storage_stat_t *stat);
 int filed_storage_exec_open(struct filed_runtime *, uint64_t, const char *, uint64_t *);
 int filed_storage_exec_attributes(struct filed_runtime *, uint64_t, void *);
 int filed_storage_exec_stat(struct filed_runtime *, uint64_t, filed_storage_stat_t *);

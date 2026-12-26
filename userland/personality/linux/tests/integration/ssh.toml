@@ -1,0 +1,28 @@
+[profile.shell]
+desktop = true
+desktop_entry = "ssh"
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/sh"
+args = ["-i"]
+supervisor_bytes = 8388608
+supervisor_pages = 2048
+workload_bytes = 16777216
+workload_pages = 8192
+ready_timeout_ms = 6000
+
+[profile.ssh]
+uid = 0
+gid = 0
+context = "system_u:system_r:sshd_t"
+# 新しい PTY の所有者とモード、補助グループ、UID/GID を切り替える。
+# 他のセッションから端末を奪う CAP_SYS_ADMIN は不要。
+cap_bounding = 0xeb
+init = "../../../../../.artifacts/phase3-root/lpr.elf"
+program = "/bin/dropbear"
+# 試験専用の鍵認証に限定し、root のログインとポート転送を無効にする。
+args = ["-F", "-E", "-s", "-w", "-j", "-k", "-m", "-p", "2222", "-r", "/root/hostkey"]
+supervisor_bytes = 16777216
+supervisor_pages = 4096
+workload_bytes = 33554432
+workload_pages = 32768
+ready_timeout_ms = 10000

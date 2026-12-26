@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/xattr.h>
@@ -110,12 +111,42 @@ static void check_terminal(void)
     CHECK(tcgetsid(0) == getsid(0));
 }
 
+/* PTY と診断出力が混じっても判定できるよう、起動先で直接照合する。 */
+static void check_limits(int restricted)
+{
+    char status[4096] = {0};
+    FILE *input = fopen("/proc/self/status", "r");
+    CHECK(input);
+    CHECK(fread(status, 1, sizeof status - 1, input) > 0);
+    CHECK(!ferror(input));
+    CHECK(!fclose(input));
+
+    CHECK(strstr(status, "CapInh:\t0000000000000000\n"));
+    CHECK(strstr(status, "CapPrm:\t0000000000000000\n"));
+    CHECK(strstr(status, "CapEff:\t0000000000000000\n"));
+    CHECK(strstr(status, "CapBnd:\t00000000002000c9\n"));
+    CHECK(strstr(status, "CapAmb:\t0000000000000000\n"));
+    CHECK(strstr(status, restricted ? "NoNewPrivs:\t1\n" : "NoNewPrivs:\t0\n"));
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "session")) {
         check_session();
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "limits")) {
+        CHECK(!strcmp(argv[2], "0") || !strcmp(argv[2], "1"));
+        check_limits(argv[2][0] == '1');
+        return 0;
+    }
+    if (argc >= 3 && !strcmp(argv[1], "no-new-privs")) {
+        CHECK(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+        execv("/bin/capsule", argv + 2);
+        perror("execv capsule");
+        return 1;
+    }
+
     check_domain("system_u:system_r:workload_t");
     check_account();
     check_terminal();

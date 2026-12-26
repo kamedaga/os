@@ -11,6 +11,10 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <pthread.h>
+#include <poll.h>
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/syscall.h>
@@ -25,6 +29,66 @@ static int channel[2];
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static int ready;
+
+static void *watch_socket(void *arg)
+{
+    struct pollfd p = {.fd = *(int *)arg, .events = POLLIN};
+    CHECK(poll(&p, 1, 3000) == 1 && (p.revents & POLLIN));
+    return NULL;
+}
+
+static void concurrent_poll(void)
+{
+    int pair[2];
+    pthread_t workers[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    for (int i = 0; i < 2; i++) CHECK(!pthread_create(&workers[i], NULL, watch_socket, pair));
+    usleep(20000);
+    CHECK(write(pair[1], "x", 1) == 1);
+    /* どちらの poll も同じ未読データを観測できる。 */
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(workers[i], NULL));
+    CHECK(!close(pair[0]) && !close(pair[1]));
+}
+
+static void *wait_socket(void *arg)
+{
+    int queue = *(int *)arg;
+    struct epoll_event event;
+    CHECK(epoll_wait(queue, &event, 1, 3000) == 1);
+    CHECK(event.data.u64 == 42 && (event.events & EPOLLIN));
+    return NULL;
+}
+
+static void epoll_and_waitpid(void)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    int queue = epoll_create1(EPOLL_CLOEXEC);
+    struct epoll_event event = {.events = EPOLLIN, .data.u64 = 42};
+    CHECK(queue >= 0 && !epoll_ctl(queue, EPOLL_CTL_ADD, pair[0], &event));
+    /* 同じ epoll FD を待つスレッドが、親の waitpid の通知を消費してはならない。
+     * データを読み出すまで、どちらもレベル通知を受け取れる。 */
+    for (int i = 0; i < 3; ++i) {
+        pid_t child = fork();
+        CHECK(child >= 0);
+        if (!child) {
+            usleep(30000);
+            _exit(17);
+        }
+        pthread_t waiters[2];
+        for (int j = 0; j < 2; ++j)
+            CHECK(!pthread_create(&waiters[j], NULL, wait_socket, &queue));
+        int status;
+        CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 17);
+        CHECK(write(pair[1], "x", 1) == 1);
+        for (int j = 0; j < 2; ++j) CHECK(!pthread_join(waiters[j], NULL));
+        char byte;
+        CHECK(read(pair[0], &byte, 1) == 1 && byte == 'x');
+        CHECK(!epoll_wait(queue, &event, 1, 0));
+    }
+    CHECK(!close(queue) && !close(pair[0]) && !close(pair[1]));
+}
 
 static void *worker(void *arg)
 {
@@ -132,6 +196,50 @@ static void clone3_thread(void)
     CHECK(!munmap(stack, 65536));
 }
 
+static void seal_after_unmap(void)
+{
+    int fd = memfd_create("seal-after-unmap", MFD_ALLOW_SEALING);
+    CHECK(fd >= 0 && !ftruncate(fd, 8192));
+    int alias = dup(fd);
+    CHECK(alias >= 0);
+    int rw = PROT_READ | PROT_WRITE;
+    char *shared = mmap(NULL, 8192, rw, MAP_SHARED, fd, 0);
+    char *copy = mmap(NULL, 4096, rw, MAP_PRIVATE, fd, 0);
+    CHECK(shared != MAP_FAILED && copy != MAP_FAILED);
+    shared[0] = 'a';
+    CHECK(!mprotect(shared + 4096, 4096, PROT_READ));
+    CHECK(!munmap(shared, 4096));
+    int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    CHECK(fcntl(alias, F_ADD_SEALS, seals) == -1 && errno == EBUSY);
+    CHECK(fcntl(fd, F_GET_SEALS) == 0);
+    CHECK(!munmap(shared + 4096, 4096));
+    CHECK(!fcntl(alias, F_ADD_SEALS, seals) && fcntl(fd, F_GET_SEALS) == seals);
+    CHECK(pwrite(fd, "b", 1, 0) == -1 && errno == EPERM);
+    CHECK(mmap(NULL, 4096, rw, MAP_SHARED, alias, 0) == MAP_FAILED && errno == EPERM);
+    copy[0] = 'c';
+    char c;
+    CHECK(pread(fd, &c, 1, 0) == 1 && c == 'a');
+    CHECK(!munmap(copy, 4096) && !close(alias) && !close(fd));
+}
+
+static void private_memfd_code(void)
+{
+    int fd = memfd_create("private-code", MFD_CLOEXEC);
+    unsigned char code[] = {0xb8, SYS_getpid, 0, 0, 0, 0x0f, 0x05, 0xc3};
+    CHECK(fd >= 0 && pwrite(fd, code, sizeof code, 4096) == sizeof code);
+    int rx = PROT_READ | PROT_EXEC;
+    CHECK(mmap(NULL, 4096, rx, MAP_SHARED, fd, 4096) == MAP_FAILED && errno == EACCES);
+    CHECK(mmap(NULL, 4096, rx | PROT_WRITE, MAP_PRIVATE, fd, 4096) == MAP_FAILED && errno == EACCES);
+    void *page = mmap(NULL, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    CHECK(page != MAP_FAILED);
+    CHECK(mmap(page, 4096, rx, MAP_FIXED | MAP_PRIVATE, fd, 4096) == page);
+    CHECK(pwrite(fd, "x", 1, 4096) == 1 && !close(fd));
+    CHECK(!((unsigned char *)page)[sizeof code]);
+    CHECK(((int (*)(void))page)() == getpid());
+    CHECK(mprotect(page, 4096, PROT_READ | PROT_WRITE) < 0);
+    CHECK(!munmap(page, 4096));
+}
+
 static void memory(void)
 {
     int fd = memfd_create("runtime", MFD_CLOEXEC | MFD_ALLOW_SEALING);
@@ -147,6 +255,7 @@ static void memory(void)
     CHECK(shared[1] == 'b' && copy[2] == 'c' && !shared[4096]);
     copy[0] = 'x';
     CHECK(shared[0] == 'a');
+    CHECK(fcntl(alias, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) < 0 && errno == EBUSY);
     CHECK(!fcntl(alias, F_ADD_SEALS, F_SEAL_SHRINK));
     CHECK(fcntl(fd, F_GET_SEALS) == F_SEAL_SHRINK);
     CHECK(ftruncate(fd, 0) == -1 && errno == EPERM);
@@ -177,6 +286,21 @@ static void memory(void)
     CHECK(!munmap(shared, 4096) && !shared[4096]);
     CHECK(!munmap(shared + 4096, 4096));
     CHECK(!munmap(copy, 4096) && !munmap(anon, 4096));
+
+    fd = memfd_create("sealed", MFD_ALLOW_SEALING);
+    CHECK(fd >= 0 && !ftruncate(fd, 4096) && write(fd, "s", 1) == 1);
+    int seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+    CHECK(!fcntl(fd, F_ADD_SEALS, seals) && fcntl(fd, F_GET_SEALS) == seals);
+    CHECK(write(fd, "x", 1) == -1 && errno == EPERM);
+    CHECK(mmap(NULL, 4096, rw, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM);
+    shared = mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(shared != MAP_FAILED && *shared == 's');
+    CHECK(mprotect(shared, 4096, rw) == -1);
+    copy = mmap(NULL, 4096, rw, MAP_PRIVATE, fd, 0);
+    CHECK(copy != MAP_FAILED);
+    *copy = 'x';
+    CHECK(*shared == 's' && !munmap(copy, 4096) && !munmap(shared, 4096));
+    CHECK(!close(fd));
 }
 
 static void credentials(void)
@@ -242,12 +366,60 @@ static void credentials(void)
     CHECK(!unlink(path));
 }
 
+static void pipe_flags(void)
+{
+    int ends[2];
+    CHECK(pipe(ends) == 0);
+    int alias = dup(ends[0]);
+    CHECK(alias >= 0);
+    CHECK(ioctl(alias, FIOCLEX) == 0);
+    CHECK(fcntl(alias, F_GETFD) == FD_CLOEXEC && fcntl(ends[0], F_GETFD) == 0);
+    CHECK(ioctl(alias, FIONCLEX) == 0 && fcntl(alias, F_GETFD) == 0);
+    int enabled = 1;
+    CHECK(ioctl(alias, FIONBIO, &enabled) == 0);
+    CHECK(fcntl(ends[0], F_GETFL) & O_NONBLOCK);
+    char c;
+    CHECK(read(ends[0], &c, 1) == -1 && errno == EAGAIN);
+    CHECK(ioctl(alias, FIONBIO, NULL) == -1 && errno == EFAULT);
+    enabled = 0;
+    CHECK(ioctl(ends[0], FIONBIO, &enabled) == 0 && !(fcntl(alias, F_GETFL) & O_NONBLOCK));
+    CHECK(!close(alias) && !close(ends[0]) && !close(ends[1]));
+}
+
+static void stack_mapping(void)
+{
+    FILE *maps = fopen("/proc/self/maps", "r");
+    CHECK(maps);
+    char line[4096];
+    unsigned long previous = 0;
+    unsigned stacks = 0;
+    while (fgets(line, sizeof line, maps)) {
+        unsigned long start, end;
+        CHECK(sscanf(line, "%lx-%lx", &start, &end) == 2);
+        CHECK(previous <= start && start < end);
+        previous = end;
+        if (strstr(line, "[stack]")) {
+            CHECK(start <= (uintptr_t)line && (uintptr_t)line < end);
+            CHECK(end - start >= 1024 * 1024);
+            ++stacks;
+        }
+    }
+    CHECK(stacks == 1 && !ferror(maps));
+    CHECK(!fclose(maps));
+}
+
 int main(void)
 {
+    stack_mapping();
+    pipe_flags();
     threads();
+    concurrent_poll();
+    epoll_and_waitpid();
     futexes();
     clone3_thread();
     memory();
+    private_memfd_code();
+    seal_after_unmap();
     credentials();
     puts("Linux threads memory credentials passed");
     return 0;

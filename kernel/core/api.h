@@ -21,6 +21,11 @@ union sys_record {
 };
 
 struct sys_context;
+struct once_link {
+    struct sys_context *call;
+    struct once_link *next, **previous;
+};
+
 struct sys_node;
 struct sys_runtime {
     struct vm_pool *vm;
@@ -33,6 +38,7 @@ struct sys_runtime {
     struct klock retirement;
     struct sys_node *candidates;
     struct sys_node *live;
+    struct sys_context *rechecks;
     bool collect, collecting;
     uint64_t next_id;
     /* 実機では待機中もsys_contextとCPU固有の退避領域を一体で保持する。
@@ -60,12 +66,16 @@ struct sys_context {
     struct pacha_regs regs;
     struct object *target;
     struct lock_guard access;
-    union sys_record in, out;
+    union sys_record in;
     /* wait.once は戻り値だけを返し、出力ページの固定と同時には使わない。
      * 固定記録は自己参照を持つので、待機をまたいで領域を移動させない。 */
     union {
-        struct user_span output;
         struct {
+            union sys_record out;
+            struct user_span output;
+        };
+        struct {
+            struct once_link links[PACHA_BATCH];
             struct fd_key keys[PACHA_BATCH];
             struct pacha_watch watches[PACHA_BATCH];
         };
@@ -73,9 +83,8 @@ struct sys_context {
     size_t written;
     uint64_t token, progress;
     struct ipc_result delivery;
-    struct subscription once;
-    uint64_t *observed[PACHA_BATCH];
-    uint32_t observed_count;
+    struct fd_table *once_table, *poll_table;
+    struct sys_context *recheck_next, **recheck_previous;
     bool pending, local, reap;
 };
 
@@ -95,6 +104,8 @@ int64_t sys_parallel(struct sys_context *, const struct pacha_regs *);
 bool sys_private_fault(struct sys_runtime *, struct task *, uint64_t va, unsigned access);
 int64_t sys_dispatch(struct sys_context *, const struct pacha_regs *);
 int64_t sys_resume(struct sys_context *);
+/* 編集区間の終了前、通知元のロックを解いてから呼ぶ。 */
+void sys_recheck_pending(struct sys_runtime *);
 void sys_abort(struct sys_context *);
 void sys_collect(struct sys_runtime *);
 void sys_collect_deferred(struct sys_runtime *);

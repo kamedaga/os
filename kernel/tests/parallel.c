@@ -333,6 +333,11 @@ static void resources(void)
 void test_parallel(void)
 {
     vm_setup();
+    edit_begin(&graph);
+    assert(!parallel_try_enter(&graph, 0) && !members[0].active);
+    edit_end(&graph);
+    assert(parallel_try_enter(&graph, 0));
+    parallel_leave(&graph, 0);
     ownership();
     resources();
     vm_teardown();

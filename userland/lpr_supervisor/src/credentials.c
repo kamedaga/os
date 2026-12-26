@@ -1,11 +1,14 @@
+#define _GNU_SOURCE
 #include "policy.h"
 #include "session_credentials.h"
 #include "../../filed/include/filed/derive.h"
 #include <errno.h>
+#include <sched.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <unistd.h>
 
 struct credentials *allocate_credentials(unsigned count)
 {
@@ -14,8 +17,16 @@ struct credentials *allocate_credentials(unsigned count)
         return NULL;
     }
 
-    c->memory = credential_memory(count, &c->ids);
-    if (c->memory < 0) {
+    c->snapshot = calloc(1, sizeof *c->snapshot);
+    if (!c->snapshot) {
+        free(c);
+        return NULL;
+    }
+    c->snapshot->refs = 1;
+    c->snapshot->exec_reader = PACHA_NO_FD;
+    c->snapshot->memory = credential_memory(count, &c->ids);
+    if (c->snapshot->memory < 0) {
+        free(c->snapshot);
         free(c);
 
         return NULL;
@@ -27,11 +38,27 @@ struct credentials *allocate_credentials(unsigned count)
     return c;
 }
 
+struct credentials *fork_credentials(const struct credentials *parent)
+{
+    struct credentials *c = malloc(sizeof *c);
+    if (!c) return NULL;
+    *c = (struct credentials){.refs = 1, .snapshot = parent->snapshot, .ids = parent->ids};
+    ++c->snapshot->refs;
+    return c;
+}
+
 struct credentials *initial_credentials(const struct lprs_start *start)
 {
-    struct credentials *c = allocate_credentials(0);
+    const struct file_credentials *inherited = start->inherited_identity
+        ? (const struct file_credentials *)LPRS_IDENTITY : NULL;
+    struct credentials *c = allocate_credentials(inherited ? inherited->count : 0);
     if (!c) {
         return NULL;
+    }
+
+    if (inherited) {
+        memcpy(c->ids, inherited, credential_bytes(inherited->count));
+        return c;
     }
 
     if (!memchr(start->security.context, 0, FILE_CONTEXT_BYTES) ||
@@ -81,7 +108,7 @@ void release_credentials(struct credentials *c)
         return;
     }
 
-    /* fork と clone で同じ登録を参照する間は失効させない。 */
+    /* 同一の通常登録を使う最後の参照を外してから失効させる。 */
     if (c->registration) {
         int error = file_revoke(LPRS_FILES, c->registration);
         if (error && error != -ENOENT) {
@@ -89,14 +116,20 @@ void release_credentials(struct credentials *c)
         }
     }
 
-    credential_unmap(c->ids, c->ids->count);
-    pacha_sys_fd_close(c->memory);
+    struct credential_snapshot *snapshot = c->snapshot;
+    if (!--snapshot->refs) {
+        if (snapshot->exec_reader >= 0) pacha_sys_fd_close(snapshot->exec_reader);
+        credential_unmap(c->ids, c->ids->count);
+        pacha_sys_fd_close(snapshot->memory);
+        if (snapshot->userns && !--snapshot->userns->refs) free(snapshot->userns);
+        free(snapshot);
+    }
     free(c);
 }
 
 int file_connection(struct credentials *c)
 {
-    return file_issue(LPRS_FILES, c->memory, c->ids->count, FILE_DERIVE, &c->registration);
+    return file_issue(LPRS_FILES, c->snapshot->memory, c->ids->count, FILE_DERIVE, &c->registration);
 }
 
 bool can_signal(const struct file_credentials *from, const struct file_credentials *to)
@@ -115,45 +148,65 @@ bool can_signal(const struct file_credentials *from, const struct file_credentia
     return effective == to->user.real || effective == to->user.saved;
 }
 
-bool in_group(const struct file_credentials *ids, unsigned gid)
+static bool supplementary_group(const struct file_credentials *ids, unsigned gid)
 {
-    if (ids->group.fs == gid) {
-        return true;
-    }
-
     for (unsigned i = 0; i < ids->count; ++i) {
         if (ids->groups[i] == gid) {
             return true;
         }
     }
-
     return false;
+}
+
+bool in_group(const struct file_credentials *ids, unsigned gid)
+{
+    return ids->group.fs == gid || supplementary_group(ids, gid);
+}
+
+bool can_access(const struct file_credentials *ids, unsigned uid, unsigned gid, int mode,
+                unsigned mask, bool real)
+{
+    unsigned user = real ? ids->user.real : ids->user.fs;
+    unsigned group = real ? ids->group.real : ids->group.fs;
+    unsigned allowed = mode;
+
+    /* 所有者に一致したらグループやその他の許可は参照しない。 */
+    if (user == uid) {
+        allowed >>= 6;
+    } else if (group == gid || supplementary_group(ids, gid)) {
+        allowed >>= 3;
+    }
+    if ((allowed & mask) == mask) {
+        return true;
+    }
+    if ((mask & X_OK) && !(mode & 0111)) {
+        return false;
+    }
+
+    /* 補助グループの照合は完了したので、検査用に固定長部分だけを使う。 */
+    struct file_credentials check;
+    if (real) {
+        check = *ids;
+        check.count = 0;
+        check.caps.effective = access_capabilities(ids);
+        ids = &check;
+    }
+    if (mask == R_OK && may_use_capability(ids, LC_DAC_READ_SEARCH)) {
+        return true;
+    }
+    return may_use_capability(ids, LC_DAC_OVERRIDE);
 }
 
 bool can_open(const struct file_credentials *ids, unsigned uid, unsigned gid, int mode,
               int flags)
 {
-    if (may_use_capability(ids, LC_DAC_OVERRIDE)) {
-        return true;
+    unsigned mask = R_OK | W_OK;
+    if ((flags & O_ACCMODE) == O_RDONLY) {
+        mask = R_OK;
+    } else if ((flags & O_ACCMODE) == O_WRONLY) {
+        mask = W_OK;
     }
-
-    /* 所有者に一致したら、グループやその他の許可は参照しない。 */
-    if (ids->user.fs == uid) {
-        mode >>= 6;
-    } else if (in_group(ids, gid)) {
-        mode >>= 3;
-    }
-
-    switch (flags & O_ACCMODE) {
-    case O_RDONLY:
-        return (mode & 4) || may_use_capability(ids, LC_DAC_READ_SEARCH);
-
-    case O_WRONLY:
-        return mode & 2;
-
-    default:
-        return (mode & 6) == 6;
-    }
+    return can_access(ids, uid, gid, mode, mask, false);
 }
 
 static bool holds_id(struct file_ids id, uint32_t value)
@@ -358,11 +411,15 @@ static int copy_groups(struct file_credentials *next, int fd)
 
 static int answer(struct ipc_inbox *box, int result, const struct credentials *c, int port)
 {
-    struct lprs_identity reply = {result, c ? c->ids->count : 0};
+    struct lprs_identity reply = {.result = result, .count = c ? c->ids->count : 0};
+    if (c && c->snapshot->userns) {
+        reply.private_users = 1;
+        reply.local_caps = c->snapshot->local_caps;
+    }
     struct pacha_message msg;
     ipc_message(&msg, &reply, sizeof reply);
     if (c) {
-        ipc_attach(&msg, c->memory, PACHA_R_READ);
+        ipc_attach(&msg, c->snapshot->memory, PACHA_R_READ);
     }
 
     if (port >= 0) {
@@ -377,13 +434,87 @@ void query_credentials(const struct credentials *c, struct ipc_inbox *box)
     answer(box, c ? 0 : -ESRCH, c, -1);
 }
 
+void inherit_userns(struct credentials *next, const struct credentials *old,
+                    struct linux_caps local_caps)
+{
+    struct user_namespace *ns = old->snapshot->userns;
+    if (!ns) return;
+    ++ns->refs;
+    next->snapshot->userns = ns;
+    next->snapshot->local_caps = local_caps;
+}
+
+/* 作成者は親で既に root かつ管理権限を持つ単一スレッドに限る。
+ * 追加の ID、補助グループ、入れ子の名前空間は未対応。 */
+static int new_userns(const struct credentials *old, bool threaded, struct credentials **out)
+{
+    const struct file_credentials *ids = old->ids;
+    const struct file_ids root = {0};
+    if (threaded) return -EINVAL;
+    if (old->snapshot->userns || ids->count || memcmp(&ids->user, &root, sizeof root) ||
+        memcmp(&ids->group, &root, sizeof root) || !may_use_capability(ids, LC_SYS_ADMIN) ||
+        !may_use_capability(ids, LC_SETUID) || !may_use_capability(ids, LC_SETGID))
+        return -EPERM;
+
+    struct credentials *next = allocate_credentials(0);
+    if (!next) return -ENOMEM;
+    struct user_namespace *ns = calloc(1, sizeof *ns);
+    if (!ns) {
+        release_credentials(next);
+        return -ENOMEM;
+    }
+    ns->refs = 1;
+    next->snapshot->userns = ns;
+    next->snapshot->local_caps = (struct linux_caps){
+        .bounding = LC_VALID, .effective = LC_VALID, .permitted = LC_VALID,
+        .no_new_privs = ids->caps.no_new_privs,
+    };
+    *next->ids = *ids;
+    next->ids->caps = (struct linux_caps){.no_new_privs = ids->caps.no_new_privs};
+    *out = next;
+    return 0;
+}
+
+/* Supervisor のイベントループで書込み権限と一回限りの設定を同時に検査。
+ * 対応する写像は 0 0 1 のみ。範囲を IPC で指定することはできない。 */
+int user_map(const struct credentials *caller, const struct credentials *target, int op)
+{
+    struct user_namespace *ns = target->snapshot->userns;
+    if (!op) return ns ? USER_MAP_PRIVATE | ns->maps : 0;
+    if (!ns || (op != USER_MAP_UID && op != USER_MAP_GID && op != USER_MAP_DENY_GROUPS))
+        return -EPERM;
+    if (ns->maps & op) return -EPERM;
+    if (op == USER_MAP_DENY_GROUPS && (ns->maps & USER_MAP_GID)) return -EPERM;
+    unsigned cap = op == USER_MAP_UID ? LC_SETUID : LC_SETGID;
+    if (caller->snapshot->userns) {
+        if (caller->snapshot->userns != ns ||
+            !(caller->snapshot->local_caps.effective & LC_BIT(cap))) return -EPERM;
+    } else if (!may_use_capability(caller->ids, cap)) return -EPERM;
+    ns->maps |= op;
+    return 0;
+}
+
 /* 照会、変更なし、拒否の場合は新しい記録を発行しない。
  * setgroups は件数が同じでも配列の中身が変わり得る。 */
-static int prepare_credentials(const struct file_credentials *old,
+static int prepare_credentials(const struct credentials *caller,
                                const struct lprs_change *request, int input_fd,
                                bool threaded, struct credentials **out)
 {
+    const struct file_credentials *old = caller->ids;
+    const struct user_namespace *ns = caller->snapshot->userns;
+    if (request->op == LPRS_CREDENTIALS && request->syscall == SYS_unshare) {
+        if (request->args[0] != CLONE_NEWUSER) return -EPERM;
+        return new_userns(caller, threaded, out);
+    }
+
     struct file_credentials header = *old;
+    if (ns && request->op == LPRS_CREDENTIALS && request->syscall == SYS_execve &&
+        (ns->maps & (USER_MAP_UID | USER_MAP_GID)) != (USER_MAP_UID | USER_MAP_GID))
+        return -EPERM;
+    bool local = ns && request->op == LPRS_CREDENTIALS &&
+                 (request->syscall == SYS_capset || request->syscall == SYS_prctl ||
+                  request->syscall == SYS_execve);
+    if (local) header.caps = caller->snapshot->local_caps;
     int result;
     if (request->op == LPRS_SET_ATTRIBUTE) {
         result = policy_attribute(&header, request->attribute, input_fd, threaded);
@@ -395,7 +526,13 @@ static int prepare_credentials(const struct file_credentials *old,
     }
 
     bool replace_groups = request->op == LPRS_CREDENTIALS && request->syscall == SYS_setgroups;
-    if (!replace_groups && !memcmp(old, &header, sizeof header)) {
+    struct linux_caps caps = caller->snapshot->local_caps;
+    if (local) {
+        caps = header.caps;
+        header.caps = (struct linux_caps){.no_new_privs = caps.no_new_privs};
+    }
+    if (!replace_groups && !memcmp(old, &header, sizeof header) &&
+        !memcmp(&caps, &caller->snapshot->local_caps, sizeof caps)) {
         return 0;
     }
 
@@ -404,6 +541,7 @@ static int prepare_credentials(const struct file_credentials *old,
         return -ENOMEM;
     }
 
+    inherit_userns(next, caller, caps);
     *next->ids = header;
     if (replace_groups) {
         result = copy_groups(next->ids, input_fd);
@@ -449,7 +587,7 @@ void change_credentials(struct credentials **slot, unsigned *mask, bool has_file
 
     struct credentials *next = NULL;
     int input_fd = has_input ? message->fd[0] : -1;
-    int result = prepare_credentials((*slot)->ids, &request, input_fd, threaded, &next);
+    int result = prepare_credentials(*slot, &request, input_fd, threaded, &next);
     if (!next) {
         answer(box, result, NULL, -1);
         return;

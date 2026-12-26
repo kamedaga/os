@@ -92,6 +92,21 @@ static void sequence(uint64_t boundary, uint32_t seed)
             model[i] = (struct expected){0};
             break;
         }
+        case 6: {
+            /* 予約・解除・移動を混ぜた後でも、最初の連続した空きを選ぶ。 */
+            unsigned first = i;
+            for (unsigned j = i; j < PAGES && j < first + len; ++j)
+                if (model[j].mapped)
+                    first = j + 1;
+            if (first + len > PAGES)
+                break;
+            struct vm_region r = { .placement = VM_HINT, .address = va, .length = len * P,
+                                   .ceiling = RW, .protection = RW, .private = true };
+            assert(space_map(&s, &r, 1, &id) == OK && id == start + first * P);
+            for (unsigned j = first; j < first + len; ++j)
+                model[j] = (struct expected){true, RW, 0};
+            break;
+        }
         default:
             if (!model[i].mapped || !(model[i].prot & VM_WRITE)) {
                 assert(space_fault(&s, va, VM_WRITE, &id) == (model[i].mapped ? DENIED : FAULT));

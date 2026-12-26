@@ -20,6 +20,7 @@ struct frame {
     struct frame *staged;
     struct memory_record *shares; /* このフレームを共有するPager側の記録。 */
     struct vm_entry *target;
+    struct vm_write_alias *writable; /* 共有ページの書込みを許した葉だけを逆引きする。 */
 };
 
 struct buddy {
@@ -49,8 +50,8 @@ struct frame *frame_at(const struct buddy *, const void *address);
 
 struct slab {
     struct buddy *pool;
-    struct slab_page *pages;
-    size_t stride;
+    struct slab_page *partial;
+    size_t stride, pages;
 };
 int slab_init(struct slab *, struct buddy *, size_t bytes);
 int slab_take(struct slab *, void **);

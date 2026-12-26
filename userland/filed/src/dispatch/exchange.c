@@ -67,14 +67,12 @@ int filed_exchange(filed_runtime_t *rt, struct filed_file *file, size_t size)
 {
     if (size < KB2_FILESYSTEM_REQUEST_SIZE || size > FILE_WINDOW)
         return -EINVAL;
-    /* 検査中に共有領域が更新されても、検査した要求だけをストレージへ送る。 */
-    unsigned char *wire = malloc(FILE_WINDOW);
-    if (!wire)
-        return -ENOMEM;
+    /* 検査中に共有領域が更新されても、検査した要求だけをストレージへ送る。
+     * rx_lock 下でのみ呼ばれるため静的作業領域を再利用する。 */
+    static unsigned char wire[FILE_WINDOW];
     memcpy(wire, file->window, size);
     int rc = exchange(rt, wire, size, file);
     if (rc > 0)
         memcpy(file->window, wire, rc);
-    free(wire);
     return rc;
 }

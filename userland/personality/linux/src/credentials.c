@@ -13,6 +13,7 @@ struct local_credentials {
     struct local_credentials *next;
     const struct file_credentials *ids;
     unsigned refs;
+    bool private_users, mapped;
     int port;
     uint64_t owner;
 };
@@ -25,6 +26,17 @@ static unsigned creation_mask = 0022;
 const struct file_credentials *current_credentials(void)
 {
     return current->ids;
+}
+
+int current_user_maps(void)
+{
+    if (!current->private_users) return 0;
+    /* 両方の写像が確定すれば以降の照会に IPC は不要。 */
+    const int ready = USER_MAP_PRIVATE | USER_MAP_UID | USER_MAP_GID;
+    if (current->mapped) return ready;
+    int maps = job_call(LPRS_USER_MAP, process_id(), 0);
+    if (maps >= 0 && (maps & ready) == ready) current->mapped = true;
+    return maps;
 }
 
 struct local_credentials *credentials_share(void)
@@ -63,6 +75,28 @@ void credentials_enter(struct local_credentials *c)
 {
     credentials_release(current);
     current = c;
+}
+
+uint64_t credentials_owner(void)
+{
+    return current->owner;
+}
+
+/* fork の準備から clone まで runtime_lock を保持する。親の通し番号は
+ * 消費せず、子だけがこの番号で新しい登録を選択する。 */
+uint64_t credentials_child_owner(void)
+{
+    return last_owner + 1;
+}
+
+void credentials_fork_port(int port)
+{
+    if (port < 0) return;
+    pacha_sys_fd_close(current->port);
+    current->port = port;
+    current->owner = credentials_child_owner();
+    last_owner = current->owner;
+    credentials_select();
 }
 
 void credentials_after_fork(void)
@@ -104,7 +138,7 @@ static const struct file_credentials *snapshot(const struct ipc_inbox *box, unsi
     return ids;
 }
 
-int read_credentials(int pid, int tid, const struct file_credentials **out)
+int read_credentials(int pid, int tid, const struct file_credentials **out, struct lprs_identity *info)
 {
     if (reserve_handles(2)) {
         return -EMFILE;
@@ -125,6 +159,7 @@ int read_credentials(int pid, int tid, const struct file_credentials **out)
     }
 
     if (!reply.result) {
+        if (info) *info = reply;
         *out = snapshot(&box, reply.count);
         if (!*out) {
             reply.result = -ENOMEM;
@@ -143,7 +178,9 @@ void credentials_init(void)
         _Exit(126);
     }
 
-    int error = read_credentials(process_id(), thread_id(), &current->ids);
+    struct lprs_identity info = {0};
+    int error = read_credentials(process_id(), thread_id(), &current->ids, &info);
+    current->private_users = info.private_users;
     if (error) {
         _Exit(126);
     }
@@ -190,6 +227,8 @@ static void install_credentials(struct local_credentials *next, struct ipc_inbox
 
 static long change(const struct lprs_change *req, int input_fd)
 {
+    int prepared = __pacha_files_prepare_change();
+    if (prepared) return prepared;
     if (reserve_handles(3)) {
         return -EMFILE;
     }
@@ -215,6 +254,7 @@ static long change(const struct lprs_change *req, int input_fd)
     }
 
     if (!reply.result && box.delivery.message.count) {
+        next->private_users = reply.private_users;
         install_credentials(next, &box, reply.count);
     } else {
         free(next);
@@ -259,38 +299,6 @@ int credentials_exec(void)
     return change(&(struct lprs_change){.op = LPRS_CREDENTIALS, .syscall = SYS_execve}, -1);
 }
 
-/* 配列が複数の写像にまたがる場合も、書き出す前に全範囲を調べる。
- * ゲストからの mmap と munmap は同じ runtime_lock を使う。 */
-static bool accessible(const void *ptr, size_t bytes, unsigned permission)
-{
-    uintptr_t at = (uintptr_t)ptr;
-    if (!bytes) {
-        return true;
-    }
-
-    if (!at || bytes > UINTPTR_MAX - at) {
-        return false;
-    }
-
-    uintptr_t end = at + bytes;
-    while (at < end) {
-        struct pacha_region region;
-        struct pacha_value address = {at};
-        int error = pacha_sys_memory_query(PACHA_LIBC_SELF, address, &region);
-        if (error || !region.id || region.end <= at) {
-            return false;
-        }
-
-        if (!(region.protection & permission)) {
-            return false;
-        }
-
-        at = region.end;
-    }
-
-    return true;
-}
-
 static long set_groups(unsigned count, const uint32_t *list)
 {
     if (!capable(current->ids, LC_SETGID)) {
@@ -301,7 +309,7 @@ static long set_groups(unsigned count, const uint32_t *list)
         return -EINVAL;
     }
 
-    if (!accessible(list, count * sizeof *list, PACHA_VM_READ)) {
+    if (!guest_accessible(list, count * sizeof *list, PACHA_VM_READ)) {
         return -EFAULT;
     }
 
@@ -337,7 +345,7 @@ static long cap_set(int tid, const lpr_linux_capability_data_t *data, unsigned w
         return -EPERM;
     }
 
-    if (!accessible(data, words * sizeof *data, PACHA_VM_READ)) {
+    if (!guest_accessible(data, words * sizeof *data, PACHA_VM_READ)) {
         return -EFAULT;
     }
 
@@ -361,7 +369,7 @@ static long cap_get(int tid, lpr_linux_capability_data_t *data, unsigned words)
         return -EINVAL;
     }
 
-    if (!accessible(data, words * sizeof *data, PACHA_VM_WRITE)) {
+    if (!guest_accessible(data, words * sizeof *data, PACHA_VM_WRITE)) {
         return -EFAULT;
     }
 
@@ -394,7 +402,7 @@ static long cap_get(int tid, lpr_linux_capability_data_t *data, unsigned words)
 static long cap_call(lpr_linux_capability_header_t *head, lpr_linux_capability_data_t *data,
                      bool set)
 {
-    if (!accessible(head, sizeof *head, PACHA_VM_READ)) {
+    if (!guest_accessible(head, sizeof *head, PACHA_VM_READ)) {
         return -EFAULT;
     }
 
@@ -411,7 +419,7 @@ static long cap_call(lpr_linux_capability_header_t *head, lpr_linux_capability_d
         break;
 
     default:
-        if (!accessible(head, sizeof head->version, PACHA_VM_WRITE)) {
+        if (!guest_accessible(head, sizeof head->version, PACHA_VM_WRITE)) {
             return -EFAULT;
         }
 
@@ -433,9 +441,9 @@ static long cap_call(lpr_linux_capability_header_t *head, lpr_linux_capability_d
 
 static long get_ids(struct file_ids ids, unsigned *real, unsigned *effective, unsigned *saved)
 {
-    if (!accessible(real, sizeof *real, PACHA_VM_WRITE) ||
-        !accessible(effective, sizeof *effective, PACHA_VM_WRITE) ||
-        !accessible(saved, sizeof *saved, PACHA_VM_WRITE)) {
+    if (!guest_accessible(real, sizeof *real, PACHA_VM_WRITE) ||
+        !guest_accessible(effective, sizeof *effective, PACHA_VM_WRITE) ||
+        !guest_accessible(saved, sizeof *saved, PACHA_VM_WRITE)) {
         return -EFAULT;
     }
 
@@ -457,7 +465,7 @@ static long get_groups(const struct file_credentials *ids, int capacity, uint32_
     }
 
     size_t bytes = ids->count * sizeof *groups;
-    if (!accessible(groups, bytes, PACHA_VM_WRITE)) {
+    if (!guest_accessible(groups, bytes, PACHA_VM_WRITE)) {
         return -EFAULT;
     }
 
@@ -479,6 +487,19 @@ long credential_call(registers *r)
         .args = {r->rdi, r->rsi, r->rdx, r->r10, r->r8},
     };
 
+    /* root だけを写像できる。未設定中は親側の ID を公開しない。 */
+    if (current->private_users &&
+        (n == SYS_getuid || n == SYS_geteuid || n == SYS_getgid || n == SYS_getegid ||
+         n == SYS_getresuid || n == SYS_getresgid)) {
+        int maps = current_user_maps();
+        if (maps < 0) return maps;
+        bool group = n == SYS_getgid || n == SYS_getegid || n == SYS_getresgid;
+        unsigned id = mapped_id(maps, group ? USER_MAP_GID : USER_MAP_UID, 0);
+        if (n == SYS_getresuid || n == SYS_getresgid)
+            return get_ids((struct file_ids){id, id, id, id}, (void *)r->rdi, (void *)r->rsi,
+                           (void *)r->rdx);
+        return id;
+    }
     switch (n) {
     case SYS_capget:
     case SYS_capset:

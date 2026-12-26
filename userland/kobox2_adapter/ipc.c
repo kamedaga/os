@@ -117,9 +117,34 @@ int ph_ipc_notify_consume(int fd)
     return status(pacha_invoke(PACHA_SYS_IPC, PACHA_IPC_TAKE, fd, &take, sizeof take, &bits, sizeof bits));
 }
 
+int ph_ipc_notify_wait(int fd, uint64_t deadline)
+{
+    if (fd < 0) return -EINVAL;
+    struct pacha_take take = {.mask = 1, .deadline = deadline};
+    uint64_t bits;
+    int rc;
+    do {
+        rc = pacha_invoke(PACHA_SYS_IPC, PACHA_IPC_TAKE, fd, &take, sizeof take, &bits, sizeof bits);
+    } while (rc == PACHA_CANCELLED);
+    return status(rc);
+}
+
 static int close_fd(int fd)
 {
     return status(pacha_invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, fd, NULL, 0, NULL, 0));
+}
+
+int ph_ipc_notice_open(void)
+{
+    struct pacha_alloc create = {{PACHA_NO_FD, 0, PACHA_R_SEND | PACHA_R_WAIT}, 1};
+    int fd = pacha_invoke(PACHA_SYS_IPC, PACHA_IPC_ENDPOINT, PACHA_NO_FD,
+                          &create, sizeof create, NULL, 0);
+    return fd < 0 ? status(fd) : fd;
+}
+
+int ph_ipc_notice_close(int fd)
+{
+    return close_fd(fd);
 }
 
 int ph_ipc_packet_release(struct ph_ipc_packet *packet)
@@ -232,6 +257,43 @@ int ph_ipc_wait(const int *fds, size_t count, unsigned writable, unsigned readab
     do {
         rc = pacha_invoke(PACHA_SYS_WAIT, PACHA_WAIT_ONCE, PACHA_NO_FD,
                           &wait, sizeof wait, NULL, 0);
+    } while (rc == PACHA_CANCELLED);
+    if (rc == PACHA_AGAIN || rc == PACHA_TIMEOUT) return 0;
+    return rc < 0 ? status(rc) : rc;
+}
+
+int ph_wait_set_open(void)
+{
+    struct pacha_create create = {PACHA_NO_FD, 0, PACHA_R_CONTROL | PACHA_R_WAIT};
+    int rc = pacha_invoke(PACHA_SYS_WAIT, PACHA_WAIT_BIND, PACHA_NO_FD,
+                          &create, sizeof create, NULL, 0);
+    return rc < 0 ? status(rc) : rc;
+}
+
+int ph_wait_set_close(int set)
+{
+    return set < 0 ? 0 : close_fd(set);
+}
+
+int ph_wait_set_control(int set, uint32_t op, int fd, uint32_t conditions, uint64_t cookie)
+{
+    struct pacha_watch_control ctrl = {
+        .operation = op, .fd = fd, .conditions = conditions, .cookie = cookie,
+    };
+    int rc = pacha_invoke(PACHA_SYS_WAIT, PACHA_WAIT_CONTROL, set,
+                          &ctrl, sizeof ctrl, NULL, 0);
+    return rc < 0 ? status(rc) : 0;
+}
+
+int ph_wait_set_next(int set, struct ph_wait_event *events, size_t max_events, uint64_t deadline)
+{
+    if (!events || !max_events || max_events > PACHA_BATCH) return -EINVAL;
+    _Static_assert(sizeof(struct ph_wait_event) == sizeof(struct pacha_event), "wait event size");
+    struct pacha_value arg = {deadline};
+    int rc;
+    do {
+        rc = pacha_invoke(PACHA_SYS_WAIT, PACHA_WAIT_NEXT, set,
+                          &arg, sizeof arg, events, max_events * sizeof *events);
     } while (rc == PACHA_CANCELLED);
     if (rc == PACHA_AGAIN || rc == PACHA_TIMEOUT) return 0;
     return rc < 0 ? status(rc) : rc;

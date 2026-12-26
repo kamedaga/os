@@ -14,6 +14,7 @@ struct publication {
     uint32_t count;
 };
 
+bool parallel_try_enter(struct publication *, uint32_t cpu);
 void parallel_enter(struct publication *, uint32_t cpu);
 void parallel_leave(struct publication *, uint32_t cpu);
 void edit_begin(struct publication *);

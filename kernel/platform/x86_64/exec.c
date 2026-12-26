@@ -61,6 +61,7 @@ int64_t replace_image(struct sys_context *c)
         owner->storage = t->space;
         old->storage = image->space;
         struct execution *state = (struct execution *)c;
+        state->domain = (struct domain){0};
         state->signals = (struct signal_context){0};
         page_zero(state->xstate, sizeof state->xstate);
         state->initialized = false;

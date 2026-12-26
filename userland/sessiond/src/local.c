@@ -49,6 +49,7 @@ int local_start(struct local_manager *local, struct session *s, int files, int t
     struct local_info info = {
         .image_size = here ? here->image_size : (size_t)(local_end - local_image),
         .files = files >= 0, .terminal = terminal >= 0,
+        .network = s->network >= 0,
     };
     strcpy(info.name, s->profile->name);
     struct capsule_blob blob = {LOCAL_INFO, &info, sizeof info};
@@ -68,8 +69,15 @@ int local_start(struct local_manager *local, struct session *s, int files, int t
     }
     if (!rc && info.files) rc = capsule_grant(&spec, files, FILES_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
     if (!rc && info.terminal) rc = capsule_grant(&spec, terminal, PTMX_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
+    if (!rc && info.network) {
+        rc = capsule_grant(&spec, s->network, NETWORK_GRANT, PACHA_R_CALL | PACHA_R_TRANSFER);
+    }
+    if (!rc && info.network) {
+        rc = capsule_grant(&spec, network_creator, NETWORK_CREATOR,
+                           PACHA_R_CALL | PACHA_R_TRANSFER);
+    }
     struct capsule_port ports[] = {
-        {SESSIONS_CONTROL, 8, PACHA_R_CALL | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT},
+        {SESSIONS_CONTROL, 32, PACHA_R_SEND | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT},
         {QUERY_PORT, 4, PACHA_R_CALL | PACHA_R_TRANSFER, PACHA_R_RECV | PACHA_R_WAIT},
     };
     int clients[2];

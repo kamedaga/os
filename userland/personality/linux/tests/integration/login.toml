@@ -22,5 +22,7 @@ program = "/bin/login"
 supervisor_bytes = 8388608
 supervisor_pages = 2048
 workload_bytes = 16777216
-workload_pages = 8192
+# ログイン中のシェル、認証プロセス、起動したコマンドで 128 MiB を共有する。
+# 新しく作る Capsule の既定値は上の shell プロファイルで決まる。
+workload_pages = 32768
 ready_timeout_ms = 6000

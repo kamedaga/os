@@ -11,6 +11,9 @@ enum {
 };
 static volatile uint32_t *local;
 static uint64_t physical;
+/* BSPが選び、preparedの公開後にAPも同じ方法でローカルAPICを扱う。
+ * MADTと外部割込みの物理宛先は従来どおり8ビットに制限する。 */
+static bool x2apic;
 static uint64_t origin, ticks_per_ms, apic_per_ms;
 
 static void out(uint16_t port, uint8_t value)
@@ -25,21 +28,31 @@ static uint8_t in(uint16_t port)
     return v;
 }
 
+static uint64_t msr(uint32_t id)
+{
+    uint32_t low, high;
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(id) : "memory");
+    return (uint64_t)high << 32 | low;
+}
+
+static void set_msr(uint32_t id, uint64_t value)
+{
+    __asm__ volatile("wrmsr" : : "c"(id), "a"((uint32_t)value), "d"((uint32_t)(value >> 32)) : "memory");
+}
+
 static uint32_t read_reg(unsigned offset)
 {
+    if (x2apic)
+        return (uint32_t)msr(0x800 + offset / 16);
     return local[offset / 4];
 }
 
 static void write_reg(unsigned offset, uint32_t value)
 {
-    local[offset / 4] = value;
-}
-
-static uint64_t msr(uint32_t id)
-{
-    uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(id));
-    return (uint64_t)high << 32 | low;
+    if (x2apic)
+        set_msr(0x800 + offset / 16, value);
+    else
+        local[offset / 4] = value;
 }
 
 void apic_init(uint32_t index)
@@ -50,8 +63,22 @@ void apic_init(uint32_t index)
         (base & ~UINT64_C(4095)) != physical ||
         ((msr(0x277) >> 24) & 255) != 0)
         user_stop(INVALID);
-    if (read_reg(ID) >> 24 != lapic_ids[index] || ((read_reg(VERSION) >> 16) & 255) < 3)
+    if (local[ID / 4] >> 24 != lapic_ids[index] || ((local[VERSION / 4] >> 16) & 255) < 3)
         user_stop(IO);
+    /* 切替前のAPでは、BSPの選択にかかわらず上の検査にMMIOを使う。
+     * 有効化後はMMIOを参照できないので、以降のアクセスはヘルパーに限る。 */
+    uint32_t leaf = 1, features;
+    __asm__ volatile("cpuid" : "+a"(leaf), "=c"(features) : : "ebx", "edx");
+    bool supported = (features & (1u << 21)) != 0;
+    if (!index)
+        x2apic = supported;
+    if (x2apic) {
+        if (!supported)
+            user_stop(INVALID);
+        set_msr(0x1b, base | 0x400);
+        if (read_reg(ID) != lapic_ids[index])
+            user_stop(INVALID);
+    }
     write_reg(TPR, 0);
     write_reg(LINT0, MASK);
     write_reg(LINT1, MASK);
@@ -201,6 +228,13 @@ void pit_verify(void)
 
 void send_ipi(uint32_t index, unsigned vector)
 {
+    if (x2apic) {
+        /* x2APICのWRMSRは通常の直列化を保証しない。キューや退去要求の
+         * 公開を済ませてから宛先とベクトルを一回のICR書込みで送る。 */
+        __asm__ volatile("mfence; lfence" ::: "memory");
+        set_msr(0x800 + ICR / 16, ((uint64_t)lapic_ids[index] << 32) | vector | (1 << 14));
+        return;
+    }
     /* ICR上位を書き換える前に前回の送出を確認する。送出完了は受信確認ではない。 */
     if (read_reg(ICR) & DELIVERY_PENDING) {
         uint64_t until = now() + 500000000;
@@ -314,6 +348,12 @@ uint64_t now(void)
     return delta / ticks_per_ms * 1000000 + delta % ticks_per_ms * 1000000 / ticks_per_ms;
 }
 
+/* 校正中はマスクし、以後はCPUごとに同じ割込みベクトルを使い続ける。 */
+void clock_enable(void)
+{
+    write_reg(TIMER, IRQ_CLOCK);
+}
+
 void clock_arm(uint64_t deadline)
 {
     if (deadline == UINT64_MAX) {
@@ -323,6 +363,5 @@ void clock_arm(uint64_t deadline)
     uint64_t time = now();
     uint64_t ns = deadline > time ? deadline - time : 1;
     uint32_t count = apic_countdown(ns, apic_per_ms);
-    write_reg(TIMER, IRQ_CLOCK);
     write_reg(INITIAL, count);
 }

@@ -92,19 +92,27 @@ def verify(log, cpus, *, permissive=False):
         raise RuntimeError("Unexpected session failure")
 
 
-def fixture(tree, alpine):
+def fixture(tree, alpine, *, clang=False, cli=False):
+    # 開発用イメージでは musl-dev と同じリポジトリのローダーを使う。
+    if clang or cli:
+        import clang_fixture
+        clang_fixture.install(tree, alpine.resolve(), cli=cli)
     for name in ("bin", "lib", "proc", "dev", "sys"):
         (tree / name).mkdir(parents=True, exist_ok=True)
     (tree / "dev/provider").write_bytes(b"published")
     (tree / "dev/zero").write_bytes(b"shadowed")
+    # busybox-binsh の絶対リンクをホスト側でたどらず、ラベル用の独立した ELF を置く。
+    if (tree / "bin/sh").is_symlink():
+        (tree / "bin/sh").unlink()
     shutil.copy(alpine / "bin/busybox", tree / "bin/sh")
-    shutil.copy(alpine / "lib/ld-musl-x86_64.so.1", tree / "lib")
+    if not (clang or cli):
+        shutil.copy(alpine / "lib/ld-musl-x86_64.so.1", tree / "lib")
     subprocess.run(["musl-gcc", "-fPIC", "-shared", "-o", tree / "lib/libprobe.so",
                     tests / "library.c"], check=True)
     subprocess.run(["musl-gcc", "-fPIE", "-pie", "-o", tree / "bin/check", tests / "check.c",
                     "-L", tree / "lib", "-lprobe"], check=True)
     subprocess.run(["musl-gcc", "-fPIE", "-pie", "-o", tree / "bin/semantics", tests / "semantics.c"], check=True)
-    for name in ("runtime", "credentials"):
+    for name in ("runtime", "credentials", "ptys"):
         subprocess.run(["musl-gcc", "-fPIE", "-pie", "-pthread", "-o", tree / "bin" / name,
                         tests / f"{name}.c"], check=True)
     subprocess.run(["musl-gcc", "-fPIE", "-pie", "-o", tree / "bin/pseudofs", tests / "pseudofs.c"], check=True)
@@ -180,15 +188,30 @@ def install_privileges(image, *, console=False):
         disk.edit_ext4(image, commands)
 
 
-def prepare(interactive=False, *, permissive=False, login=False):
+def prepare(interactive=False, *, permissive=False, login=False, hwsim=False, ssh=False, clang=False, cli=False):
     if not pci or not Path(pci).is_dir():
         raise SystemExit("Set KOBOX_STORAGE_PACKAGE to the PCI storage package directory")
     if not os.environ.get("LPR_ALPINE"):
         raise SystemExit("Set LPR_ALPINE to an Alpine rootfs directory")
     alpine = Path(os.environ["LPR_ALPINE"])
+    network = os.environ.get("KOBOX_NETWORK_PACKAGE") if interactive else None
     base = build.out / ("linux-audit" if permissive else "linux-boot")
     if interactive:
         base = build.out / ("linux-login" if login else "linux-console")
+    if network:
+        base = build.out / ("linux-network-login" if login else "linux-network")
+    if hwsim:
+        base = build.out / "linux-hwsim"
+    if ssh:
+        if not login or not network:
+            raise ValueError("SSH server requires a network login image")
+        base = build.out / "linux-ssh"
+    size_mib = 96 if network else 64
+    if clang or cli:
+        if not login or not network or hwsim or ssh or (clang and cli):
+            raise ValueError("Developer rootfs requires a network login image")
+        base = build.out / ("linux-cli" if cli else "linux-clang")
+        size_mib = 1024 if cli else 768
     if login and (not interactive or os.getenv("PACHA_DUAL_TEST") == "1"):
         raise ValueError("Login requires a single interactive console")
     module = base / "storage.bootfs"
@@ -205,7 +228,7 @@ def prepare(interactive=False, *, permissive=False, login=False):
         if interactive:
             build_lpr.link(build, build.out / "lpr.elf")
         else:
-            with patch.dict(os.environ, PACHAOS_MUSL_EXTRA_LINK_FLAGS="-Wl,--wrap=file_direct_call"):
+            with patch.dict(os.environ, PACHAOS_MUSL_EXTRA_LINK_FLAGS="-Wl,--wrap=file_direct_call_split"):
                 build_lpr.link(build, build.out / "lpr-test.elf", [tests / "queue.c"])
         if interactive:
             core = os.environ.get("KOBOX_PTY_CORE", build.repo / ".artifacts/termd-native/core.so")
@@ -218,12 +241,37 @@ def prepare(interactive=False, *, permissive=False, login=False):
         catalog = "dual-sessions.toml" if dual else "console.toml"
         if login:
             catalog = "login.toml"
+        if ssh:
+            catalog = "ssh.toml"
         profiles = builder["parse"](tests / (catalog if interactive else "profiles.toml"))
+        if hwsim:
+            # AP と端末を同時起動する。特権 exec 中は旧 Task と新しい ELF が共存する。
+            profiles["shell"]["workload_pages"] = 32768
+            profiles["shell"]["supervisor_pages"] = 8192
+        if clang or cli:
+            # 開発ツールの並列実行に備えて、親子で 1 GiB を共有する。
+            profiles["login"]["workload_pages"] = (1 << 30) // 4096
+            profiles["login"]["workload_bytes"] = 64 << 20
+        if cli:
+            profiles["login"]["program"] = "/bin/login-init"
         builder["link"](profiles, build.out / "linux-sessions.elf")
         desktop = "dual.toml" if dual else "interactive.toml"
+        if network:
+            desktop = "network.toml"
+            sys.path.insert(0, str(userland / "netd"))
+            import build_netd
+            build_netd.link(build.out / "netd.elf")
+            subprocess.run(["bash", adapter / "build-sandbox.sh", build.out / "net-sandbox.elf",
+                            "--net"], check=True, cwd=build.repo)
         plan = build.parse(tests / (desktop if interactive else "boot.toml"))
+        if clang or cli:
+            # 未使用の委譲枠も親からは使えない。2 GiB VM でストレージの
+            # 384 MiB を全て使えるよう、Supervisor と他の Capsule に 128 MiB を足す。
+            plan.services["sessiond"]["sessions"]["pages"] = (
+                profiles["login"]["workload_pages"] + (128 << 20) // 4096
+            )
         build.build(plan, root)
-        fixture(base / "fixture", alpine)
+        fixture(base / "fixture", alpine, clang=clang, cli=cli)
         if interactive:
             subprocess.run(["musl-gcc", "-fPIE", "-pie", "-o", base / "fixture/bin/jobprobe",
                             tests / "jobprobe.c"], check=True)
@@ -248,27 +296,54 @@ def prepare(interactive=False, *, permissive=False, login=False):
         if login:
             import login_fixture
             login_fixture.install(base / "fixture")
+            if cli:
+                shutil.copy(tests / "cli_locks.c", base / "fixture/locks.c")
+                for name in ("fsgsbase", "signal_wait"):
+                    subprocess.run(["musl-gcc", "-O2", "-fPIE", "-pie", "-o", base / "fixture/bin" / name,
+                                    tests / f"{name}.c"], check=True)
+                # Linux UAPI のみホストから取り、libc のヘッダーは musl を優先する。
+                subprocess.run(["musl-gcc", "-static", "-O2", "-pthread",
+                                "-idirafter", "/usr/include", "-idirafter", "/usr/include/x86_64-linux-gnu",
+                                tests.parent / "seccomp_guest_test.c", "-o", base / "fixture/bin/seccomp-test"],
+                               check=True)
+                subprocess.run(["musl-gcc", "-fPIE", "-pie", "-o", base / "fixture/bin/login-init",
+                                tests / "login_init.c"], check=True)
+        if network:
+            import network_fixture
+            network_fixture.install(base / "fixture")
+            if hwsim:
+                network_fixture.install_wireless(base / "fixture", build.repo / ".artifacts")
         prefix = "/srv/kobox2/storage"
         files = [f"{prefix}/sandbox.elf={sandbox}"]
         if not interactive:
             privilege_fixture(base / "fixture")
 
         rules = [tests / ("login.cil" if login else "labels.cil")]
+        if ssh:
+            import ssh_fixture
+            ssh_fixture.install(base / "fixture")
+            rules.append(tests / "ssh.cil")
         marker = base / "fixture/permissive-test"
         marker.unlink(missing_ok=True)
         if permissive:
             marker.touch()
-        args = disk.prepare(base, root, files, permissive=permissive, rules=rules)
+        args = disk.prepare(base, root, files, permissive=permissive, rules=rules,
+                            size_mib=size_mib)
         if not interactive:
             install_privileges(base / "fixture.img")
         if login:
             disk.edit_ext4(base / "fixture.img", login_fixture.ownership(base / "fixture"))
+        if hwsim:
+            network_fixture.grant_wireless(disk, base)
         pkg = Path(pci).resolve()
         files += [f"{prefix}/{f.relative_to(pkg)}={f}" for f in sorted(pkg.rglob("*")) if f.is_file()]
+        if network:
+            files.extend(network_fixture.boot_files(build, adapter, base / "fixture", network))
         manifest.write_text("\n".join(files) + "\n")
         subprocess.run(["go", "run", "./cmd/bootfs-image", "-manifest", manifest, "-output", module],
                        cwd=build.repo / "pack", check=True)
-    with patch.dict(os.environ, PACHA_BOOT_PCI_SERIAL="1" if interactive else "0"):
+    with patch.dict(os.environ, PACHA_BOOT_PCI_SERIAL="1" if interactive else "0",
+                    PACHA_BOOT_NETWORK="1" if network else "0"):
         image = run.build(False, smoke=False, initial_elf=elf, supervisor=True, module=module, storage=True)
     return image, args
 

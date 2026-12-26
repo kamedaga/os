@@ -3,25 +3,46 @@
 #define PH_ARENA_LAZY 1
 #define PH_SANDBOX_FS 1
 #include "../image.c"
-static long native_status;
-long pacha_syscall3(uint64_t nr,uint64_t address,uint64_t bytes,uint64_t advice) {
- assert(nr==PACHA_VM_SYSCALL_MADVISE && address==0x102000 && bytes==3*4096 && advice==PACHA_VM_MADV_POPULATE_WRITE);
- return native_status;
+
+static unsigned char ram[16 * PH_PAGE_SIZE];
+static int native_status;
+static unsigned calls;
+
+int ph_drop_ram(int fd, uint64_t offset, uint64_t size)
+{
+    assert(fd == 60 && offset == 2 * PH_PAGE_SIZE && size == 3 * PH_PAGE_SIZE);
+    ++calls;
+    return native_status;
 }
-long pacha_syscall4(uint64_t nr,uint64_t fd,uint64_t ptr,uint64_t count,uint64_t flags) {
- assert(nr==PACHA_FD_SYSCALL_VMO_DISCARD && fd==60 && count==1 && !flags);
- const struct pacha_vmo_discard_range *r=(void *)(uintptr_t)ptr;
- assert(r->first_page==2 && r->page_count==3);return native_status;
-}
-int main(void) {
- struct ph_image image={.ram_fd=60,.ram_size=16*4096,.direct=(void *)0x100000};
- struct kobox_linux_memory_range range={2,3};
- for(unsigned i=0;i<=PACHA_SYSCALL_ERR_MAP;i++) {
-  native_status=i;
-  assert(memory_populate(&image,2,3)==-(int)i);
-  assert(memory_discard(&image,&range,1)==-(int)i);
- }
- assert(memory_populate(&image,16,1)==PACHA_ERR_INVALID);
- assert(memory_populate(&image,15,2)==PACHA_ERR_INVALID);
- puts("resident adapter: actual MADV_POPULATE_WRITE/discard bridge, raw ALLOC/MAP/INVALID/NOT_READY status and bounds PASS");
+
+int main(void)
+{
+    const size_t mib = 1ul << 20;
+    assert(disk_resident_size(38 * mib, 384 * mib, 2048 * mib) == 256 * mib);
+    assert(disk_resident_size(38 * mib, 384 * mib, 4096 * mib) == 384 * mib);
+    assert(disk_resident_size(38 * mib, 2048 * mib, 8192 * mib) == 1024 * mib);
+    assert(disk_resident_size(38 * mib, 384 * mib, 519 * mib) == 64 * mib);
+    assert(disk_resident_size(38 * mib, 128 * mib, 2048 * mib) == 128 * mib);
+    assert(disk_resident_size(38 * mib, 384 * mib, 0) == 38 * mib);
+    assert(disk_resident_size(160 * mib, 384 * mib, 1024 * mib) == 160 * mib);
+    struct ph_image image = {.ram_fd = 60, .ram_size = sizeof ram, .direct = ram};
+    ram[2 * PH_PAGE_SIZE] = 42;
+    assert(!memory_populate(&image, 2, 3));
+    assert(ram[2 * PH_PAGE_SIZE] == 42);
+    assert(!memory_populate(&image, 15, 1));
+    assert(memory_populate(&image, 16, 1) == PACHA_ERR_INVALID);
+    assert(memory_populate(&image, 15, 2) == PACHA_ERR_INVALID);
+    assert(memory_populate(&image, 0, 0) == PACHA_ERR_INVALID);
+
+    /* 全区間の検証が済む前に先頭だけを破棄してはならない。 */
+    struct kobox_linux_memory_range ranges[] = {{2, 3}, {4, 1}};
+    assert(memory_discard(&image, ranges, 2) == PACHA_ERR_INVALID);
+    assert(!calls);
+    for (int i = 0; i <= PACHA_SYSCALL_ERR_MAP; ++i) {
+        native_status = -i;
+        unsigned before = calls;
+        assert(memory_discard(&image, ranges, 1) == native_status);
+        assert(calls == before + 1);
+    }
+    puts("resident adapter: populate bounds, discard validation and status PASS");
 }

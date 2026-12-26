@@ -3,7 +3,8 @@
 
 /* libcの標準ストリームが0〜2を使う。自己Taskはローダーが別の枠に設定する。 */
 enum { PACHA_LIBC_SELF = 3, PACHA_READY_FD = 4, PACHA_BOOT_MODULE = 5, PACHA_BOOT_STORAGE = 6,
-       PACHA_BOOT_JOB = 7, PACHA_BOOT_FACTORY = 8 };
+       PACHA_BOOT_JOB = 7, PACHA_BOOT_FACTORY = 8, PACHA_BOOT_NETWORK = 11, PACHA_BOOT_GPU = 12,
+       PACHA_BOOT_KEYBOARD = 13, PACHA_BOOT_MOUSE = 14 };
 
 /* 親が登録したFileD利用端の、子Task内でのFD番号。 */
 #define AT_PACHA_FILED 0x50410001u

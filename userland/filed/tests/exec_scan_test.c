@@ -6,6 +6,51 @@
 #include <stdlib.h>
 #include <string.h>
 #include <patch_scan.h>
+#include <personality/zpoline_opcodes.h>
+
+static void plan_boundaries(void)
+{
+    /* A syscall in the last bit and one beyond it must both get patched.
+     * A later decode failure must leave even the first site intact. */
+    unsigned char code[3 * 2049 + 1], original[sizeof code];
+    lpr_patch_scan_result_t scan;
+    for (size_t count = 2048; count <= 2049; ++count) {
+        size_t size = count * 3;
+        for (size_t i = 0; i < size; i += 3) {
+            code[i] = 0x0f;
+            code[i + 1] = 0x05;
+            code[i + 2] = 0x90;
+        }
+        code[size] = 0x06;
+        memcpy(original, code, size + 1);
+        assert(lpr_patch_scan_syscalls(code, size + 1, LPR_PATCH_SCAN_START_BOUNDARY, &scan));
+        assert(scan.failed_sites == 1 && !scan.patched_sites && !memcmp(code, original, size + 1));
+        assert(!lpr_patch_scan_syscalls(code, size, LPR_PATCH_SCAN_START_BOUNDARY, &scan));
+        assert(scan.patched_sites == count && !scan.failed_sites && !scan.skipped_sites);
+        for (size_t i = 0; i < size; i += 3) {
+            assert(code[i] == LPR_ZPOLINE_PATCH_TO0 && code[i + 1] == LPR_ZPOLINE_PATCH_TO1);
+            assert(code[i + 2] == 0x90);
+        }
+    }
+
+    /* The raw pair in MOV is data. The trailing syscall lacks a successor. */
+    unsigned char mixed[] = {0x0f, 0x05, 0xb8, 0x0f, 0x05, 0, 0, 0x0f, 0x05};
+    memcpy(original, mixed, sizeof mixed);
+    assert(!lpr_patch_scan_syscalls(mixed, sizeof mixed, 0, &scan));
+    assert(scan.patched_sites == 1 && scan.skipped_sites == 1);
+    assert(!memcmp(mixed + 2, original + 2, sizeof mixed - 2));
+
+    /* More raw pairs than plan bits, all inside MOV immediates. */
+    unsigned char immediates[5 * 2049];
+    const unsigned char mov[] = {0xb8, 0x0f, 0x05, 0, 0};
+    for (size_t i = 0; i < sizeof immediates; i += sizeof mov)
+        memcpy(immediates + i, mov, sizeof mov);
+    assert(!lpr_patch_scan_syscalls(immediates, sizeof immediates,
+                                    LPR_PATCH_SCAN_START_BOUNDARY, &scan));
+    assert(!scan.patched_sites && !scan.skipped_sites && !scan.failed_sites);
+    for (size_t i = 0; i < sizeof immediates; i += sizeof mov)
+        assert(!memcmp(immediates + i, mov, sizeof mov));
+}
 
 /* Mirrors lpr_exec_image_t in src/exec/linux_lpr/internal.h. */
 typedef struct lpr_exec_image { unsigned char *bytes; uint64_t size; } lpr_exec_image_t;
@@ -14,6 +59,7 @@ int lpr_exec_patch_syscalls(const lpr_exec_image_t *, uint64_t, unsigned char *,
 
 int main(int argc, char **argv)
 {
+    plan_boundaries();
     unsigned char code[320], expected[320];
     memset(code, 0x90, sizeof(code));
     code[0] = 0x06; /* Invalid as a long-mode instruction; inline assembler data. */

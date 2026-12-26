@@ -6,6 +6,7 @@
 #include <pachaos/start.h>
 #include <pacha/channel.h>
 #include <string.h>
+#include <sys/random.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include "jobs.h"
@@ -17,6 +18,7 @@ struct supervisor {
     int events;
     struct jobs jobs;
     const char *name;
+    bool report_lifecycle;
 };
 
 static int watch(int set, int fd, unsigned condition, uint64_t key)
@@ -26,6 +28,22 @@ static int watch(int set, int fd, unsigned condition, uint64_t key)
         .flags = PACHA_ONESHOT, .cookie = key,
     };
     return pacha_sys_wait_control(set, add);
+}
+
+/* 独立した PID 1 を起動するたびに生成し、全プロセスで同じ UUID を読む。 */
+static void init_boot_id(char id[37])
+{
+    unsigned char data[16];
+    if (getrandom(data, sizeof data, 0) != sizeof data) return;
+    data[6] = (data[6] & 0x0f) | 0x40;
+    data[8] = (data[8] & 0x3f) | 0x80;
+    static const char hex[] = "0123456789abcdef";
+    for (unsigned i = 0; i < sizeof data; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) *id++ = '-';
+        *id++ = hex[data[i] >> 4];
+        *id++ = hex[data[i] & 15];
+    }
+    *id = 0;
 }
 
 static int start_init(struct supervisor *s)
@@ -38,7 +56,7 @@ static int start_init(struct supervisor *s)
 
     /* 初期の管理端が多い Desktop でも、資格情報と FileD 利用端を
      * 保持したまま PID 1、準備通知、端末の監視を組み立てられるようにする。 */
-    error = file_reserve_fds(10);
+    error = file_reserve_fds(12);
     if (error) return error;
 
     s->events = pacha_sys_wait_bind((struct pacha_create){
@@ -51,6 +69,8 @@ static int start_init(struct supervisor *s)
     /* 初期イメージはsessiondが読取り専用で渡す。子には管理FDを渡さず、所属と
      * 既定Factoryを生成時に設定する。以降のcloneも同じ枝へ入る。 */
     const struct lprs_start *header = (const void *)LPRS_HEADER;
+    /* 対話コマンドの出力に起動・終了ログが混ざらないようにする。 */
+    s->report_lifecycle = header->report_lifecycle;
     struct capsule_placement placement = {LPRS_JOB, LPRS_FACTORY};
     struct capsule_blob args[] = {
         {LPRS_HEADER, header, sizeof *header},
@@ -64,8 +84,15 @@ static int start_init(struct supervisor *s)
     };
     error = grant_stdio(&spec, header->terminal, header->program[0] != 0);
 
+    if (!error && header->input)
+        error = capsule_grant(&spec, LPRS_INPUT, LPRS_INPUT, PACHA_R_CALL);
+    if (!error && header->gpu)
+        error = capsule_grant(&spec, LPRS_GPU_RENDER, LPRS_GPU_RENDER, PACHA_R_CALL);
+    if (!error && header->gpu == 2)
+        error = capsule_grant(&spec, LPRS_GPU_PRIMARY, LPRS_GPU_PRIMARY, PACHA_R_CALL);
     struct pacha_pair pair = {-1, -1};
-    int files = -1;
+    int files = -1, names_fd = -1;
+    struct lprs_names *names = NULL;
     struct credentials *ids = NULL;
     if (!error && header->program[0]) {
         ids = initial_credentials(header);
@@ -86,6 +113,30 @@ static int start_init(struct supervisor *s)
         error = files < 0 ? files : capsule_grant(&spec, files, spec.file_port, PACHA_R_CALL);
     }
     if (!error && header->program[0]) {
+        struct pacha_alloc alloc = {
+            {PACHA_NO_FD, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER}, 4096};
+        int nfd = pacha_sys_memory_create(alloc);
+        if (nfd >= 0) {
+            struct pacha_mapping map = {
+                .source = nfd, .address = 0x52000000, .bytes = 4096,
+                .protection = PACHA_VM_READ | PACHA_VM_WRITE,
+                .ceiling = PACHA_VM_READ | PACHA_VM_WRITE,
+                .placement = PACHA_HINT,
+            };
+            struct pacha_value addr;
+            if (!pacha_sys_memory_map(PACHA_LIBC_SELF, (struct pacha_list){(uintptr_t)&map, 1},
+                                      &addr, 1)) {
+                names_fd = nfd;
+                names = (struct lprs_names *)addr.value;
+                *names = (struct lprs_names){.hostname = "pachaos", .interrupt_state = 1};
+                init_boot_id(names->boot_id);
+                error = capsule_grant(&spec, nfd, LPRS_NAMES, PACHA_R_READ);
+            } else {
+                pacha_sys_fd_close(nfd);
+            }
+        }
+    }
+    if (!error && header->program[0]) {
         error = ipc_pair(8, LPRS_CLIENT | PACHA_R_TRANSFER, LPRS_PORT_RIGHTS, &pair);
         if (!error) {
             error = capsule_grant(&spec, pair.first, LPRS_PROCESS, LPRS_CLIENT);
@@ -103,7 +154,11 @@ static int start_init(struct supervisor *s)
     if (!error && header->program[0]) {
         error = jobs_start(&s->jobs, s->events, s->init.child.task, pair.second,
                            header->terminal, files >= 0, ids);
+        s->jobs.network = header->network;
         s->jobs.control = header->control;
+        s->jobs.ptmx = header->ptmx;
+        s->jobs.names_fd = names_fd;
+        s->jobs.names = names;
     }
     release_credentials(ids);
 
@@ -130,7 +185,9 @@ static int announce(struct supervisor *s)
     int error = capsule_service_ready(&s->init);
     if (error == PACHA_CLOSED) return 0;
     if (error) return error;
-    fprintf(stderr, "lpr_supervisor: %s PID 1 ready\n", s->name);
+    if (s->report_lifecycle) {
+        fprintf(stderr, "lpr_supervisor: %s PID 1 ready\n", s->name);
+    }
     return capsule_ready();
 }
 
@@ -145,7 +202,9 @@ static int monitor(struct supervisor *s, int *result)
         bool ready = false, exited = false;
         for (int i = 0; i < n; ++i) {
             uint64_t key = events[i].cookie;
-            if (key >= TERMINAL_EVENT && !draining) jobs_event(&s->jobs, key);
+            if (key >= PROCESS_BASE && !draining) {
+                jobs_event(&s->jobs, key);
+            }
             ready |= key == INIT_READY;
             exited |= events[i].cookie == WORKLOAD_EXIT;
         }
@@ -191,6 +250,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "lpr_supervisor: %s failed (%d)\n", s.name, error);
         return 1;
     }
-    fprintf(stderr, "lpr_supervisor: %s workload exited (%d)\n", s.name, result);
+    if (s.report_lifecycle) {
+        fprintf(stderr, "lpr_supervisor: %s workload exited (%d)\n", s.name, result);
+    }
     return result;
 }

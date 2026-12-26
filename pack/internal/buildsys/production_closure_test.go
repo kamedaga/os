@@ -191,9 +191,11 @@ func TestNormalNativeProducerClosure(t *testing.T) {
 		}
 		assertInputs(t, appID, []string{"userland/kobox2_adapter/build-sandbox.sh", "userland/kobox2_adapter/sandbox_main.c"})
 	}
+	// netd は Python で共通のドライバ起動処理をリンクし、依存一覧を Ninja に返す。
+	assertInputs(t, "netd", []string{"userland/netd/build_netd.py", "userland/kobox2_owner/build_driver.py"})
 	// These ELFs compile the owner boot code; Ninja discovery (asserted above)
 	// tracks it and its headers once the project lists it as a source.
-	for _, appID := range []string{"netd", "gpud", "usbd"} {
+	for _, appID := range []string{"gpud", "usbd"} {
 		project, err := os.ReadFile(workspace.Path("userland", appID, "CMakeLists.txt"))
 		if err != nil {
 			t.Fatal(err)

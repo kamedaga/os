@@ -12,12 +12,14 @@
  * Event に反映し、親子が同時に読んでも通知が残るようにする。 */
 struct watch {
     unsigned id, mask;
+    uint64_t cgroup_id, sequence;
     char path[4096];
 };
 
 struct monitor {
     pthread_mutex_t lock;
     unsigned sequence, bytes;
+    uint64_t generation;
     struct watch watches[32];
     unsigned char data[65536];
 };
@@ -139,8 +141,46 @@ void monitor_close(struct description *s)
     pacha_sys_fd_close(s->monitor_fd);
 }
 
+/* 世代の変化を確認してから、監視している cgroup のみ問い合わせる。
+ * パスを引き直すと同名で作り直された cgroup に監視が移ってしまう。 */
+static void refresh_cgroups(struct description *s, uint64_t generation)
+{
+    struct monitor *m = s->monitor;
+    if (generation != UINT64_MAX &&
+        __atomic_load_n(&m->generation, __ATOMIC_ACQUIRE) == generation) return;
+    pthread_mutex_lock(&m->lock);
+    bool retry = false;
+    for (unsigned i = 0; i < sizeof m->watches / sizeof *m->watches; ++i) {
+        struct watch *w = &m->watches[i];
+        if (!w->id || !w->cgroup_id) continue;
+        uint64_t sequence;
+        int rc = cgroup_sequence(w->cgroup_id, &sequence);
+        if (rc == -ENODEV) {
+            if (w->mask & IN_DELETE_SELF) enqueue(s, w->id, IN_DELETE_SELF, 0, NULL);
+            remove_watch(s, w);
+        } else if (rc) {
+            retry = true;
+        } else if (sequence != w->sequence) {
+            w->sequence = sequence;
+            if (!(w->mask & IN_MODIFY)) continue;
+            enqueue(s, w->id, IN_MODIFY, 0, NULL);
+            if (w->mask & IN_ONESHOT) remove_watch(s, w);
+        }
+    }
+    if (!retry) __atomic_store_n(&m->generation, generation, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&m->lock);
+}
+
+void monitor_cgroups(void)
+{
+    if (!monitors) return;
+    uint64_t generation = cgroup_generation();
+    for (struct description *s = monitors; s; s = s->next_monitor)
+        refresh_cgroups(s, generation);
+}
+
 static int change_watch(struct description *s, int remove, int id, const char *path,
-                        unsigned mask)
+                        unsigned mask, uint64_t group, uint64_t sequence)
 {
     struct monitor *m = s->monitor;
     struct watch *slot = NULL;
@@ -157,7 +197,7 @@ static int change_watch(struct description *s, int remove, int id, const char *p
             remove_watch(s, w);
             return 0;
         }
-        if (strncmp(w->path, path, sizeof w->path)) {
+        if (w->cgroup_id != group || strncmp(w->path, path, sizeof w->path)) {
             continue;
         }
         if (mask & IN_MASK_CREATE) {
@@ -174,6 +214,8 @@ static int change_watch(struct description *s, int remove, int id, const char *p
     }
     strcpy(slot->path, path);
     slot->mask = mask;
+    slot->cgroup_id = group;
+    slot->sequence = sequence;
     return slot->id = ++m->sequence;
 }
 
@@ -192,6 +234,8 @@ long inotify_call(registers *r)
     int remove = r->rax == SYS_inotify_rm_watch;
     char path[4096];
     unsigned mask = r->rdx;
+    uint64_t group = 0, sequence = 0;
+    refresh_cgroups(s, cgroup_generation());
     if (!remove) {
         if (!(mask & IN_ALL_EVENTS) || ((mask & IN_MASK_CREATE) && (mask & IN_MASK_ADD))) {
             return -EINVAL;
@@ -203,21 +247,30 @@ long inotify_call(registers *r)
             return -ENOENT;
         }
         int rc = resolve_path(AT_FDCWD, (void *)r->rsi, path);
-        if (rc) {
-            return rc < 0 ? rc : -EOPNOTSUPP;
-        }
-        struct stat st;
-        rc = __pachaos_native_syscall(mask & IN_DONT_FOLLOW ? SYS_lstat : SYS_stat, (long)path,
-                                      (long)&st, 0, 0, 0, 0);
-        if (rc) {
-            return rc;
-        }
-        if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) {
-            return -ENOTDIR;
+        if (rc < 0) return rc;
+        if (rc > 0) {
+            int number = terminal_number(path);
+            if (lprs_is_vt(number)) {
+                struct terminal_ref tty = {.number = number};
+                struct stat st;
+                rc = terminal_stat(&tty, &st);
+            } else {
+                if (!cgroup_path(path)) return -EOPNOTSUPP;
+                rc = cgroup_watch(path, &group, &sequence);
+            }
+            if (rc) return rc;
+            if (mask & IN_ONLYDIR) return -ENOTDIR;
+        } else {
+            struct stat st;
+            rc = __pachaos_native_syscall(mask & IN_DONT_FOLLOW ? SYS_lstat : SYS_stat,
+                                          (long)path, (long)&st, 0, 0, 0, 0);
+            if (rc) return rc;
+            if ((mask & IN_ONLYDIR) && !S_ISDIR(st.st_mode)) return -ENOTDIR;
         }
     }
     pthread_mutex_lock(&s->monitor->lock);
-    int rc = change_watch(s, remove, r->rsi, path, mask);
+    int rc = change_watch(s, remove, r->rsi, path, mask, group, sequence);
+    if (group && rc >= 0) __atomic_store_n(&s->monitor->generation, UINT64_MAX, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->monitor->lock);
     return rc;
 }
@@ -225,6 +278,7 @@ long inotify_call(registers *r)
 long monitor_io(struct description *s, registers *r)
 {
     struct monitor *m = s->monitor;
+    refresh_cgroups(s, cgroup_generation());
     if (r->rax == SYS_ioctl && r->rsi == FIONREAD) {
         if (!r->rdx) {
             return -EFAULT;
@@ -302,7 +356,8 @@ int monitor_path(int dir, const char *name, char out[4096])
         }
         name = joined;
     }
-    return !resolve_path(AT_FDCWD, name, out);
+    int rc = resolve_path(AT_FDCWD, name, out);
+    return !rc || (rc > 0 && lprs_is_vt(terminal_number(out)));
 }
 
 static void emit(const char *path, unsigned mask, unsigned cookie, const char *to)
@@ -317,7 +372,7 @@ static void emit(const char *path, unsigned mask, unsigned cookie, const char *t
         pthread_mutex_lock(&m->lock);
         for (unsigned i = 0; i < sizeof m->watches / sizeof *m->watches; ++i) {
             struct watch *w = &m->watches[i];
-            if (!w->id) {
+            if (!w->id || w->cgroup_id) {
                 continue;
             }
             int self = !strncmp(path, w->path, sizeof w->path);
@@ -442,7 +497,14 @@ long monitored_call(registers *r, long (*call)(registers *))
     case SYS_fchmod:
     case SYS_fchown:
     case SYS_ftruncate:
-    case SYS_close:
+    case SYS_close: {
+        struct description *s = description_for(fd);
+        if (s && s->kind == TERMINAL && lprs_is_vt(s->state->terminal.number)) {
+            name = terminal_name(s);
+            mask = r->rax == SYS_close ? ((s->state->flags & O_ACCMODE) ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE) :
+                   r->rax == SYS_read || r->rax == SYS_readv ? IN_ACCESS : IN_MODIFY;
+            break;
+        }
         if (native_file(fd) < 3) {
             return call(r);
         }
@@ -468,6 +530,7 @@ long monitored_call(registers *r, long (*call)(registers *))
             break;
         }
         break;
+    }
     default:
         return call(r);
     }

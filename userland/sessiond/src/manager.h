@@ -31,12 +31,17 @@ extern const unsigned profile_count;
 extern const unsigned char supervisor_image[];
 extern const size_t supervisor_bytes;
 
+extern int network_grant;
+extern int network_creator;
+int network_prepare(void);
+
 struct session {
     struct session *next;
     struct deployment *deployment;
     const unsigned char *packed;
     struct capsule_placement parent;
-    int control, shared_budget;
+    int control, output, diagnostic, shared_budget;
+    int network;
     const struct profile *profile;
     uint64_t id, deadline;
     enum session_state state;
@@ -46,7 +51,7 @@ struct session {
     int pending_reply, client;
 };
 
-enum notification { CONTROL, READY, SUPERVISOR_EXIT, SESSION_EXIT, PROVIDER_READY, PROVIDER_EXIT };
+enum notification { CONTROL, READY, SUPERVISOR_EXIT, SESSION_EXIT, PROVIDER_READY, PROVIDER_EXIT, COMMAND };
 enum { LOCAL_READY = 8, LOCAL_EXIT, QUERY, SERVICE_EVENT = 12, COOKIE_BITS = 6, COOKIE_MASK = (1 << COOKIE_BITS) - 1 };
 
 uint64_t now(void);
@@ -63,7 +68,8 @@ struct session *new_session(const struct profile *p);
 int reserve_files(unsigned extra);
 void deployment_request(struct ipc_inbox *box, int query);
 void deployment_event(struct session *s, unsigned event);
-int deployment_enter(struct session *s, int input);
+void deployment_submit(struct ipc_inbox *box);
 void deployment_close(struct session *s);
+void deployment_started(struct session *s);
 void deployment_fail(struct session *s, int reason);
 #endif

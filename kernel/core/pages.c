@@ -6,6 +6,10 @@
 */
 void page_zero(void *address, size_t bytes)
 {
+#if defined(__x86_64__) && !defined(__FRAMAC__)
+    /* ページ初期化中もSIMD状態を使わない。領域の検証は呼出側で完了済み。 */
+    __asm__ volatile("rep stosb" : "+D"(address), "+c"(bytes) : "a"(0) : "memory");
+#else
     char *p = address;
     /*@ loop invariant 0 <= i <= bytes;
         loop invariant \forall integer j; 0 <= j < i ==> p[j] == 0;
@@ -14,6 +18,7 @@ void page_zero(void *address, size_t bytes)
     */
     for (size_t i = 0; i < bytes; ++i)
         p[i] = 0;
+#endif
 }
 
 /*@ requires \valid((char *)dest + (0 .. bytes - 1));
@@ -26,6 +31,9 @@ void page_zero(void *address, size_t bytes)
 */
 void page_copy(void *dest, const void *src, size_t bytes)
 {
+#if defined(__x86_64__) && !defined(__FRAMAC__)
+    __asm__ volatile("rep movsb" : "+D"(dest), "+S"(src), "+c"(bytes) : : "memory");
+#else
     char *d = dest;
     const char *s = src;
     /*@ loop invariant 0 <= i <= bytes;
@@ -35,6 +43,7 @@ void page_copy(void *dest, const void *src, size_t bytes)
     */
     for (size_t i = 0; i < bytes; ++i)
         d[i] = s[i];
+#endif
 }
 
 void memory_refund(struct charge *c)

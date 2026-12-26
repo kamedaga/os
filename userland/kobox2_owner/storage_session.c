@@ -4,19 +4,30 @@
 #include <pacha/channel.h>
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
 
 static int spawn(struct ph_storage_session *s, const struct ph_storage_package *pkg,
-                 const struct ph_sandbox_config *config)
+                 const struct ph_sandbox_config *config, const char *name)
 {
     struct capsule_blob blobs[] = {
         {PH_SANDBOX_CONFIG_ADDRESS, config, sizeof *config},
         {PH_SANDBOX_STORAGE_DEVICES_ADDRESS, &config->device, sizeof config->device},
     };
     struct capsule_spec spec = {
-        .name = "storage", .transfer_task = s->bootstrap, .elf = pkg->sandbox, .size = pkg->sandbox_size,
+        .name = name, .transfer_task = s->bootstrap, .elf = pkg->sandbox, .size = pkg->sandbox_size,
         .load_bias = 0x30000000, .self_rights = PACHA_R_SPAWN,
-        .blobs = blobs, .blob_count = pkg->ram_root ? 1 : 2,
+        .inherit_affinity = 1,
+        .blobs = blobs, .blob_count = config->storage_device_count ? 2 : 1,
     };
+    if (config->firmware_size) {
+        if (!pkg->firmware || config->storage_device_count) {
+            return -EINVAL;
+        }
+        blobs[1] = (struct capsule_blob){
+            PH_SANDBOX_FIRMWARE_ADDRESS, pkg->firmware, config->firmware_size,
+        };
+        spec.blob_count = 2;
+    }
     struct pacha_pair pair;
     uint64_t owner = PH_IPC_CHANNEL_RIGHTS | (s->bootstrap ? PACHA_R_TRANSFER : 0);
     int rc = ipc_pair(8, owner, PH_IPC_CHANNEL_RIGHTS | PACHA_R_TRANSFER, &pair);
@@ -55,7 +66,7 @@ static int transfer(struct ph_ipc *ipc, const struct ph_storage_package *pkg, ui
         }
         if (packet.operation == PH_LIFECYCLE_PROGRESS) continue;
         if (packet.operation == PH_LIFECYCLE_READY && !packet.correlation && !packet.value) return 0;
-        fprintf(stderr, "[storage] startup error op=%lx source=%lx detail=%lx\n",
+        fprintf(stderr, "[kobox2] startup error op=%lx source=%lx detail=%lx\n",
                 packet.operation, packet.correlation, packet.value);
         /* 上位32ビットは障害箇所、下位32ビットはLinux側の負のerrno。 */
         int32_t detail = (int32_t)packet.value;
@@ -65,6 +76,17 @@ static int transfer(struct ph_ipc *ipc, const struct ph_storage_package *pkg, ui
     }
 }
 
+int ph_driver_start(struct ph_storage_session *s, const struct ph_storage_package *pkg,
+                    const struct ph_sandbox_config *config, const char *name)
+{
+    uint64_t now;
+    int rc = ph_ipc_now(&now);
+    if (!rc) rc = spawn(s, pkg, config, name);
+    if (!rc) rc = transfer(&s->ipc, pkg, now + UINT64_C(60000000000));
+    if (!rc) s->ready = 1;
+    return rc;
+}
+
 int ph_storage_start(struct ph_storage_session *s, const struct ph_storage_package *pkg,
                      const struct ph_sandbox_config *config)
 {
@@ -72,12 +94,8 @@ int ph_storage_start(struct ph_storage_session *s, const struct ph_storage_packa
         config->storage_device_count != (size_t)!pkg->ram_root ||
         config->resource_count != config->storage_device_count ||
         config->artifact_count != pkg->artifact_count) return -EINVAL;
-    uint64_t now;
-    int rc = ph_ipc_now(&now);
-    if (!rc) rc = spawn(s, pkg, config);
-    if (!rc) rc = transfer(&s->ipc, pkg, now + UINT64_C(60000000000));
+    int rc = ph_driver_start(s, pkg, config, "storage");
     if (rc) return rc;
-    s->ready = 1;
     struct ph_fs_channel_config lane = {
         config->identity.generation, config->fs_owner_channel_id,
         config->fs_arena_bytes, config->fs_queue_size,

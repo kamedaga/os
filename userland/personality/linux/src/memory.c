@@ -1,5 +1,9 @@
 #define _GNU_SOURCE
 #include "virtual.h"
+#include "../decoder/patch_scan.h"
+#include <pacha/invoke.h>
+#include <pachaos/files.h>
+#include <filed/wire.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -20,9 +24,20 @@ struct area {
     uintptr_t start, end;
     struct area *next;
     struct attachment *shm;
-    int anonymous_private;
+    enum { AREA_OTHER, AREA_PRIVATE_ANON, AREA_FILE_CODE } kind;
 };
 static struct area *areas;
+
+/* native の割当は既定の鍵0に残す。公開前に鍵1へ移せない場合、
+ * 半端な写像を返して実行を続けることはできない。 */
+void guest_pages(uintptr_t start, size_t bytes)
+{
+    if (!linux_pku) return;
+    struct pacha_key key = {{start, bytes}, 1};
+    if (pacha_invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_KEY, PACHA_LIBC_SELF,
+                     &key, sizeof key, NULL, 0))
+        _Exit(126);
+}
 
 static int contains(uintptr_t start, uintptr_t end)
 {
@@ -37,7 +52,6 @@ static int contains(uintptr_t start, uintptr_t end)
 static void remove_range(uintptr_t start, uintptr_t end, struct area *spare)
 {
     unlock_pages(start, end);
-    discard_sites(start, end);
     struct area **link = &areas;
     while (*link && (*link)->start < end) {
         struct area *a = *link;
@@ -67,45 +81,81 @@ static void remove_range(uintptr_t start, uintptr_t end, struct area *spare)
     free(spare);
 }
 
-/* 動的リンカーはDSO全体を予約した後にPT_LOADごとに上書きする。
- * 命令検査の失敗で予約済みの内容を壊さないよう、読み込みは別の窓で行う。 */
-static long load_segment(long addr, size_t length, int prot, int flags, int fd, long offset,
-                         struct sites **sites)
+static bool executable(uintptr_t address)
 {
-    if (offset < 0 || offset % 4096 || length > (size_t)(INT64_MAX - offset) ||
-        (prot & PROT_EXEC && prot & PROT_WRITE)) return -EINVAL;
-    unsigned char *copy = mmap(NULL, length, PROT_READ | PROT_WRITE,
-                               MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
-    if (copy == MAP_FAILED) return -errno;
-    long rc = 0;
-    size_t used = 0;
-    while (used < length) {
-        long n = __pachaos_native_syscall(SYS_pread64, fd, (long)(copy + used),
-                                          length - used, offset + used, 0, 0);
-        if (n < 0) {
-            rc = n;
-            goto done;
+    struct pacha_region region;
+    return !pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){address}, &region) &&
+           (region.protection & PACHA_VM_EXEC);
+}
+
+/* x86 では命令の途中からも実行できる。隣の RX ページから始まる
+ * WRPKRU も拒否するため、公開する範囲の両端を最大2バイト延ばす。 */
+bool safe_code(uintptr_t start, size_t bytes)
+{
+    if (!linux_pku) return true;
+    uintptr_t end = start + bytes;
+    if (start && executable(start - 1)) start -= 2;
+    if (executable(end)) end += 2;
+    const unsigned char *p = (const void *)start;
+    for (; (uintptr_t)p + 2 < end; ++p)
+        if (p[0] == 0x0f && p[1] == 0x01 && p[2] == 0xef)
+            return false;
+    return true;
+}
+
+extern long __pacha_vm_remove(struct pacha_range, struct pacha_mapping *);
+
+long map_code(int fd, uintptr_t address, size_t bytes, int flags)
+{
+    if (!linux_pku) return __pacha_map_code(fd, address, bytes, flags);
+    /* FileD の不変なコード像をまず R で受ける。他スレッドが検査前に
+     * 実行できないようにし、固定配置では共有写像の記録も同時に外す。 */
+    struct pacha_mapping map = {
+        .source = fd, .address = address, .bytes = bytes, .private_copy = 1,
+        .protection = PACHA_VM_READ, .ceiling = PACHA_VM_READ | PACHA_VM_WRITE | PACHA_VM_EXEC,
+        .placement = flags & MAP_FIXED_NOREPLACE ? PACHA_FIXED :
+                     flags & MAP_FIXED ? PACHA_REPLACE : PACHA_HINT,
+    };
+    struct pacha_value result = {address};
+    long rc = map.placement == PACHA_REPLACE ?
+        __pacha_vm_remove((struct pacha_range){address, bytes}, &map) :
+        pacha_sys_memory_map(PACHA_LIBC_SELF, (struct pacha_list){(uintptr_t)&map, 1}, &result, 1);
+    if (rc) return rc == PACHA_BUSY ? -EEXIST : -ENOMEM;
+    address = result.value;
+    /* glibc の pkey_set などは命令境界が確定した場合だけ私有 COW で
+     * トラップに置く。共有元やディスクのバイト列には書き込まない。 */
+    if (!safe_code(address, bytes)) {
+        if (mprotect((void *)address, bytes, PROT_READ | PROT_WRITE) ||
+            lpr_trap_wrpkru((void *)address, bytes) || mprotect((void *)address, bytes, PROT_READ) ||
+            !safe_code(address, bytes)) {
+            munmap((void *)address, bytes);
+            return -EACCES;
         }
-        if (!n) break;
-        used += n;
     }
-    if (prot & PROT_EXEC) {
-        rc = patch_code(copy, used, fd, offset, sites);
-        if (rc) goto done;
+    if (mprotect((void *)address, bytes, PROT_READ | PROT_EXEC)) {
+        munmap((void *)address, bytes);
+        return -EACCES;
     }
-    rc = __pachaos_native_syscall(SYS_mmap, addr, length, PROT_READ | PROT_WRITE,
-                                 MAP_ANONYMOUS | flags, -1, 0);
-    if (rc >= 0) {
-        memcpy((void *)rc, copy, used);
-        if (mprotect((void *)rc, length, prot)) {
-            int err = errno;
-            munmap((void *)rc, length);
-            rc = -err;
-        }
-    }
-done:
-    munmap(copy, length);
-    return rc;
+    return address;
+}
+
+static long load_segment(long addr, size_t length, int prot, int flags, int fd, long offset)
+{
+    if (offset < 0 || offset % 4096 || length > (size_t)(INT64_MAX - offset))
+        return -EINVAL;
+    if (prot & ~(PROT_READ | PROT_EXEC))
+        return -EINVAL;
+    if (flags & ~(MAP_TYPE | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE))
+        return -EOPNOTSUPP;
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && addr % 4096)
+        return -EINVAL;
+
+    int code = __pacha_file_code(fd, offset, length);
+    if (code < 0)
+        return code;
+    long base = map_code(code, (uintptr_t)addr & ~4095UL, length, flags);
+    pacha_sys_fd_close(code);
+    return base;
 }
 
 long guest_mmap(long addr, long bytes, long prot, long flags, long fd, long offset, struct description *memory)
@@ -114,6 +164,10 @@ long guest_mmap(long addr, long bytes, long prot, long flags, long fd, long offs
     flags &= ~(MAP_DENYWRITE | MAP_EXECUTABLE);
     if (bytes <= 0 || bytes > INT64_MAX - 4095) return -EINVAL;
     size_t length = (bytes + 4095) & -4096L;
+    /* 共有・書込み可能な別名が残るコードは検査後の不変性を保てない。 */
+    if (linux_pku && (prot & PROT_EXEC) &&
+        ((prot & PROT_WRITE) || (flags & MAP_TYPE) != MAP_PRIVATE || (flags & MAP_ANONYMOUS)))
+        return -EACCES;
     if (flags & MAP_FIXED) {
         if ((uintptr_t)addr > UINTPTR_MAX - length) return -EINVAL;
         if (!contains(addr, addr + length))
@@ -126,26 +180,61 @@ long guest_mmap(long addr, long bytes, long prot, long flags, long fd, long offs
         return -ENOMEM;
     }
     int segment = !(flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE &&
-                  ((prot & PROT_EXEC) || (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)));
-    struct sites *sites = NULL;
+                  (prot & PROT_EXEC);
     long base;
-    if (memory) base = memfd_map(memory, addr, length, prot, flags, offset);
-    else if (segment) base = load_segment(addr, length, prot, flags, fd, offset, &sites);
+    if (memory && memory->drm) base = drm_map(memory->drm, addr, length, prot, flags, offset);
+    else if (memory) base = memfd_map(memory, addr, length, prot, flags, offset);
+    else if (segment) base = load_segment(addr, length, prot, flags, fd, offset);
     else base = __pachaos_native_syscall(SYS_mmap, addr, bytes, prot, flags, fd, offset);
     if (base < 0) {
-        free(sites);
         free(a);
         free(spare);
         return base;
     }
+    guest_pages(base, length);
     remove_range(base, base + length, spare);
-    install_sites(sites, base);
     struct area **link = &areas;
     while (*link && (*link)->start < (uintptr_t)base) link = &(*link)->next;
-    *a = (struct area){base, base + length, *link, NULL,
-        (flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE};
+    *a = (struct area){base, base + length, *link, NULL, AREA_OTHER};
+    if (!memory && segment) a->kind = AREA_FILE_CODE;
+    else if ((flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE)
+        a->kind = AREA_PRIVATE_ANON;
     *link = a;
     return base;
+}
+
+/* 配列が複数の写像にまたがる場合も、書き出す前に全範囲を調べる。
+ * ゲストからの mmap と munmap は同じ runtime_lock を使う。 */
+bool guest_accessible(const void *ptr, size_t bytes, unsigned permission)
+{
+    uintptr_t at = (uintptr_t)ptr;
+    if (!bytes) {
+        return true;
+    }
+
+    /* 先頭ページはLPRの命令列であり、Linuxのバッファには使えない。 */
+    if (at < 4096 || bytes > UINTPTR_MAX - at) {
+        return false;
+    }
+
+    uintptr_t end = at + bytes;
+    while (at < end) {
+        struct pacha_region region;
+        struct pacha_value address = {at};
+        int error = pacha_sys_memory_query(PACHA_LIBC_SELF, address, &region);
+        if (error || !region.id || region.start > at || region.end <= at) {
+            return false;
+        }
+
+        if (linux_pku && region.key != 1) return false;
+        if ((region.protection & permission) != permission) {
+            return false;
+        }
+
+        at = region.end;
+    }
+
+    return true;
 }
 
 long guest_unmap(uintptr_t start, size_t bytes)
@@ -181,16 +270,33 @@ void memory_exec(void)
         areas = a->next;
         /* exec の通知で Supervisor はまとめて参照を外す。 */
         if (a->shm && !--a->shm->pieces) free(a->shm);
-        discard_sites(a->start, a->end);
         munmap((void *)a->start, a->end - a->start);
         free(a);
     }
 }
 
-void append_areas(struct virtual_file *v)
+/* /proc/self/maps は ELF、インタプリタ、スタックも mmap と同じアドレス順。
+ * glibc はスタック直前のマッピングの末尾をスタックの下限として使う。 */
+void append_areas(struct virtual_file *v, struct image_range *image, size_t count)
 {
-    for (struct area *a = areas; a; a = a->next)
-        append_regions(v, a->start, a->end, "");
+    for (size_t i = 1; i < count; ++i) {
+        struct image_range next = image[i];
+        size_t j = i;
+        while (j && image[j - 1].start > next.start) {
+            image[j] = image[j - 1];
+            --j;
+        }
+        image[j] = next;
+    }
+    struct area *a = areas;
+    for (size_t i = 0; i < count; ++i) {
+        while (a && a->start < image[i].start) {
+            append_regions(v, a->start, a->end, "");
+            a = a->next;
+        }
+        append_regions(v, image[i].start, image[i].start + image[i].size, image[i].name);
+    }
+    for (; a; a = a->next) append_regions(v, a->start, a->end, "");
 }
 
 long shm_map(int id, int fd, uintptr_t addr, size_t bytes, unsigned flags)
@@ -210,7 +316,6 @@ long shm_map(int id, int fd, uintptr_t addr, size_t bytes, unsigned flags)
     struct pacha_value result;
     long rc;
     if (placement == PACHA_REPLACE) {
-        extern long __pacha_vm_remove(struct pacha_range, struct pacha_mapping *);
         rc = __pacha_vm_remove((struct pacha_range){addr, bytes}, &map);
         result.value = addr;
     } else {
@@ -221,11 +326,12 @@ long shm_map(int id, int fd, uintptr_t addr, size_t bytes, unsigned flags)
         return rc == PACHA_BUSY || rc == PACHA_INVALID ? -EINVAL : -ENOMEM;
     }
     addr = result.value;
+    guest_pages(addr, bytes);
     remove_range(addr, addr + bytes, spare);
     struct area **link = &areas;
     while (*link && (*link)->start < addr) link = &(*link)->next;
     *group = (struct attachment){addr, 1, id};
-    *a = (struct area){addr, addr + bytes, *link, group, 0};
+    *a = (struct area){addr, addr + bytes, *link, group, AREA_OTHER};
     *link = a;
     return addr;
 }
@@ -255,8 +361,46 @@ static int private_range(uintptr_t start, uintptr_t end)
 {
     if (!contains(start, end)) return -ENOMEM;
     for (struct area *a = areas; a && a->start < end; a = a->next)
-        if (a->end > start && !a->anonymous_private) return -EOPNOTSUPP;
+        if (a->end > start && a->kind != AREA_PRIVATE_ANON) return -EOPNOTSUPP;
     return 0;
+}
+
+long guest_protect(uintptr_t start, size_t bytes, int prot)
+{
+    if (!start && bytes) return -EACCES;
+    if (!linux_pku || !bytes)
+        return __pachaos_native_syscall(SYS_mprotect, start, bytes, prot, 0, 0, 0);
+    if (start % 4096 || bytes > INT64_MAX - 4095) return -EINVAL;
+    bytes = (bytes + 4095) & -4096UL;
+    if (!guest_accessible((void *)start, bytes, 0)) return -EACCES;
+    /* map_code の書込み権限は命令の置換専用。途中で R に戻した場合も
+     * ファイル由来のコードをゲストに書き換えさせない。 */
+    if (prot & PROT_WRITE) {
+        if (prot & PROT_EXEC) return -EACCES;
+        for (struct area *a = areas; a && a->start < start + bytes; a = a->next)
+            if (a->end > start && a->kind == AREA_FILE_CODE) return -EACCES;
+    }
+    if (prot & PROT_EXEC) {
+        if (!guest_accessible((void *)start, bytes, PACHA_VM_EXEC)) {
+            /* JIT は匿名私有ページだけを許す。検査中は他スレッドの書込みを
+             * 止める。拒否時に元の権限を戻せるよう均一な範囲に限定する。 */
+            if (!contains(start, start + bytes)) return -EACCES;
+            for (struct area *a = areas; a && a->start < start + bytes; a = a->next)
+                if (a->end > start && a->kind == AREA_OTHER) return -EACCES;
+            struct pacha_region region;
+            if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){start}, &region))
+                return -EFAULT;
+            int old = region.protection;
+            for (uintptr_t at = region.end; at < start + bytes; at = region.end)
+                if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){at}, &region) ||
+                    region.protection != (unsigned)old) return -EACCES;
+            if (mprotect((void *)start, bytes, PROT_READ)) return -errno;
+            if (safe_code(start, bytes) && !mprotect((void *)start, bytes, prot)) return 0;
+            if (mprotect((void *)start, bytes, old)) _Exit(126);
+            return -EACCES;
+        }
+    }
+    return __pachaos_native_syscall(SYS_mprotect, start, bytes, prot, 0, 0, 0);
 }
 
 long guest_lock(registers *r)
@@ -339,19 +483,29 @@ long guest_remap(registers *r)
     while (*link && (*link)->start < start) link = &(*link)->next;
     struct area *a = *link;
     if (!a || a->start != start || a->end != start + old) return -EFAULT;
-    if (!a->anonymous_private) return -EOPNOTSUPP;
+    if (a->kind != AREA_PRIVATE_ANON) return -EOPNOTSUPP;
     if (!fixed && size <= old) {
         long rc = size == old ? 0 : guest_unmap(start + size, old - size);
         return rc ? rc : (long)start;
     }
     if (locked_overlap(start, start + old)) return -EAGAIN;
     if (fixed && size < old) return -EOPNOTSUPP;
+    /* 移動すると検査済みの命令列の隣接ページが変わる。 */
+    if (linux_pku) {
+        for (uintptr_t at = start; at < a->end;) {
+            struct pacha_region region;
+            if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){at}, &region) ||
+                !region.id || (region.protection & PACHA_VM_EXEC)) return -EACCES;
+            at = region.end;
+        }
+    }
     struct pacha_region last;
     if (pacha_sys_memory_query(PACHA_LIBC_SELF, (struct pacha_value){a->end - 1}, &last)) return -EFAULT;
     int mode = MAP_PRIVATE | MAP_ANONYMOUS;
     if (!fixed) {
         void *tail = mmap((void *)a->end, size - old, last.protection, mode | MAP_FIXED_NOREPLACE, -1, 0);
         if (tail != MAP_FAILED) {
+            guest_pages(a->end, size - old);
             a->end = start + size;
             return start;
         }
@@ -362,6 +516,7 @@ long guest_remap(registers *r)
                        mode | (fixed ? MAP_FIXED_NOREPLACE : 0), -1, 0);
     if (range == MAP_FAILED) return -errno;
     dest = (uintptr_t)range;
+    if (size > old) guest_pages(dest + old, size - old);
     if (munmap(range, old)) {
         munmap(range, size);
         return -ENOMEM;
@@ -374,7 +529,7 @@ long guest_remap(registers *r)
     *link = a->next;
     link = &areas;
     while (*link && (*link)->start < dest) link = &(*link)->next;
-    *a = (struct area){dest, dest + size, *link, NULL, 1};
+    *a = (struct area){dest, dest + size, *link, NULL, AREA_PRIVATE_ANON};
     *link = a;
     return dest;
 }

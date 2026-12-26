@@ -120,10 +120,30 @@ void join(int thread, int expected)
     REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, thread, EMPTY, EMPTY) == 0);
 }
 
+static void test_zero_page(void)
+{
+    struct pacha_mapping map = {
+        .bytes = 4096, .protection = PACHA_VM_READ | PACHA_VM_WRITE,
+        .ceiling = PACHA_VM_READ | PACHA_VM_WRITE | PACHA_VM_EXEC,
+        .placement = PACHA_FIXED, .private_copy = 1, .source = NONE
+    };
+    struct pacha_list list = {(uintptr_t)&map, 1};
+    uint64_t va = UINT64_MAX;
+    REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_MAP, SELF, INPUT(list), OUTPUT(va)) == 0);
+    REQUIRE(va == 0);
+    /* CのNULL参照を避け、実際に先頭バイトへretを書いてRXに切り替える。 */
+    __asm__ volatile("movb $0xc3, (%0)" : : "r"(va) : "memory");
+    struct pacha_protect rx = {{0, 4096}, PACHA_VM_READ | PACHA_VM_EXEC, 0};
+    REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_PROTECT, SELF, INPUT(rx), EMPTY) == 0);
+    __asm__ volatile("call *%0" : : "r"(va) : "memory");
+    REQUIRE(invoke(PACHA_SYS_MEMORY, PACHA_MEMORY_UNMAP, SELF, INPUT(rx.range), EMPTY) == 0);
+}
+
 __attribute__((section(".initial"))) _Noreturn void _start(void)
 {
     uint64_t values[] = {11, 21};
     tls(values);
+    test_zero_page();
     struct pacha_mapping map = {
         (uintptr_t)shared_address, 4096, 0, PACHA_VM_READ | PACHA_VM_WRITE,
         PACHA_VM_READ | PACHA_VM_WRITE, PACHA_FIXED, 1, NONE, 0

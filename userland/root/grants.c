@@ -48,13 +48,30 @@ static int prepare(unsigned id, struct capsule_spec *spec, int *registrations)
     struct instance *s = &instances[id];
     for (unsigned i = 0; i <= 2; ++i) {
         uint64_t rights = i == 0 ? PACHA_R_READ | PACHA_R_WAIT : PACHA_R_WRITE;
-        if (d->sessions.bytes || (i == 2 && d->storage)) rights |= PACHA_R_TRANSFER;
+        if (d->sessions.bytes || (i == 2 && (d->storage || d->device_fd))) rights |= PACHA_R_TRANSFER;
         int error = capsule_grant(spec, i, i, rights);
         if (error) return error;
     }
     int error;
     if (d->sessions.bytes) {
         error = pool_prepare(&s->pool, d->sessions, spec);
+        if (error) return error;
+    }
+    if (d->virtio_input) {
+        /* inputd drives the two functions directly, without a child or a
+         * boot module. The function handles never reach the Linux session. */
+        error = capsule_grant(spec, PACHA_BOOT_KEYBOARD, PACHA_BOOT_KEYBOARD,
+                              PH_DEVICE_FUNCTION_RIGHTS);
+        if (!error) error = capsule_grant(spec, PACHA_BOOT_MOUSE, PACHA_BOOT_MOUSE,
+                                           PH_DEVICE_FUNCTION_RIGHTS);
+        if (error) return error;
+    }
+    if (d->device_fd) {
+        error = capsule_grant(spec, PACHA_BOOT_MODULE, PACHA_BOOT_MODULE,
+                              PACHA_R_READ | PACHA_R_INSPECT);
+        if (error) return error;
+        error = capsule_grant(spec, d->device_fd, d->device_fd,
+                              PH_DEVICE_FUNCTION_RIGHTS | PACHA_R_TRANSFER);
         if (error) return error;
     }
     if (d->storage) {
@@ -108,7 +125,7 @@ int launch(unsigned id, unsigned cpus)
     for (unsigned i = 0; i < d->port_count; ++i) {
         const struct port *p = &d->ports[i];
         ports[i] = (struct capsule_port){
-            p->fd, p->capacity, PACHA_R_TRANSFER | PACHA_R_CALL | PACHA_R_SEND | PACHA_R_WAIT, p->rights
+            p->fd, p->capacity, PACHA_R_TRANSFER | PACHA_R_CALL | PACHA_R_SEND | PACHA_R_WAIT | PACHA_R_INSPECT, p->rights
         };
     }
     struct instance *s = &instances[id];

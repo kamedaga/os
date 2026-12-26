@@ -12,12 +12,14 @@ def link_supervisor(target):
     modules = [
         src / "jobs.c",
         src / "terminal.c",
+        src / "pty.c",
         src / "policy.c",
         src / "credentials.c",
         src / "capabilities.c",
         src / "exec.c",
         src / "fifo.c",
         src / "unix.c",
+        src / "network.c",
         src / "sysv_shm.c",
         here.parent / "filed/src/client.c",
     ]

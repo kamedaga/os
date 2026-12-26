@@ -94,6 +94,40 @@ static enum priority priority(struct watch *w, uint32_t bit)
     return result;
 }
 
+/* 通知元のロック下では別の端点を検査できない。複数の条件が同時に
+ * 成立しても、編集区間の最後に待機ごとに一度だけ件数を確定する。 */
+static void queue_once(struct once_link *link, uint32_t bit)
+{
+    struct sys_context *c = link->call;
+    if (c->recheck_previous || !(c->watches[link - c->links].conditions & bit) ||
+        c->thread->wait.state != ARMED)
+        return;
+    struct sys_context **head = &c->runtime->rechecks;
+    c->recheck_next = *head;
+    c->recheck_previous = head;
+    if (*head) (*head)->recheck_previous = &c->recheck_next;
+    *head = c;
+}
+
+static void dequeue_once(struct sys_context *c)
+{
+    if (!c->recheck_previous) return;
+    *c->recheck_previous = c->recheck_next;
+    if (c->recheck_next) c->recheck_next->recheck_previous = c->recheck_previous;
+    c->recheck_previous = NULL;
+    c->recheck_next = NULL;
+}
+
+void sys_recheck_pending(struct sys_runtime *rt)
+{
+    while (rt->rechecks) {
+        struct sys_context *c = rt->rechecks;
+        dequeue_once(c);
+        if (c->thread->wait.state == ARMED)
+            sys_recheck(c);
+    }
+}
+
 static void publish(struct watch_list *list, uint32_t bit, bool on)
 {
     /* EXITED は入出力を持たない対象だけで使う。切断は未読データと共存する。 */
@@ -103,6 +137,9 @@ static void publish(struct watch_list *list, uint32_t bit, bool on)
     if (list->level[index] == on)
         return;
     list->level[index] = on;
+    if (on)
+        for (struct once_link *l = list->once; l; l = l->next)
+            queue_once(l, bit);
     struct watch *choice = NULL;
     enum priority best = SKIP;
     bool passed = false, rotated = false;
@@ -156,35 +193,99 @@ void watch_publish(struct object *o)
     }
 }
 
-/* 編集区間でだけ通知先を繋ぎ替える。最初の登録時にも既存のデータを配送する。
- * 最後の解除後は通常のIPCが購読ロックを取らずに済む。 */
-static void refresh(struct object *o)
+/* 編集区間でのみ変更する。両方向のどちらかに監視が残る間は、
+ * 相手側のキューの変化も書込み可能条件に反映する必要がある。 */
+static void connect_sources(struct object *o)
 {
-    /* 登録の追加・再設定では既に成立している条件も新しい登録へ渡す。 */
-    struct watch_list *list = listeners(o);
-    for (unsigned i = 0; i < WATCH_LEVELS; ++i) list->level[i] = false;
     if (o->type == OBJ_ENDPOINT) {
         struct endpoint *e = (struct endpoint *)o;
-        bool enabled = e->watches.first || e->peer->watches.first;
+        bool enabled = e->watches.first || e->peer->watches.first ||
+                       e->watches.once || e->peer->watches.once;
         e->source.publisher = enabled ? o : NULL;
         e->peer->source.publisher = enabled ? &e->peer->object : NULL;
         if (enabled) {
             watch_publish(o);
             if (e != e->peer) watch_publish(&e->peer->object);
         }
-    } else if (o->type == OBJ_JOB) {
-        if (((struct job *)o)->info.state == PACHA_JOB_TERMINATED)
-            watch_exit(listeners(o));
-    } else if (o->type == OBJ_TASK || o->type == OBJ_THREAD) {
-        if (o->type == OBJ_TASK ? ((struct task *)o)->state == EXITED :
-                                  ((struct thread *)o)->state == DEAD)
-            watch_exit(listeners(o));
-    } else {
+    } else if (o->type >= OBJ_PIPE_READ && o->type <= OBJ_TIMER) {
         struct io_stream *s = ((struct io_port *)o)->stream;
-        bool enabled = s->read.watches.first || s->write.watches.first;
+        bool enabled = s->read.watches.first || s->write.watches.first ||
+                       s->read.watches.once || s->write.watches.once;
         s->source.publisher = enabled ? &s->read.object : NULL;
         if (enabled) watch_publish(&s->read.object);
     }
+}
+
+static void refresh(struct object *o)
+{
+    /* 常設の登録を変更したときだけ既存の成立条件を再配送する。
+     * 一時待機の着脱でEXCLUSIVEの選択をやり直さない。 */
+    struct watch_list *list = listeners(o);
+    for (unsigned i = 0; i < WATCH_LEVELS; ++i) list->level[i] = false;
+    if (o->type == OBJ_JOB) {
+        if (((struct job *)o)->info.state == PACHA_JOB_TERMINATED)
+            watch_exit(list);
+    } else if (o->type == OBJ_TASK || o->type == OBJ_THREAD) {
+        if (o->type == OBJ_TASK ? ((struct task *)o)->state == EXITED :
+                                  ((struct thread *)o)->state == DEAD)
+            watch_exit(list);
+    } else {
+        connect_sources(o);
+    }
+}
+
+/* 一時待機中の通信は編集区間へ戻す。これにより複数の通知元が
+ * 同じ再検査列を操作しても、通知元同士のロックを入れ子にせずに済む。 */
+static uint64_t *observer_count(struct object *o)
+{
+    if (o->type == OBJ_ENDPOINT)
+        return &((struct endpoint *)o)->observers;
+    if (o->type >= OBJ_PIPE_READ && o->type <= OBJ_TIMER)
+        return &((struct io_port *)o)->stream->observers;
+    return NULL;
+}
+
+void watch_once_attach(struct sys_context *c)
+{
+    struct fd_table *t = sys_files(c);
+    c->once_table = t;
+    for (unsigned i = 0; i < c->in.once.watches.count; ++i) {
+        struct object *o = t->slots[c->keys[i].number].cap.object;
+        struct once_link **head = &listeners(o)->once;
+        struct once_link *l = &c->links[i];
+        *l = (struct once_link){c, *head, head};
+        if (*head) (*head)->previous = &l->next;
+        *head = l;
+        ++t->watch_count;
+        uint64_t *count = observer_count(o);
+        if (count) ++*count;
+        connect_sources(o);
+    }
+}
+
+static void remove_once(struct once_link *l, struct object *o)
+{
+    *l->previous = l->next;
+    if (l->next) l->next->previous = l->previous;
+    l->previous = NULL;
+    --l->call->once_table->watch_count;
+    uint64_t *count = observer_count(o);
+    if (count) {
+        if (!*count) __builtin_trap();
+        --*count;
+    }
+    connect_sources(o);
+}
+
+void watch_once_detach(struct sys_context *c)
+{
+    dequeue_once(c);
+    for (unsigned i = 0; i < c->in.once.watches.count; ++i) {
+        /* closeや置換が先に外した番号は既に別の対象を指し得る。 */
+        if (c->links[i].previous)
+            remove_once(&c->links[i], c->once_table->slots[c->keys[i].number].cap.object);
+    }
+    c->once_table = NULL;
 }
 
 static void reset(struct watch *w)
@@ -212,8 +313,28 @@ static void remove_watch(struct watch **link)
 
 void watch_invalidate(struct fd_table *t, uint32_t fd)
 {
-    struct watch_list *list = listeners(t->slots[fd].cap.object);
+    struct object *o = t->slots[fd].cap.object;
+    struct watch_list *list = listeners(o);
     if (!list) return;
+    /* 単一端点の待機も、同じ対象を指す別のFDや別Taskには波及させない。
+     * 閉鎖・置換は編集中なので列の変更はここでの完了処理だけ。 */
+    if (o->type == OBJ_ENDPOINT) {
+        struct endpoint *e = (struct endpoint *)o;
+        for (struct thread *th = e->pollers.first, *next; th; th = next) {
+            next = th->link.next;
+            if (&th->task->files == t && th->wait.watched_fd == fd)
+                wait_complete(th, th->wait.token, CANCELLED);
+        }
+    }
+    /* 旧FDが対象を保持しているうちに、同じ番号の重複登録もすべて外す。 */
+    for (struct once_link *l = list->once, *next; l; l = next) {
+        next = l->next;
+        struct sys_context *c = l->call;
+        if (c->once_table == t && c->keys[l - c->links].number == fd) {
+            remove_once(l, o);
+            wait_complete(c->thread, c->token, CANCELLED);
+        }
+    }
     struct watch **link = &list->first;
     while (*link) {
         struct watch *w = *link;

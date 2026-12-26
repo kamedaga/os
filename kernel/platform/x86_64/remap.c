@@ -8,9 +8,10 @@ enum {
     TRANSLATE = 1u << 31, SET_ROOT = 1u << 30, QUEUED = 1u << 26,
     REMAP = 1u << 25, SET_IRTA = 1u << 24, COMPAT = 1u << 23,
     CAP_DOMAINS = 7, EXT_COHERENT = 1, EXT_SNOOP = 1 << 7, LEAF_SNOOP = 1 << 11,
+    CAP_RWBF = 1 << 4, CAP_CACHING_MODE = 1 << 7,
     CAP_WIDTHS = 0x1f00, CAP_39_BIT = 1 << 9, CAP_48_BIT = 1 << 10,
     EXT_QUEUED = 1 << 1, EXT_REMAP = 1 << 3,
-    ALL_CONTEXTS = 0x11, ALL_TRANSLATIONS = 0x12, ALL_INTERRUPTS = 4,
+    ALL_CONTEXTS = 0x11, ALL_TRANSLATIONS = 0x12, DOMAIN_TRANSLATIONS = 0x22, ALL_INTERRUPTS = 4,
     DRAIN_READ_WRITE = 3 << 6, FENCED_STATUS_WRITE = 5 | (1 << 5) | (1 << 6),
     IRTA_256_ENTRIES = 7,
 };
@@ -96,33 +97,40 @@ static struct descriptor interrupt(uint64_t source, unsigned vector, bool level)
 static void publish(struct pci_function *p, uint64_t root, uint32_t token, bool live)
 {
     struct vtd *t = (struct vtd *)p->iommu;
-    /* 葉の更新中も既存のキューと割込みの経路は有効なまま保つ。 */
-    if (!live) {
-        unsigned bus = (unsigned)p->slot.info.id >> 8;
-        struct descriptor *table = bus ? p->slot.pool->domain.tables : t->contexts;
-        struct descriptor *context = &table[p->slot.info.id & 255];
-        if (root) {
-            /* 装置ごとのDIDと変換幅が見えてからPresentを立てる。 */
-            context->hi = (p->domain_id << 8) | (t->unit.levels - 2);
-            iommu_clean(context, sizeof *context);
-            context->lo = root | 1;
-            iommu_clean(context, sizeof *context);
-            t->bus_root[bus].lo = (bus ? root - PAGE_SIZE : t->context_pa) | 1;
-        } else {
-            context->lo = 0;
-            iommu_clean(context, sizeof *context);
-            context->hi = 0;
-            iommu_clean(context, sizeof *context);
-            /* 二次バスは直結の単一機能だけを登録する。バス0は別装置の表も生きる。 */
-            bool empty = true;
-            if (!bus)
-                for (unsigned i = 0; i < 256; ++i)
-                    empty &= !t->contexts[i].lo;
-            if (empty)
-                t->bus_root[bus].lo = 0;
-        }
-        iommu_clean(&t->bus_root[bus], sizeof *t->bus_root);
+    /* 稼働中は同じコンテキストの葉だけが変わる。専用の DID で
+     * 変換を排出し、撤去したページを返す前に必ず完了を待つ。 */
+    if (live) {
+        const struct descriptor update[] = {
+            {DOMAIN_TRANSLATIONS | DRAIN_READ_WRITE | ((uint64_t)p->domain_id << 16), 0},
+            completion_write(t, token),
+        };
+        iommu_post(&t->unit, update, 2);
+        return;
     }
+    unsigned bus = (unsigned)p->slot.info.id >> 8;
+    struct descriptor *table = bus ? p->slot.pool->domain.tables : t->contexts;
+    struct descriptor *context = &table[p->slot.info.id & 255];
+    if (root) {
+        /* 装置ごとのDIDと変換幅が見えてからPresentを立てる。 */
+        context->hi = (p->domain_id << 8) | (t->unit.levels - 2);
+        iommu_clean(context, sizeof *context);
+        context->lo = root | 1;
+        iommu_clean(context, sizeof *context);
+        t->bus_root[bus].lo = (bus ? root - PAGE_SIZE : t->context_pa) | 1;
+    } else {
+        context->lo = 0;
+        iommu_clean(context, sizeof *context);
+        context->hi = 0;
+        iommu_clean(context, sizeof *context);
+        /* 二次バスは直結の単一機能だけを登録する。バス0は別装置の表も生きる。 */
+        bool empty = true;
+        if (!bus)
+            for (unsigned i = 0; i < 256; ++i)
+                empty &= !t->contexts[i].lo;
+        if (empty)
+            t->bus_root[bus].lo = 0;
+    }
+    iommu_clean(&t->bus_root[bus], sizeof *t->bus_root);
     /* 旧DIDと不在エントリの両方を消す。読取り・書込み排出を指定したIOTLB
      * 無効化の後、フェンス付き完了書込みまでを同一のキューで順序付ける。 */
     const struct descriptor commands[] = {
@@ -183,6 +191,25 @@ static bool start_unit(struct vtd *t, unsigned drain)
     return command(t, QUEUED | REMAP) && command(t, QUEUED | REMAP | TRANSLATE) && ready(&t->unit);
 }
 
+/* 一部の Intel 4 系列は書込みバッファの排出が必要でも RWBF を
+ * 報告しない。該当するホストブリッジでは従来通り無効化を発行する。 */
+static bool needs_write_flush(void)
+{
+    for (unsigned i = 0; i < pci_bus.count; ++i) {
+        switch (functions[i].slot.info.start) {
+        case 0x2a408086:
+        case 0x2e008086:
+        case 0x2e108086:
+        case 0x2e208086:
+        case 0x2e308086:
+        case 0x2e408086:
+        case 0x2e908086:
+            return true;
+        }
+    }
+    return false;
+}
+
 bool remap_init(uintptr_t direct, const struct remap_plan *plan, uint64_t pages, unsigned index)
 {
     struct vtd *t = &controllers[index];
@@ -199,6 +226,7 @@ bool remap_init(uintptr_t direct, const struct remap_plan *plan, uint64_t pages,
     t->contexts = (struct descriptor *)(direct + t->context_pa);
     t->unit = (struct iommu){
         .direct = direct, .levels = cap & CAP_48_BIT ? 4 : cap & CAP_39_BIT ? 3 : 0,
+        .add_without_invalidation = !(cap & (CAP_CACHING_MODE | CAP_RWBF)) && !needs_write_flush(),
         .queue = (struct descriptor *)(direct + pages + 2 * PAGE_SIZE), .tail = 4,
         .leaf_flags = ext & EXT_SNOOP ? LEAF_SNOOP : 0,
         .completion = pages + 4 * PAGE_SIZE, .head = (volatile uint64_t *)(t->regs + HEAD / 4),

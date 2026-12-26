@@ -18,6 +18,7 @@ struct lprs_cgroup {
 static struct lprs_cgroup lprs_cgroup_root;
 static struct lprs_cgroup *lprs_cgroups;
 static uint64_t lprs_cgroup_next_id = 1;
+static uint64_t lprs_cgroup_generation;
 /* Like procfs, the shared Linux personality namespace starts mounted. */
 static int lprs_cgroup_mounted = 1;
 
@@ -45,7 +46,10 @@ static void lprs_cgroup_live(struct lprs_cgroup *g, int delta)
         int before = g->live != 0;
         if (delta > 0) ++g->live;
         else if (g->live) --g->live;
-        if (before != (g->live != 0)) ++g->sequence;
+        if (before != (g->live != 0)) {
+            ++g->sequence;
+            ++lprs_cgroup_generation;
+        }
     }
 }
 static void lprs_cgroup_join(uint64_t id)
@@ -103,6 +107,7 @@ static int lprs_cgroup_remove(struct lprs_cgroup *g)
         if (!child->removed && child->parent == g) return -EBUSY;
     ++g->parent->directory_sequence;
     g->removed = 1;
+    ++lprs_cgroup_generation;
     g->parent = NULL;
     lprs_cgroup_collect();
     return 0;

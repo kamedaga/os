@@ -301,6 +301,16 @@ static void exercise_loader(void)
         fail("directory exec", __LINE__);
     }
     wait_success(pid);
+    pid = fork();
+    if (!pid) {
+        int fd = openat(dir, "privilege", O_PATH | O_CLOEXEC);
+        CHECK(fd >= 0);
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        execv(link, args);
+        fail("proc fd exec", __LINE__);
+    }
+    wait_success(pid);
     CHECK(!close(dir));
 
     pid = fork();

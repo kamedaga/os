@@ -21,9 +21,10 @@
 #ifndef PH_SANDBOX_POWER
 #define PH_SANDBOX_POWER 0
 #endif
-#define PH_BOOT_LOG_SOURCE (PH_SANDBOX_POWER ? PACHA_LOG_SOURCE_KOBOX2_POWER : PH_SANDBOX_WIFI ? PACHA_LOG_SOURCE_KOBOX2_NET : \
+#define PH_LOG_ENDPOINT (PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER)
+#define PH_BOOT_LOG_SOURCE (PH_SANDBOX_POWER ? PACHA_LOG_SOURCE_KOBOX2_POWER : \
     PH_SANDBOX_USB_HID ? PACHA_LOG_SOURCE_KOBOX2_USB : PACHA_LOG_SOURCE_KOBOX2_GPU)
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
 #include <pacha/log.h>
 #endif
 
@@ -35,7 +36,7 @@ static struct kobox_linux_task_report task_report;
 static void (*service_main)(const struct kobox_linux_task_report *, void *);
 static void *service_context;
 
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
 static pacha_fd_t gpu_log_fd;
 static atomic_flag gpu_log_lock = ATOMIC_FLAG_INIT;
 static char gpu_log_line[256];
@@ -184,7 +185,7 @@ static void gpu_log_copy(const char *text, size_t length) {
 #endif
 
 void ph_boot_set_log_fd(pacha_fd_t fd) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     gpu_log_fd = fd >= 16 ? fd : 0;
 #else
     (void)fd;
@@ -193,7 +194,7 @@ void ph_boot_set_log_fd(pacha_fd_t fd) {
 
 void ph_boot_log_fault(unsigned long vector, unsigned long error,
     unsigned long core_relative, unsigned long ip, unsigned long address) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"Linux fault vector=0x", vector}, {" error=0x", error},
         {" core_relative=0x", core_relative}, {" ip=0x", ip},
@@ -209,7 +210,7 @@ void ph_boot_log_dma_failure(unsigned long stage, long native_status,
     unsigned long iova, unsigned long bytes, unsigned long mappings,
     unsigned long mapping_bytes, long fd_status, unsigned long fd_capacity,
     unsigned long fd_free) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field operation[] = {
         {"native DMA failure stage=0x", stage}, {" native=0x", (unsigned long)native_status},
         {" iova=0x", iova}, {" bytes=0x", bytes}, {" mappings=0x", mappings},
@@ -232,7 +233,7 @@ void ph_boot_log_dma_failure(unsigned long stage, long native_status,
 
 void ph_boot_log_fatal(unsigned long source, unsigned long line,
     unsigned long result) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"Linux fatal source=0x", source}, {" line=0x", line},
         {" result=0x", result},
@@ -268,7 +269,7 @@ void ph_boot_log_gpu_export_ready(void) {
 
 void ph_boot_log_gpu_map_failure(unsigned long stage, long status,
     unsigned long handle, unsigned long bytes) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"kobox-drm: map failure stage=0x", stage},
         {" status=0x", (unsigned long)status},
@@ -285,7 +286,7 @@ void ph_boot_log_gpu_page_view_failure(long status, unsigned long parent_fd,
     unsigned long rights, unsigned long cache, unsigned long page_count,
     unsigned long first_page, unsigned long middle_page,
     unsigned long last_page) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"kobox-drm: page view refused status=0x", (unsigned long)status},
         {" parent_fd=0x", parent_fd}, {" rights=0x", rights},
@@ -304,7 +305,7 @@ void ph_boot_log_gpu_bar_export_failure(unsigned long reason, long status,
     unsigned long bar, unsigned long protection, unsigned long cache,
     unsigned long page_count, unsigned long first_page,
     unsigned long last_page) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"kobox-drm: BAR export refused reason=0x", reason},
         {" status=0x", (unsigned long)status},
@@ -321,7 +322,7 @@ void ph_boot_log_gpu_bar_export_failure(unsigned long reason, long status,
 
 void ph_boot_log_gpu_cache_transition(unsigned long stage,
     unsigned long offset, unsigned long bytes, unsigned long mode, long status) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"kobox-drm: cache transition stage=0x", stage},
         {" offset=0x", offset}, {" bytes=0x", bytes},
@@ -337,7 +338,7 @@ void ph_boot_log_gpu_cache_reject(long status, unsigned long offset,
     unsigned long bytes, unsigned long direct_overlaps,
     unsigned long scattered_mappings, unsigned long sample_iova,
     long inventory_status) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"kobox-drm: cache rejected status=0x", (unsigned long)status},
         {" offset=0x", offset}, {" bytes=0x", bytes},
@@ -356,7 +357,7 @@ void ph_boot_log_gpu_cache_reject(long status, unsigned long offset,
 void ph_boot_log_map_failure(unsigned long window, unsigned long offset,
     unsigned long backing, unsigned long bytes, unsigned long protection,
     unsigned long result) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"native mmap refused window=0x", window},
         {" offset=0x", offset},
@@ -379,7 +380,7 @@ void ph_boot_log_map_failure(unsigned long window, unsigned long offset,
 void ph_boot_log_scatter_failure(unsigned long window, unsigned long offset,
     unsigned long first_page, unsigned long pages, unsigned long protection,
     unsigned long step, unsigned long result) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"native scatter map refused step=0x", step},
         {" window=0x", window},
@@ -404,7 +405,7 @@ void ph_boot_log_scatter_failure(unsigned long window, unsigned long offset,
 void ph_boot_log_irq_failure(unsigned long mode, unsigned long index,
     unsigned long count, unsigned long cpu, unsigned long step,
     unsigned long raw, unsigned long result) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"native IRQ allocation refused mode=0x", mode},
         {" index=0x", index},
@@ -428,7 +429,7 @@ void ph_boot_log_irq_failure(unsigned long mode, unsigned long index,
 
 void ph_boot_log_irq_summary(unsigned long received,
     unsigned long dispatched, unsigned long acknowledged) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"native IRQ summary received=0x", received},
         {" dispatched=0x", dispatched},
@@ -444,7 +445,7 @@ void ph_boot_log_irq_summary(unsigned long received,
 
 void ph_boot_log_irq_ready(unsigned long received,
     unsigned long dispatched, unsigned long acknowledged) {
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     const struct gpu_log_field fields[] = {
         {"native IRQ ready received=0x", received},
         {" dispatched=0x", dispatched},
@@ -460,14 +461,16 @@ void ph_boot_log_irq_ready(unsigned long received,
 
 static void console_write(void *context, const char *text, size_t length) {
     (void)context;
-#if PH_ARENA_LAZY || PH_SANDBOX_PTY
+#if PH_ARENA_LAZY || PH_SANDBOX_PTY || PH_SANDBOX_NET
     /* Attribute supply/discard evidence to the sandbox that emitted it. One
      * syscall keeps the prefix and Linux log record together on serial. */
 #if PH_SANDBOX_PTY
     const char *prefix = "[termd] ";
+#elif PH_SANDBOX_NET
+    const char *prefix = "[network] ";
 #else
     const char *prefix = PH_SANDBOX_FS ? "[storage] " :
-        (PH_SANDBOX_WIFI ? "[wifi] " : (PH_SANDBOX_POWER ? "[power] " : "[gpu] "));
+        (PH_SANDBOX_POWER ? "[power] " : "[gpu] ");
 #endif
     char record[2048];
     size_t prefix_size = strlen(prefix);
@@ -479,7 +482,7 @@ static void console_write(void *context, const char *text, size_t length) {
     ph_console_write(text, length);
 #endif
     ph_tail_console(text, length);
-#if PH_SANDBOX_AMDGPU || PH_SANDBOX_I915 || PH_SANDBOX_WIFI || PH_SANDBOX_USB_HID || PH_SANDBOX_POWER
+#if PH_LOG_ENDPOINT
     gpu_log_copy(text, length);
 #endif
 }

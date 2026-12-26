@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "dispatch/authority.h"
-#include "dispatch/files.h"
+#include "dispatch/rx.h"
 #include <fcntl.h>
 #include <string.h>
 
@@ -13,18 +13,21 @@ int filed_file_close(filed_runtime_t *rt, struct filed_file *file)
         return 0;
     }
     file->opened = false;
+    if (file->source) {
+        struct exec_source *source = file->source;
+        file->source = NULL;
+        return exec_source_close(rt, source);
+    }
     return file->executable ? filed_storage_exec_close(rt, file->handle)
                             : filed_storage_close(rt, file->handle);
 }
 
-static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_request q)
+int filed_open_path(filed_runtime_t *rt, struct filed_file *file, struct file_request q,
+                    const char *path)
 {
-    char path[FILE_PATH_MAX];
-    if (!q.length || q.length > sizeof path) {
+    if (!q.length || q.length > FILE_PATH_MAX) {
         return -ENAMETOOLONG;
     }
-    /* 呼出元が書き換えられる窓から一度だけ取り込み、検査と送信に同じ値を使う。 */
-    memcpy(path, file->window, q.length);
     if ((path[0] != '/' && !q.directory) || path[q.length - 1] ||
         memchr(path, 0, q.length - 1)) {
         return -EINVAL;
@@ -47,7 +50,8 @@ static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_r
         if (rc) {
             return rc;
         }
-        unsigned mode = q.flags & O_CREAT ? q.mode & 07777 : 0;
+        bool creates = (q.flags & O_CREAT) || (q.flags & O_TMPFILE) == O_TMPFILE;
+        unsigned mode = creates ? q.mode & 07777 : 0;
         unsigned mask = q.use_mask ? q.creation_mask : rt->actor->creation_mask;
         if (mask > 0777) {
             return -EINVAL;
@@ -61,6 +65,17 @@ static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_r
         file->executable = q.op == FILE_EXEC;
     }
     return rc;
+}
+
+static int open_file(filed_runtime_t *rt, struct filed_file *file, struct file_request q)
+{
+    char path[FILE_PATH_MAX];
+    if (!q.length || q.length > sizeof path) {
+        return -ENAMETOOLONG;
+    }
+    /* 呼出元が書き換えられる窓から一度だけ取り込み、検査と送信に同じ値を使う。 */
+    memcpy(path, file->window, q.length);
+    return filed_open_path(rt, file, q, path);
 }
 
 static int stat_file(filed_runtime_t *rt, struct filed_file *file, struct file_info *info)

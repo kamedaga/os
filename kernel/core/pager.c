@@ -1,6 +1,10 @@
 #include "vm_internal.h"
 #include "execution.h"
 
+#ifdef __FRAMAC__
+extern uint32_t __atomic_load_n(const uint32_t *, int);
+#endif
+
 int pager_create(struct pager *p, struct vm_pool *pool, struct factory *owner, uint32_t capacity)
 {
     if (!capacity)
@@ -111,12 +115,17 @@ int pager_request_page(struct pager_link *link, uint64_t offset, uint64_t *id)
     int error = vm_issue_id(p->pool, id);
     if (error)
         return error;
+    ++p->unread;
     *empty = (struct pager_request){ .link = link, .offset = offset, .id = *id };
     return AGAIN;
 }
 
 int pager_receive(struct pager *p, struct page_request *out)
 {
+    /* 受信待ちは別のシステムコールの完了時にも再検査される。
+     * VM 編集区間で未受信の要求だけを数え、空なら全枠を調べない。 */
+    if (!p->unread)
+        return AGAIN;
     struct pager_request *first = NULL;
     for (uint32_t i = 0; i < p->capacity; ++i) {
         struct pager_request *r = &p->requests[i];
@@ -125,6 +134,7 @@ int pager_receive(struct pager *p, struct page_request *out)
     }
     if (!first)
         return AGAIN;
+    --p->unread;
     first->received = true;
     *out = (struct page_request){first->id, first->offset, first->link->memory};
     return OK;
@@ -202,6 +212,8 @@ static void complete(struct pager_request *r, int result)
     /* 待機者の登録を外してから完了させる。期限が先なら古いトークンは勝てない。
      * 起床後のアクセスは空間を引き直す。応答に古い仮想アドレスを使わせない。 */
     struct pager *port = r->link->port;
+    if (!r->received)
+        --port->unread;
     while (r->waiters) {
         struct pager_waiter *w = r->waiters;
         r->waiters = w->next;
@@ -274,7 +286,82 @@ int pager_supply(struct pager *p, uint64_t id, struct frame *page)
     return OK;
 }
 
-int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, uint64_t offset, bool share)
+static int supply_page(struct shared_memory *dst, uint64_t target,
+                       struct shared_memory *src, uint64_t offset, bool share)
+{
+    struct vm_pool *pool = dst->pool;
+    if (offset % PAGE_SIZE ||
+        offset >= src->size || src->size - offset < PAGE_SIZE)
+        return INVALID;
+    struct memory_record *r = memory_find(src, offset);
+    if (!r)
+        return FAULT;
+    /* 端数のある共有先では元ページの末尾を消すことも公開することもできない。 */
+    if (target >= dst->size || (share && dst->size - target < PAGE_SIZE))
+        return INVALID;
+    /* DMAは元の物理ページを固定する。共有なら元の参照とCPU写像を維持できるが、
+     * 排他的な貸出や、CPUが参照中のページの再保護はできない。 */
+    if (src->links || r->lent || r->origin ||
+        (share ? page_cpu_pinned(r->page) : (r->page->shares || page_pinned(r->page))))
+        return BUSY;
+    /* DMA書込みはCPUの保護で捕捉できない。最初から変更済みとし、
+     * 最後のwriterが離れた後のwritebackで全別名を再保護する。 */
+    bool dirty = share && r->page->writers;
+    int error = OK;
+    if (!share)
+        error = vm_aliases(src, offset, offset + PAGE_SIZE, DISCARD);
+    else if (!dirty)
+        error = vm_reprotect(r->page);
+    if (error)
+        return error;
+    error = object_get(&src->object);
+    if (error)
+        return error;
+    error = page_ref(r->page);
+    if (error) {
+        memory_put(src);
+        return error;
+    }
+    struct memory_record *record;
+    error = memory_install(dst, target, r->page, &record);
+    if (error) {
+        page_drop(pool->ram, r->page);
+        memory_put(src);
+        return error;
+    }
+    if (share) {
+        record->dirty = dirty;
+        record->destination = dst;
+        record->next_share = r->page->shares;
+        r->page->shares = record;
+    } else {
+        r->lent = true;
+    }
+    record->origin = src;
+    record->origin_offset = offset;
+    uint64_t valid = dst->size - target;
+    if (valid < PAGE_SIZE) {
+        unsigned char *data = frame_data(pool->ram, r->page);
+        page_zero(data + valid, PAGE_SIZE - valid);
+    }
+    return OK;
+}
+
+/* 別の待機者を取り残さないよう、未受信の要求も含めて最も近い位置で止める。 */
+static uint64_t supply_end(struct pager *p, const struct pager_request *request)
+{
+    uint64_t end = request->link->end;
+    for (uint32_t i = 0; i < p->capacity; ++i) {
+        const struct pager_request *other = &p->requests[i];
+        if (other->link == request->link && other->offset > request->offset &&
+            other->offset < end)
+            end = other->offset;
+    }
+    return end;
+}
+
+static int supply_pages(struct pager *p, uint64_t id, const struct capability *cap,
+                        const uint64_t *offsets, size_t count, bool share)
 {
     if (!cap->object || cap->object->type != OBJ_MEMORY)
         return BAD_FD;
@@ -287,52 +374,43 @@ int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap, 
         return CANCELLED;
     struct shared_memory *src = (struct shared_memory *)cap->object;
     struct shared_memory *dst = request->link->memory;
-    if (src->pool != p->pool || src == dst || offset % PAGE_SIZE ||
-        offset >= src->size || src->size - offset < PAGE_SIZE)
+    if (src->pool != p->pool || src == dst || request->offset >= request->link->end)
         return INVALID;
-    struct memory_record *r = memory_find(src, offset);
-    if (!r)
-        return FAULT;
-    /* 端数のある共有先では元ページの末尾を消すことも公開することもできない。 */
-    if (share && dst->size - request->offset < PAGE_SIZE)
-        return INVALID;
-    if (src->links || r->lent || r->origin || (!share && r->page->shares) || page_pinned(r->page))
-        return BUSY;
-    /* 共有開始後の最初の書込みを必ず捕捉する。貸出時は読取りも止める。 */
-    int error = vm_aliases(src, offset, offset + PAGE_SIZE, share ? WRITEBACK : DISCARD);
-    if (error)
-        return error;
-    error = object_get(&src->object);
-    if (error)
-        return error;
-    error = page_ref(r->page);
-    if (error) {
-        memory_put(src);
-        return error;
-    }
-    struct memory_record *record;
-    error = memory_install(dst, request->offset, r->page, &record);
-    if (error) {
-        page_drop(p->pool->ram, r->page);
-        memory_put(src);
-        return error;
-    }
-    if (share) {
-        record->destination = dst;
-        record->next_share = r->page->shares;
-        r->page->shares = record;
-    } else {
-        r->lent = true;
-    }
-    record->origin = src;
-    record->origin_offset = offset;
-    uint64_t valid = dst->size - request->offset;
-    if (valid < PAGE_SIZE) {
-        unsigned char *data = frame_data(p->pool->ram, r->page);
-        page_zero(data + valid, PAGE_SIZE - valid);
+
+    uint64_t target = request->offset;
+    uint64_t end = count > 1 ? supply_end(p, request) : request->link->end;
+    size_t done = 0;
+
+    /* 先頭で失敗した場合だけ要求を保持する。後続の失敗で既に公開した
+     * ページを取り消すと、供給元が解放できる範囲を判断できなくなる。 */
+    while (done < count && target < end) {
+        if (done && memory_find(dst, target))
+            break;
+        int error = supply_page(dst, target, src, offsets[done], share);
+        if (error && !done)
+            return error;
+        if (error)
+            break;
+        ++done;
+        target += PAGE_SIZE;
     }
     complete(request, OK);
-    return OK;
+    return (int)done;
+}
+
+int pager_share_batch(struct pager *p, uint64_t id, const struct capability *cap,
+                      const uint64_t *offsets, size_t count)
+{
+    if (!count || count > PACHA_BATCH)
+        return INVALID;
+    return supply_pages(p, id, cap, offsets, count, true);
+}
+
+int pager_supply_fd(struct pager *p, uint64_t id, const struct capability *cap,
+                    uint64_t offset, bool share)
+{
+    int result = supply_pages(p, id, cap, &offset, 1, share);
+    return result == 1 ? OK : result;
 }
 
 int pager_release(struct pager *p, const struct capability *cap)
@@ -427,10 +505,16 @@ int pager_writeback_begin(struct pager *p, struct shared_memory *m, uint64_t off
         return AGAIN;
     if (!out)
         return INVALID;
-    int error = vm_aliases(m, offset, end, WRITEBACK);
-    if (error)
-        return error;
-    error = vm_issue_id(p->pool, id);
+    /* 途中で退避待ちになっても dirty は全件維持する。先に保護したページは
+     * 次の書込みで再び fault し、再試行時に同じ一覧へ登録される。 */
+    for (struct memory_record *r = m->records; r && r->offset < end; r = r->next) {
+        if (r->offset < offset || !r->dirty)
+            continue;
+        int error = vm_reprotect(r->page);
+        if (error)
+            return error;
+    }
+    int error = vm_issue_id(p->pool, id);
     if (error)
         return error;
     *count = 0;

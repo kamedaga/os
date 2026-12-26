@@ -5,7 +5,7 @@ enum { LOCAL_INFO = 0x53000000, QUERY_PORT = 10, IMAGE_FD = 11 };
 struct local_info {
     char name[CAP_NAME];
     size_t image_size;
-    int files, terminal;
+    int files, terminal, network;
 };
 
 struct local_manager {

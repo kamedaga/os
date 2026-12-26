@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "virtual.h"
+#include "unix.h"
 #include <stdlib.h>
 #include <fcntl.h>
 #include <string.h>
@@ -24,12 +25,12 @@ static int subscribe(int set, int fd, unsigned conditions, unsigned flags, int c
     return rc ? -ENOMEM : 0;
 }
 
-int subscription(void)
+int subscription(int notices)
 {
     if (reserve_handles(2)) return -EMFILE;
     int set = pacha_sys_wait_bind((struct pacha_create){-1, 0, PACHA_R_CONTROL | PACHA_R_WAIT});
     if (set < 0) return -EMFILE;
-    if (subscribe(set, job_notices(), PACHA_READABLE | PACHA_PEER_CLOSED, 0, 0)) {
+    if (notices >= 0 && subscribe(set, notices, PACHA_READABLE | PACHA_PEER_CLOSED, 0, 0)) {
         pacha_sys_fd_close(set);
         return -ENOMEM;
     }
@@ -49,8 +50,9 @@ static int sleep_until(int set, uint64_t end)
 
 unsigned stream_conditions(struct description *s, unsigned events)
 {
+    if (s->kind == NETWORK_SOCKET || s->kind == NETWORK_TUN) return PACHA_READABLE | PACHA_PEER_CLOSED;
     unsigned result = 0;
-    if (s->kind == PIPE_IN || s->kind == PIPE_OUT) result |= PACHA_PEER_CLOSED;
+    if (s->kind == INPUT_DEVICE || s->kind == PIPE_IN || s->kind == PIPE_OUT) result |= PACHA_PEER_CLOSED;
     if ((events & POLLIN) && s->kind != PIPE_OUT) result |= PACHA_READABLE;
     if ((events & POLLOUT) && (s->kind == PIPE_OUT || s->kind == COUNTER)) result |= PACHA_WRITABLE;
     return result;
@@ -71,14 +73,14 @@ int io_ready(int fd, int condition)
     return pacha_sys_wait_once((struct pacha_once){{(uintptr_t)&watch, 1}, 0}) > 0;
 }
 
-int sample(struct description *s, int index, unsigned events)
+static int sample_ready(struct description *s, int index, unsigned events, bool consume)
 {
     int result = 0;
     if (!s) {
         int fd = native_file(index);
         if (fd < 0) return POLLNVAL;
         if (fd < 3 && launch_info()->terminal) {
-            result = terminal_events();
+            result = terminal_events(NULL);
             return result < 0 ? POLLERR : result & (events | POLLHUP | POLLERR);
         }
         if (!fd) {
@@ -88,18 +90,27 @@ int sample(struct description *s, int index, unsigned events)
         }
         return events & (POLLIN | POLLOUT);
     }
-    if (s->file && s->file->device == DEV_TTY) {
-        int ready = terminal_events();
+    if (s->kind == TERMINAL) {
+        int ready = terminal_events(s);
         return ready < 0 ? POLLERR : ready & (events | POLLHUP | POLLERR);
     }
+    if (s->file && (s->file->mounts || s->file->hostname)) {
+        uint64_t seq = s->file->mounts ? mount_generation() : session_hostname(NULL);
+        uint64_t previous = consume ? atomic_exchange(&s->state->mask, seq) : atomic_load(&s->state->mask);
+        if (previous != seq)
+            return POLLERR | (events & (POLLPRI | POLLIN | POLLRDNORM));
+    }
+    if (s->kind == INPUT_DEVICE) return input_ready(s, events);
+    if (s->drm) return drm_events(s->drm, events);
     if (s->kind == MEMFILE || s->kind == VIRTUAL) return events & (POLLIN | POLLOUT);
+    if (s->kind == NETWORK_SOCKET || s->kind == NETWORK_TUN) return network_events(s, events);
     if (s->kind == LOCAL_SOCKET) return unix_events(s, events);
     if (s->kind == FIFO) return fifo_events(s, events);
     if (s->kind == SIGNALS) {
         uint64_t mask = s->state->mask;
         return (events & POLLIN) && job_call(LPRS_PENDING, mask, mask >> 32) > 0 ? POLLIN : 0;
     }
-    if (s->kind == QUEUE) return POLLNVAL;
+    if (s->kind == QUEUE) return events & POLLIN ? epoll_readable(s) : 0;
     unsigned wanted = stream_conditions(s, events);
     /* 最後の書込みを読み落とさないように、切断を確認してから残りを調べる。 */
     unsigned ready = 0;
@@ -108,6 +119,17 @@ int sample(struct description *s, int index, unsigned events)
     if ((wanted & PACHA_READABLE) && io_ready(s->handle, PACHA_READABLE)) ready |= PACHA_READABLE;
     if ((wanted & PACHA_WRITABLE) && io_ready(s->handle, PACHA_WRITABLE)) ready |= PACHA_WRITABLE;
     return stream_events(s, ready);
+}
+
+int sample(struct description *s, int index, unsigned events)
+{
+    return sample_ready(s, index, events, true);
+}
+
+/* epoll の入れ子では、外側が可読性を調べても内側の通知を消費しない。 */
+int peek_ready(struct description *s, int index, unsigned events)
+{
+    return sample_ready(s, index, events, false);
 }
 
 int attach(int set, struct description *s, int index, unsigned events, unsigned flags)
@@ -120,6 +142,10 @@ int attach(int set, struct description *s, int index, unsigned events, unsigned 
         }
         return 0;
     }
+    /* 端末のハンドルは寿命用。入出力の通知は Supervisor の購読から届く。 */
+    if (s->kind == TERMINAL) {
+        return 0;
+    }
     if (s->kind == FIFO) {
         int mode = s->state->flags & O_ACCMODE;
         if (mode != O_WRONLY && (events & POLLIN) && subscribe(set, s->handle, PACHA_READABLE, flags, 0))
@@ -128,9 +154,48 @@ int attach(int set, struct description *s, int index, unsigned events, unsigned 
             return subscribe(set, mode == O_RDWR ? s->writer : s->handle, PACHA_WRITABLE, flags, 0);
         return 0;
     }
-    if (s->kind == MEMFILE || s->handle < 0 || s->kind == QUEUE) return 0;
+    if (s->kind == QUEUE) return events & POLLIN ? epoll_subscribe(set, s) : 0;
+    if (s->drm) {
+        int ev = drm_event_fd(s->drm);
+        if (ev < 0) return 0;
+        unsigned wanted = PACHA_PEER_CLOSED | (events & POLLIN ? PACHA_READABLE : 0);
+        return subscribe(set, ev, wanted, flags, 0);
+    }
+    if (s->kind == MEMFILE || s->handle < 0) return 0;
     unsigned wanted = stream_conditions(s, events);
     return wanted ? subscribe(set, s->handle, wanted, flags, s->kind == COUNTER) : 0;
+}
+
+static int scan_ready(struct pollfd *fds, size_t count)
+{
+    int rc = 0;
+    for (size_t i = 0; i < count;) {
+        struct pollfd *p = &fds[i];
+        int fd = p->fd;
+        struct description *s = fd < 0 ? NULL : description_for(fd);
+        if (!s || s->kind != LOCAL_SOCKET) {
+            p->revents = fd < 0 ? 0 : sample(s, fd, p->events);
+            if (p->revents) ++rc;
+            ++i;
+            continue;
+        }
+        int32_t ids[UNIX_POLL_MAX] = {s->token};
+        int16_t ready[UNIX_POLL_MAX];
+        unsigned n = 1;
+        while (n < UNIX_POLL_MAX && i + n < count) {
+            int next = p[n].fd;
+            struct description *other = next < 0 ? NULL : description_for(next);
+            if (!other || other->kind != LOCAL_SOCKET) break;
+            ids[n++] = other->token;
+        }
+        unix_poll(ids, n, ready);
+        for (unsigned j = 0; j < n; ++j) {
+            p[j].revents = unix_mask(ready[j], p[j].events);
+            if (p[j].revents) ++rc;
+        }
+        i += n;
+    }
+    return rc;
 }
 
 /* 先に購読してから状態を確認する。重複した FD や一つの通知にまとめられた
@@ -138,43 +203,46 @@ int attach(int set, struct description *s, int index, unsigned events, unsigned 
 static int poll_files(struct pollfd *fds, size_t count, uint64_t end)
 {
     if (count > 1u << 20) return -EINVAL;
-    int set = -1, rc;
-    if (end) {
-        set = subscription();
-        if (set < 0) return set;
-        for (size_t i = 0; i < count; ++i) {
-            int fd = fds[i].fd;
-            rc = attach(set, description_for(fd), fd, fds[i].events, PACHA_EDGE);
-            if (rc) goto done;
-        }
+    /* 既に準備済みの FD があるときは wait set の作成・登録・破棄を省く。 */
+    int rc = scan_ready(fds, count);
+    if (rc || !end) return rc;
+    int set = subscription(job_port());
+    if (set < 0) return set;
+    for (size_t i = 0; i < count; ++i) {
+        int fd = fds[i].fd;
+        rc = attach(set, description_for(fd), fd, fds[i].events, PACHA_EDGE);
+        if (rc) goto done;
     }
     for (;;) {
         job_clear();
-        rc = 0;
-        for (size_t i = 0; i < count; ++i) {
-            struct pollfd *p = &fds[i];
-            p->revents = p->fd < 0 ? 0 : sample(description_for(p->fd), p->fd, p->events);
-            if (p->revents) ++rc;
-        }
-        if (rc || !end) break;
+        rc = scan_ready(fds, count);
+        if (rc) break;
         rc = sleep_until(set, end);
         if (rc <= 0) break;
     }
 done:
-    if (set >= 0) pacha_sys_fd_close(set);
+    pacha_sys_fd_close(set);
     return rc;
 }
 
 int wait_stream(struct description *s, int writing)
 {
+    return wait_stream_until(s, writing, PACHA_FOREVER);
+}
+
+int wait_stream_until(struct description *s, int writing, uint64_t deadline)
+{
     int events = writing ? POLLOUT : POLLIN;
-    int set = subscription();
+    int set = subscription(job_port());
     if (set < 0) return set;
     int rc = attach(set, s, -1, events, 0);
     while (!rc) {
         job_clear();
         if (sample(s, -1, events)) break;
-        rc = sleep_until(set, PACHA_FOREVER);
+        rc = sleep_until(set, deadline);
+        if (!rc) {
+            rc = -ETIMEDOUT;
+        }
         if (rc > 0) rc = 0;
     }
     pacha_sys_fd_close(set);
@@ -228,7 +296,8 @@ static long do_wait(registers *r)
     if (r->rax == SYS_poll) return poll_files((void *)r->rdi, r->rsi, deadline(r->rdx));
     if (r->rax == SYS_epoll_wait || r->rax == SYS_epoll_pwait || r->rax == SYS_epoll_ctl)
         return epoll_call(r, deadline(r->r10));
-    struct timespec *timeout = (void *)(r->rax == SYS_ppoll ? r->rdx : r->r8);
+    struct timespec *timeout = (void *)(r->rax == SYS_ppoll ? r->rdx :
+                                       r->rax == SYS_epoll_pwait2 ? r->r10 : r->r8);
     struct timespec converted;
     if (r->rax == SYS_select && timeout) {
         struct timeval *tv = (void *)timeout;
@@ -238,12 +307,15 @@ static long do_wait(registers *r)
     }
     uint64_t end = PACHA_FOREVER;
     if (timeout) {
+        if (r->rax == SYS_epoll_pwait2 &&
+            !guest_accessible(timeout, sizeof *timeout, PACHA_VM_READ)) return -EFAULT;
         if (to_ns(*timeout, &end)) return -EINVAL;
         if (end) {
             uint64_t now = monotonic_ns();
             end = end > UINT64_MAX - now ? PACHA_FOREVER : now + end;
         }
     }
+    if (r->rax == SYS_epoll_pwait2) return epoll_call(r, end);
     if (r->rax == SYS_ppoll) return poll_files((void *)r->rdi, r->rsi, end);
     return select_files(a, b, (void *)r->rdx, (void *)r->r10, end);
 }
@@ -254,7 +326,7 @@ long multiplex(registers *r)
     if (r->rax == SYS_ppoll) {
         mask = (void *)r->r10;
         bytes = r->r8;
-    } else if (r->rax == SYS_epoll_pwait) {
+    } else if (r->rax == SYS_epoll_pwait || r->rax == SYS_epoll_pwait2) {
         mask = (void *)r->r8;
         bytes = r->r9;
     } else if (r->rax == SYS_pselect6 && r->r9) {
@@ -264,6 +336,7 @@ long multiplex(registers *r)
     }
     if (!mask) return do_wait(r);
     if (bytes != 8) return -EINVAL;
+    if (!guest_accessible(mask, sizeof *mask, PACHA_VM_READ)) return -EFAULT;
     int rc = signal_swap(*mask, &old);
     if (rc) return rc;
     long result = do_wait(r);

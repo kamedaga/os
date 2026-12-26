@@ -11,6 +11,7 @@ static int linux_result;
 static uint64_t mount_flags;
 static int bad_size;
 static unsigned ordinary_calls,owner_calls;
+static unsigned stat_mode;
 static size_t read_budget=20000;
 static int read_error;
 static uint32_t snapshot_generation=17, snapshot_valid=1;
@@ -43,7 +44,9 @@ static int exchange(struct filed_storage_owner *owner,const uint8_t *input,
         for(size_t i=0;i<response.data_length;++i)
             output[KB2_FILESYSTEM_RESPONSE_SIZE+i]=(uint8_t)(request.offset+i);
     } else if(request.opcode==KB2_FILESYSTEM_OP_STATX) {
-        if (request.mode==KB2_FILESYSTEM_SNAPSHOT_QUERY) {
+        stat_mode = request.mode;
+        if (request.mode == KB2_FILESYSTEM_SNAPSHOT_QUERY ||
+            request.mode == KB2_FILESYSTEM_MAP_READ_QUERY) {
             assert(!control && request.flags==0x1000);
             response.data_length=KB2_FILESYSTEM_SNAPSHOT_STAT_SIZE;
             memset(output+KB2_FILESYSTEM_RESPONSE_SIZE,0,KB2_FILESYSTEM_SNAPSHOT_STAT_SIZE);
@@ -156,6 +159,8 @@ int main(void)
     assert(!filed_storage_exec_stat(&runtime,42,&stat) && stat.size==99);
     assert(!filed_storage_exec_close(&runtime,42));
     assert(owner_calls==12 && ordinary_calls==11);
+    assert(!filed_storage_map_read_stat(&runtime, 42, &stat));
+    assert(stat_mode == KB2_FILESYSTEM_MAP_READ_QUERY && stat.snapshot_valid);
     unsigned before=ordinary_calls;
     assert(!filed_storage_snapshot_stat(&runtime,42,&stat));
     assert(ordinary_calls==before+1 && stat.inode_generation==17 && stat.snapshot_valid &&
@@ -172,6 +177,14 @@ int main(void)
     assert(!filed_storage_snapshot_stat(&runtime,42,&stat) && stat.snapshot_valid && !stat.inode_generation);
     valid=1;
     assert(!filed_storage_snapshot_pread(&runtime,42,0,data,8,&got,&stat,&valid) && valid);
+    assert(!filed_storage_snapshot_pread(&runtime,42,0,data,sizeof(data),&got,&stat,&valid));
+    assert(valid && got==read_budget);
+    runtime.bootstrap.queue_arena_bytes+=4096;
+    read_budget+=4096;
+    assert(!filed_storage_snapshot_pread(&runtime,42,0,data,sizeof(data),&got,&stat,&valid));
+    assert(valid && got==4096);
+    assert(!filed_storage_snapshot_pread(&runtime,42,4096,data,4101,&got,&stat,&valid));
+    assert(valid && got==4101);
     puts("filed snapshot stat/pread: real metadata in one exchange each, changed/missing cookie and legitimate zero generation: PASS");
     puts("filed private EXEC_OPEN owner RPC / executable mmap noexec policy: PASS");
 }

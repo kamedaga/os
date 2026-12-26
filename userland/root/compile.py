@@ -68,6 +68,10 @@ def rights(values, allowed, where):
 def parse(path):
     with path.open("rb") as f:
         config = tomllib.load(f)
+    return parse_config(path, config)
+
+
+def parse_config(path, config):
     table(config, {"service", "shutdown_ms", "stop_when_ready"}, "profile")
     services = config.get("service")
     require(isinstance(services, dict) and 1 <= len(services) <= 15,
@@ -79,7 +83,7 @@ def parse(path):
     for key, item in services.items():
         name(key, "service")
         table(item, {"image", "cpu", "provides", "uses", "after", "ready_timeout_ms",
-                     "restart", "self", "storage", "loader", "sessions"}, key)
+                     "restart", "self", "storage", "network", "gpu", "virtio_input", "loader", "sessions"}, key)
         image = item.get("image")
         require(isinstance(image, str) and image, f"{key}.image: expected path")
         if "loader" in item:
@@ -94,6 +98,18 @@ def parse(path):
         if item.get("storage"):
             require("SPAWN" in item.get("self", []) and "loader" not in item,
                     f"{key}: storage owner requires SPAWN and embedded image")
+        for kind in ("network", "gpu"):
+            require(type(item.get(kind, False)) is bool, f"{key}: invalid {kind} grant")
+            if item.get(kind):
+                require("SPAWN" in item.get("self", []) and not item.get("storage")
+                        and "sessions" not in item and "loader" not in item,
+                        f"{key}: {kind} owner requires SPAWN and a dedicated embedded image")
+        require(not (item.get("network") and item.get("gpu")), f"{key}: conflicting devices")
+        require(type(item.get("virtio_input", False)) is bool, f"{key}: invalid input grant")
+        if item.get("virtio_input"):
+            require(not any(item.get(k) for k in ("network", "gpu", "storage", "self"))
+                    and "sessions" not in item and "loader" not in item,
+                    f"{key}: input requires a dedicated embedded service")
         if "cpu" in item:
             number(item["cpu"], key + ".cpu", 0, 1023)
         number(item.get("ready_timeout_ms", 2000), key + ".ready_timeout_ms", 1)
@@ -110,6 +126,12 @@ def parse(path):
         if "loader" in item:
             deps[key].add(item["loader"].partition(".")[0])
         fds = {5, 6, 9, 10} if item.get("storage") else set()
+        if item.get("network"):
+            fds.update((5, 11))
+        if item.get("gpu"):
+            fds.update((5, 12))
+        if item.get("virtio_input"):
+            fds.update((13, 14))
         if "sessions" in item:
             pool = item["sessions"]
             table(pool, {"bytes", "pages"}, key + ".sessions")
@@ -141,12 +163,18 @@ def parse(path):
                     ref = edge.get("from")
                     require(isinstance(ref, str), f"{where}.from: expected endpoint")
                     deps[key].add(ref.partition(".")[0])
-                    rights(edge.get("rights"), {"CALL", "SEND", "WAIT", "TRANSFER"}, where)
+                    rights(edge.get("rights"), {"CALL", "SEND", "WAIT", "TRANSFER", "INSPECT"}, where)
         if "sessions" in item:
             require(any(p["fd"] == 7 and set(p["rights"]) == {"RECV", "WAIT"}
                         for p in item.get("provides", [])), f"{key}: missing session control port")
         require(len(fds) <= 11, f"{key}: initial FD limit exceeded")
 
+    require(sum(s.get("virtio_input", False) for s in services.values()) <= 1,
+            "virtio_input: duplicate owner")
+    require(sum(s.get("gpu", False) for s in services.values()) <= 1,
+            "gpu: duplicate owner")
+    require(sum(s.get("network", False) for s in services.values()) <= 1,
+            "network: duplicate owner")
     require(sum(s.get("storage", False) for s in services.values()) <= 1,
             "storage: duplicate owner")
     for key, item in services.items():
@@ -160,7 +188,7 @@ def parse(path):
             if "sessions" in provider and port["fd"] == 7:
                 require(edge["rights"] == ["CALL"], f"{key}: session clients require CALL only")
             if "TRANSFER" in edge["rights"]:
-                require(port.get("file_manager") or ("sessions" in item and set(edge["rights"]) == {"CALL", "TRANSFER"}),
+                require(port.get("file_manager") or ("sessions" in item and set(edge["rights"]) - {"INSPECT"} == {"CALL", "TRANSFER"}),
                         f"{key}: unexpected endpoint delegation")
             if "file_rights" in edge:
                 require(port.get("file_manager"), f"{key}: file_rights requires FileD")
@@ -212,7 +240,8 @@ def emit(plan, binaries, directory):
             connected |= 1 << owner
             extra = " | ".join("FILE_ALLOW_" + v for v in edge.get("file_rights", [])) or "0"
             links.append("{%d, %d, %d, %s, %s}" % (edge["fd"], owner, ports[edge["from"]],
-                                                rights(edge["rights"], {"CALL", "SEND", "WAIT", "TRANSFER"}, key), extra))
+                                                rights(edge["rights"], {"CALL", "SEND", "WAIT", "TRANSFER", "INSPECT"}, key), extra))
+        device = "PACHA_BOOT_NETWORK" if item.get("network") else "PACHA_BOOT_GPU" if item.get("gpu") else "0"
         after = sum(1 << order[dep] for dep in item.get("after", []))
         if path is None:
             loader = item["loader"]
@@ -225,6 +254,7 @@ def emit(plan, binaries, directory):
             pool = item["sessions"]
             source += f', .sessions = {{{pool["bytes"]}, {pool["pages"]}}}'
         code.extend([f'    {{ .name = "{key}", {source}, .storage = {int(item.get("storage", False))},',
+                     f'      .device_fd = {device}, .virtio_input = {int(item.get("virtio_input", False))},',
                      f'      .cpu = {item.get("cpu", -1)}, .self = {"PACHA_R_SPAWN" if item.get("self") else "0"},',
                      f'      .after = {after}, .connected = {connected}, .timeout_ms = {item.get("ready_timeout_ms", 2000)},',
                      f'      .attempts = {restart.get("attempts", 0)}, .window_ms = {restart.get("window_ms", 0)},',

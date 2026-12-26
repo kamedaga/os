@@ -165,6 +165,11 @@ struct decision {
     char permission[48];
 };
 
+int policy_capsule(const struct file_credentials *ids)
+{
+    return policy_check(ids->security.context, "system_u:system_r:capsule_t", "fd", "use");
+}
+
 int policy_check(const char *from, const char *to, const char *kind, const char *permission)
 {
     static struct decision cache[16];

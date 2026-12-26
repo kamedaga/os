@@ -26,6 +26,7 @@ static atomic_uint async_jobs, async_started_jobs, async_done, async_returned, a
 static atomic_uint async_consumed, async_wake_calls;
 static atomic_uint async_stop_requested, async_unblock, async_wakes, async_started, async_finished;
 static int async_inject;
+static int notify_before_idle;
 static int ready_failure, startup_failure;
 static unsigned startup_started, startup_finished, startup_stopped;
 static unsigned ready_mode, ready_sends, ready_waits, ready_completed_waits;
@@ -500,6 +501,11 @@ static int async_advance(void *context, void *service, struct ph_ipc *ipc, bool 
     }
     if (quiescing && atomic_load(&async_freed) == 3)
         return PH_LIFECYCLE_SERVICE_IDLE;
+    if (notify_before_idle) {
+        assert(!progress);
+        notify_before_idle = 0;
+        ph_lifecycle_notify(&lifecycle);
+    }
     if (async_inject == 1 && !quiescing && atomic_load(&async_stop_requested))
         return -EIO;
     return progress;
@@ -544,6 +550,12 @@ static void run_async_case(int inject) {
     assert(!lifecycle.port.start(&lifecycle, &task));
     assert(!lifecycle.port.ready(&lifecycle));
     async_pump_until(&async_freed, 2);
+
+    /* 最後の確認後に Pager が新しい要求を公開しても、空の処理結果で
+     * 通知を消さず、次の巡回を要求する。 */
+    notify_before_idle = 1;
+    assert(lifecycle.port.advance(&lifecycle, &task) == PH_LIFECYCLE_SERVICE_PROGRESS);
+    assert(!notify_before_idle && lifecycle.port.pending(&lifecycle) == 2);
     assert(!atomic_load(&async_wake_calls)); /* No completion-to-native IPC. */
     assert(atomic_load(&async_returned) == 2 && !ring_stops && !atomic_load(&async_finished));
     atomic_store(&async_stop_requested, 1); async_changed();

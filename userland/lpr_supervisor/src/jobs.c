@@ -6,8 +6,12 @@
 #include "unix.h"
 #include "sysv_shm.h"
 #include "session_credentials.h"
+#include "../../filed/include/filed/credential_memory.h"
 #include "terminal.h"
+#include "cgroup.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +20,7 @@
 struct worker {
     int tid, port;
     struct credentials *credentials;
+    char comm[LPRS_COMM_BYTES];
 };
 
 struct process {
@@ -23,11 +28,13 @@ struct process {
     int pid, parent, group, sid, threads;
     struct worker *workers;
     lprs_shm_attachment_t *shm;
-    bool leader_exited;
+    bool leader_exited, without_tty;
     char *image, *pending_image;
+    char comm[LPRS_COMM_BYTES];
     unsigned image_size, pending_size, received;
     int image_id;
     struct credentials *credentials;
+    struct credentials *fork_files;
     struct exec_plan *pending_exec;
     struct inherited_file *inherited;
     unsigned mask;
@@ -35,7 +42,10 @@ struct process {
     int alarm, death; /* 未作成は 0、作成後は FD + 1。 */
     bool execed, stopped, exited, subreaper, adopted;
     unsigned child_flags;
+    int parent_death_signal;
     int status;
+    uint64_t cgroup_id;
+    int oom_score_adj, oom_score_adj_min;
     uint64_t user_ns, kernel_ns;
     uint64_t caught, ignored, blocked, pending, interrupts;
     int sender[64];
@@ -68,6 +78,7 @@ static void clear_workers(struct process *p)
 
 static void free_process(struct process *p)
 {
+    if (p->exited) lprs_cgroup_leave(p->cgroup_id, 0);
     if (p->death) {
         pacha_sys_fd_close(p->death - 1);
     }
@@ -76,6 +87,7 @@ static void free_process(struct process *p)
     release_files(p->inherited);
     discard_exec(p->pending_exec);
     release_credentials(p->credentials);
+    release_credentials(p->fork_files);
     free(p->image);
     free(p->pending_image);
     free(p);
@@ -105,7 +117,7 @@ static int watch(int set, int fd, uint64_t key, bool exit)
 }
 
 /* PID と TID はどちらも再利用しない正の 31 ビット値。
- * プロセスの通知端を共有し、要求だけはスレッドの専用端で識別する。 */
+ * 要求と待ち状態の変化通知は各スレッドの専用端を使う。 */
 #define WORKER_KEY (UINT64_C(1) << 62)
 enum { THREAD_ID_BITS = 31 };
 
@@ -115,7 +127,7 @@ static uint64_t worker_key(int pid, int tid)
 }
 
 static int add_thread(struct jobs *j, struct process *p, struct credentials *caller,
-                      struct ipc_inbox *box)
+                      struct ipc_inbox *box, const char *comm)
 {
     const struct pacha_message *m = &box->delivery.message;
     if (m->count != 1 || m->rights[0] != LPRS_PORT_RIGHTS) {
@@ -126,6 +138,9 @@ static int add_thread(struct jobs *j, struct process *p, struct credentials *cal
         return -EAGAIN;
     }
 
+    /* 呼出元も workers 内にいることがあるので、再確保前に名前を退避する。 */
+    char inherited[LPRS_COMM_BYTES];
+    memcpy(inherited, comm, sizeof inherited);
     int n = worker_count(p);
     struct worker *workers = realloc(p->workers, (size_t)(n + 1) * sizeof *workers);
     if (!workers) {
@@ -142,6 +157,7 @@ static int add_thread(struct jobs *j, struct process *p, struct credentials *cal
     workers[n].tid = tid;
     workers[n].port = ipc_detach(box, 0);
     workers[n].credentials = retain_credentials(caller);
+    memcpy(workers[n].comm, inherited, sizeof inherited);
     ++p->threads;
 
     return tid;
@@ -193,6 +209,32 @@ static int next_thread(const struct process *p, int after)
     return 0;
 }
 
+void jobs_sync_names(struct jobs *j)
+{
+    if (!j->names) return;
+    /* bind、作成、unlink の成功応答より先に公開する。close や終了では
+     * ファイルシステム上の名前は消えない。各長さの照会は 1 語で完結する。 */
+    uint64_t lengths[2] = {0};
+    uint64_t bloom[8] = {0};
+    if (j->fifos) {
+        fifo_path_lengths(j->fifos, lengths);
+        fifo_path_bloom(j->fifos, bloom);
+    }
+    if (j->sockets) {
+        unix_path_lengths(j->sockets, lengths);
+        unix_path_bloom(j->sockets, bloom);
+    }
+    uint32_t seq = j->names->path_bloom_seq;
+    __atomic_store_n(&j->names->path_bloom_seq, seq + 1u, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 8; ++i)
+        __atomic_store_n(&j->names->path_bloom[i], bloom[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&j->names->path_bloom_seq, seq + 2u, __ATOMIC_RELEASE);
+    for (unsigned i = 0; i < 2; ++i)
+        __atomic_store_n(&j->names->path_lengths[i], lengths[i], __ATOMIC_RELEASE);
+    uint32_t active = !!(lengths[0] | lengths[1]);
+    __atomic_store_n(&j->names->named_active, active, __ATOMIC_RELEASE);
+}
+
 static struct process *find(struct jobs *j, int pid)
 {
     for (struct process *p = j->head; p; p = p->next) {
@@ -202,6 +244,8 @@ static struct process *find(struct jobs *j, int pid)
     }
     return NULL;
 }
+
+#include "session_cgroup.h"
 
 static int install(struct jobs *j, struct process *p)
 {
@@ -213,6 +257,7 @@ static int install(struct jobs *j, struct process *p)
     if (rc) {
         return rc;
     }
+    lprs_cgroup_join(p->cgroup_id);
     p->next = j->head;
     j->head = p;
     j->last_pid = p->pid;
@@ -222,7 +267,7 @@ static int install(struct jobs *j, struct process *p)
 int jobs_start(struct jobs *j, int set, int task, int requests, bool terminal, bool has_files,
                struct credentials *initial)
 {
-    *j = (struct jobs){.set = set, .terminal = -1, .has_files = has_files};
+    *j = (struct jobs){.set = set, .has_files = has_files};
     j->fifos = calloc(1, sizeof *j->fifos);
     if (!j->fifos) {
         return PACHA_NO_MEMORY;
@@ -239,14 +284,9 @@ int jobs_start(struct jobs *j, int set, int task, int requests, bool terminal, b
     init->port = requests;
     int rc = install(j, init);
     if (!rc && terminal) {
-        j->terminal_sid = init->sid;
-        j->terminal_uid = initial->ids->user.fs;
-        j->terminal_gid = initial->ids->group.fs;
-        j->terminal_mode = 0620;
-        rc = terminal_bind(j);
-        if (!rc) {
-            rc = watch(j->set, j->terminal, TERMINAL_EVENT, false);
-        }
+        for (int i = 0; i < LPRS_VT_COUNT; ++i)
+            j->consoles[i].mode = 0600;
+        rc = pty_initial(j, initial->ids);
     }
     return rc;
 }
@@ -258,9 +298,24 @@ static uint64_t bit(int sig)
 
 static int death_event(struct process *p, struct pacha_message *reply);
 
+/* POSIX レコードロックの所有者は FileD の登録単位。親の登録で一時的に
+ * dup してから閉じると親のロックを解除するため、複製前に子の登録を用意する。 */
+static int prepare_fork_files(struct process *p, const struct credentials *caller)
+{
+    struct credentials *copy = fork_credentials(caller);
+    if (!copy) return -ENOMEM;
+    int port = file_connection(copy);
+    if (port < 0) {
+        release_credentials(copy);
+        return port;
+    }
+    p->fork_files = copy;
+    return port;
+}
+
 static int register_child(struct jobs *j, struct process *parent, struct credentials *caller,
                           struct lprs_request request, struct ipc_inbox *box,
-                          struct pacha_message *response)
+                          struct pacha_message *response, const char *comm)
 {
     struct pacha_message *m = &box->delivery.message;
     if (m->count != 2 || m->rights[0] != LPRS_CHILD_RIGHTS ||
@@ -278,14 +333,27 @@ static int register_child(struct jobs *j, struct process *parent, struct credent
     if (!p) {
         return -ENOMEM;
     }
+    if (j->has_files) {
+        struct credentials *copy = parent->fork_files;
+        /* fork_credentials は不変の snapshot を共有する。途中の unshare も検出する。 */
+        if (!copy || copy->snapshot != caller->snapshot) {
+            free(p);
+            return -EPERM;
+        }
+        caller = copy;
+    }
     uint64_t blocked = (uint32_t)request.target | ((uint64_t)(uint32_t)request.value << 32);
     *p = (struct process){
         .credentials = retain_credentials(caller),
+        .cgroup_id = parent->cgroup_id,
+        .oom_score_adj = parent->oom_score_adj,
+        .oom_score_adj_min = parent->oom_score_adj_min,
         .mask = parent->mask,
         .pid = j->last_pid + 1,
         .parent = parent->pid,
         .group = parent->group,
         .sid = parent->sid,
+        .without_tty = parent->without_tty,
         .task = m->fd[0],
         .port = m->fd[1],
         .blocked = blocked & ~(bit(SIGKILL) | bit(SIGSTOP)),
@@ -294,6 +362,7 @@ static int register_child(struct jobs *j, struct process *parent, struct credent
         .ignored = parent->ignored,
     };
     p->threads = 1;
+    memcpy(p->comm, comm, sizeof p->comm);
     if (parent->image_size) {
         p->image = malloc(parent->image_size);
         if (!p->image) {
@@ -327,10 +396,12 @@ static int register_child(struct jobs *j, struct process *parent, struct credent
     return p->pid;
 }
 
+/* パイプラインの先頭が先に終了しても、親の wait まではグループに
+ * 所属する。後続の setpgid とシェルの tcsetpgrp が同じ PGID を使う。 */
 static bool group_exists(struct jobs *j, int sid, int group)
 {
     for (struct process *p = j->head; p; p = p->next) {
-        if (p->sid == sid && p->group == group && !p->exited) {
+        if (p->sid == sid && p->group == group) {
             return true;
         }
     }
@@ -343,7 +414,7 @@ static int set_group(struct jobs *j, struct process *caller, int pid, int group)
         return -EINVAL;
     }
     struct process *p = pid ? find(j, pid) : caller;
-    if (!p || p->exited || (p != caller && p->parent != caller->pid)) {
+    if (!p || (p != caller && p->parent != caller->pid)) {
         return -ESRCH;
     }
     if (p != caller && p->execed) {
@@ -366,9 +437,31 @@ static int send_one(struct jobs *, struct process *, int sig, int sender);
 
 static void wake(struct process *p, unsigned reason)
 {
-    if (p && p->port >= 0) {
+    if (p && !p->exited && p->port >= 0) {
         ipc_notify(p->port, reason);
+        /* poll の直前に他のスレッドが通知を取り出しても、待機中のスレッドが
+         * それぞれ自分の監視対象を再検査できるようにする。 */
+        for (int i = 0; i < worker_count(p); ++i)
+            ipc_notify(p->workers[i].port, reason);
     }
+}
+
+void jobs_wake_unix(struct jobs *j, int pid)
+{
+    if (pid) {
+        wake(find(j, pid), UNIX_CHANGED);
+        return;
+    }
+    for (struct process *p = j->head; p; p = p->next)
+        wake(p, UNIX_CHANGED);
+}
+
+static void notify_cgroups(struct jobs *j)
+{
+    if (!j->names || j->names->cgroup_generation == lprs_cgroup_generation) return;
+    __atomic_store_n(&j->names->cgroup_generation, lprs_cgroup_generation, __ATOMIC_RELEASE);
+    for (struct process *other = j->head; other; other = other->next)
+        wake(other, CGROUP_CHANGED);
 }
 
 static void notify_parent(struct jobs *j, struct process *p)
@@ -380,6 +473,20 @@ static void notify_parent(struct jobs *j, struct process *p)
     }
     if (parent && !parent->exited && ((parent->caught | parent->blocked) & bit(SIGCHLD))) {
         send_one(j, parent, SIGCHLD, p->pid);
+    }
+}
+
+static void set_interrupts(struct jobs *j, struct process *p, uint64_t next)
+{
+    bool had = p->interrupts != 0;
+    bool has = next != 0;
+    p->interrupts = next;
+    if (j && j->names && had != has) {
+        if (has) {
+            __atomic_fetch_add(&j->names->interrupt_state, 2, __ATOMIC_RELEASE);
+        } else {
+            __atomic_fetch_sub(&j->names->interrupt_state, 2, __ATOMIC_RELEASE);
+        }
     }
 }
 
@@ -401,6 +508,7 @@ static int send_one(struct jobs *j, struct process *p, int sig, int sender)
             return -ESRCH;
         }
         p->stopped = false;
+        wake(p, TTY_CHANGED);
         p->status = 0xffff;
         notify_parent(j, p);
     }
@@ -420,7 +528,7 @@ static int send_one(struct jobs *j, struct process *p, int sig, int sender)
         if (pacha_sys_task_signal(p->task, (struct pacha_signal){sig, sender})) {
             return -EAGAIN;
         }
-        p->interrupts |= bit(sig);
+        set_interrupts(j, p, p->interrupts | bit(sig));
         wake(p, SIGNAL_CHANGED);
         return 0;
     }
@@ -462,6 +570,25 @@ static const char *signal_permission(int sig)
     }
 }
 
+void tty_signal_group(struct jobs *j, const struct terminal *tty, int sig)
+{
+    for (struct process *p = j->head; p; p = p->next) {
+        if (!p->exited && !p->without_tty &&
+            p->sid == tty->sid && p->group == tty->foreground) {
+            send_one(j, p, sig, 0);
+        }
+    }
+}
+
+void tty_changed(struct jobs *j)
+{
+    /* SCM_RIGHTS で別セッションに渡された FD も待機できる。
+     * 入出力可能かどうかは受信側が自分の記述で再確認する。 */
+    for (struct process *p = j->head; p; p = p->next) {
+        wake(p, TTY_CHANGED);
+    }
+}
+
 static int signal_targets(struct jobs *j, struct process *caller,
                           const struct file_credentials *ids, int target, int sig)
 {
@@ -474,9 +601,7 @@ static int signal_targets(struct jobs *j, struct process *caller,
             continue;
         }
         bool match;
-        if (!caller) {
-            match = p->sid == j->terminal_sid && p->group == j->foreground;
-        } else if (target == -1) {
+        if (target == -1) {
             match = p != caller && p->pid != 1;
         } else if (!target) {
             match = p->group == caller->group;
@@ -486,14 +611,14 @@ static int signal_targets(struct jobs *j, struct process *caller,
         if (!match) {
             continue;
         }
-        if (caller && caller != p && !(sig == SIGCONT && p->sid == caller->sid) &&
+        if (caller != p && !(sig == SIGCONT && p->sid == caller->sid) &&
             !can_signal(ids, p->credentials->ids)) {
             if (result) {
                 result = -EPERM;
             }
             continue;
         }
-        if (caller && caller != p) {
+        if (caller != p) {
             int error = policy_check(ids->security.context, p->credentials->ids->security.context,
                                      "process", signal_permission(sig));
             if (error) {
@@ -503,7 +628,7 @@ static int signal_targets(struct jobs *j, struct process *caller,
                 continue;
             }
         }
-        int rc = send_one(j, p, sig, caller ? caller->pid : 0);
+        int rc = send_one(j, p, sig, caller->pid);
         if (result) {
             result = rc;
         }
@@ -549,10 +674,11 @@ static void exited(struct jobs *j, struct process *p)
         return;
     }
     p->exited = true;
-    if (p->pid == j->terminal_sid) {
-        signal_targets(j, NULL, NULL, 0, SIGHUP);
-        j->terminal_sid = 0;
-        j->foreground = 0;
+    lprs_cgroup_live(lprs_cgroup_find(p->cgroup_id), -1);
+    notify_cgroups(j);
+    struct terminal *tty = pty_controlling(j, p->pid);
+    if (tty) {
+        tty_hangup(j, tty);
     }
     release_files(p->inherited);
     p->inherited = NULL;
@@ -570,14 +696,11 @@ static void exited(struct jobs *j, struct process *p)
     clear_workers(p);
     p->user_ns = info.user_ns;
     p->kernel_ns = info.kernel_ns;
-    fifo_exit(j->fifos, p->pid);
+    set_interrupts(j, p, 0);
+    bool fifo_removed = fifo_exit(j->fifos, p->pid);
     lprs_shm_release(&p->shm, p->pid);
-    if (unix_exit(j->sockets, p->pid)) {
-        for (struct process *other = j->head; other; other = other->next) {
-            wake(other, UNIX_CHANGED);
-        }
-    }
-    if (j->fifos->refs) {
+    unix_exit_wake(j, p->pid);
+    if (fifo_removed && j->fifos->refs) {
         for (struct process *other = j->head; other; other = other->next) {
             wake(other, FIFO_CHANGED);
         }
@@ -599,6 +722,8 @@ static void exited(struct jobs *j, struct process *p)
         }
         child->parent = adopter ? adopter->pid : 1;
         child->adopted = true;
+        if (!child->exited && child->parent_death_signal)
+            send_one(j, child, child->parent_death_signal, p->pid);
         if (child->sid == p->sid && child->group != p->group) {
             resume_orphan(j, child);
         }
@@ -665,9 +790,6 @@ static int collect(struct jobs *j, struct process *caller, struct lprs_request r
 
 static int background_access(struct jobs *j, struct process *p, int sig)
 {
-    if (p->group == j->foreground) {
-        return 0;
-    }
     if ((p->ignored | p->blocked) & bit(sig)) {
         return sig == SIGTTIN ? -EIO : 0;
     }
@@ -715,6 +837,11 @@ static int publish(struct process *p, const struct lprs_path *msg)
         free(p->image);
         p->image = p->pending_image;
         p->image_size = size;
+        /* exec は comm を実行名に戻す。以降の改名は exe と cmdline に影響しない。 */
+        const char *slash = strrchr(p->image, '/');
+        const char *name = slash ? slash + 1 : p->image;
+        memset(p->comm, 0, sizeof p->comm);
+        memcpy(p->comm, name, strnlen(name, sizeof p->comm - 1));
         p->pending_image = NULL;
         p->pending_size = 0;
         p->image_id = p->image_id == INT32_MAX ? 1 : p->image_id + 1;
@@ -748,9 +875,11 @@ static void query_caps(struct jobs *jobs, const struct file_credentials *caller,
         reply.result = policy_check(caller->security.context, target->ids->security.context,
                                     "process", "getcap");
         if (!reply.result) {
-            reply.effective = target->ids->caps.effective;
-            reply.permitted = target->ids->caps.permitted;
-            reply.inheritable = target->ids->caps.inheritable;
+            const struct linux_caps *caps = target->snapshot->userns
+                ? &target->snapshot->local_caps : &target->ids->caps;
+            reply.effective = caps->effective;
+            reply.permitted = caps->permitted;
+            reply.inheritable = caps->inheritable;
         }
         break;
     }
@@ -766,7 +895,20 @@ static void process_query(struct jobs *j, struct process *source,
 {
     struct process *p = find(j, r.target);
     struct pacha_message response;
-    if (r.op == LPRS_PROC_IDS) {
+    if (r.op == LPRS_PIDFD_INFO) {
+        struct lprs_pidfd_info info = {.pid = -ESRCH};
+        if (p) {
+            const struct file_credentials *ids = p->credentials->ids;
+            int rc = p == source ? 0 : policy_check(caller->security.context,
+                                                     ids->security.context, "process", "getattr");
+            if (rc) info.pid = rc;
+            else info = (struct lprs_pidfd_info){
+                .pid = p->pid, .parent = p->parent, .exited = p->exited, .status = p->status,
+                .cgroup_inode = (p->cgroup_id + 1) * 8, .user = ids->user, .group = ids->group,
+            };
+        }
+        ipc_message(&response, &info, sizeof info);
+    } else if (r.op == LPRS_PROC_IDS) {
         struct credentials *ids = thread_credentials(p, r.value);
         if (ids && p != source) {
             int error = policy_check(caller->security.context, ids->ids->security.context,
@@ -819,10 +961,12 @@ static void process_query(struct jobs *j, struct process *source,
                 .user_ns = p->exited ? p->user_ns : usage.user_ns,
                 .kernel_ns = p->exited ? p->kernel_ns : usage.kernel_ns,
             };
-            if (p->image && memchr(p->image, 0, p->image_size)) {
-                const char *slash = strrchr(p->image, '/');
-                const char *name = slash ? slash + 1 : p->image;
-                memcpy(info.name, name, strnlen(name, sizeof info.name - 1));
+            if (!r.value || r.value == p->pid) {
+                memcpy(info.name, p->comm, sizeof info.name);
+            } else {
+                struct worker *thread = find_worker(p, r.value);
+                if (!thread) info.pid = -ENOENT;
+                else memcpy(info.name, thread->comm, sizeof info.name);
             }
         }
         ipc_message(&response, &info, sizeof info);
@@ -830,24 +974,74 @@ static void process_query(struct jobs *j, struct process *source,
     ipc_reply(box, &response);
 }
 
+static int set_hostname(struct jobs *j, const struct file_credentials *ids, unsigned len,
+                        const struct pacha_message *msg)
+{
+    if (!may_use_capability(ids, LC_SYS_ADMIN)) return -EPERM;
+    if (!j->names) return -EIO;
+    if (len >= sizeof j->names->hostname || msg->count != 1) return -EINVAL;
+    char *page = (void *)file_map_window(msg->fd[0], 4096);
+    if (!page) return -EFAULT;
+    char name[65] = {0};
+    memcpy(name, page, len);
+    file_unmap_window(page, 4096);
+    /* 書き手は Supervisor だけ。偶数の世代が読み取り可能な状態を示す。 */
+    __atomic_add_fetch(&j->names->hostname_seq, 1, __ATOMIC_ACQ_REL);
+    memcpy(j->names->hostname, name, sizeof name);
+    __atomic_add_fetch(&j->names->hostname_seq, 1, __ATOMIC_RELEASE);
+    for (struct process *other = j->head; other; other = other->next)
+        wake(other, HOSTNAME_CHANGED);
+    return 0;
+}
+
 static int control(struct jobs *j, struct process *p, struct credentials *caller,
                    struct lprs_request r, struct ipc_inbox *box, struct lprs_response *reply)
 {
-    if (r.op == LPRS_ALLOC_TID) {
-        return add_thread(j, p, caller, box);
-    }
+    if (r.op == LPRS_SETHOSTNAME)
+        return set_hostname(j, caller->ids, r.value, &box->delivery.message);
     if (box->delivery.message.count) {
         return -EINVAL;
     }
     int a = r.target, b = r.value;
-    bool tty = j->terminal >= 0 && p->sid == j->terminal_sid;
-    if (tty && (r.op == LPRS_GETFG || r.op == LPRS_SETFG || r.op == LPRS_TTY_SID)) {
-        int error = terminal_access(j, caller->ids, "ioctl");
-        if (error) {
-            return error;
-        }
-    }
     switch (r.op) {
+    case LPRS_USER_MAP: {
+        const struct process *target = find(j, a);
+        if (!target) return -ESRCH;
+        int error = policy_check(caller->ids->security.context, target->credentials->ids->security.context,
+                                 "process", "getattr");
+        if (error) return error;
+        return user_map(caller, target->credentials, b);
+    }
+    case LPRS_MOUNT_CHANGED:
+        if (!may_use_capability(caller->ids, LC_SYS_ADMIN)) return -EPERM;
+        if (!j->names) return -EIO;
+        __atomic_add_fetch(&j->names->mount_generation, 1, __ATOMIC_RELEASE);
+        for (struct process *other = j->head; other; other = other->next)
+            wake(other, MOUNT_CHANGED);
+        return 0;
+    case LPRS_OOM_GET:
+    case LPRS_OOM_SET: {
+        struct process *target = find(j, a);
+        if (!target) return -ESRCH;
+        const struct file_credentials *ids = target->credentials->ids;
+        if (target != p) {
+            int error = policy_check(caller->ids->security.context, ids->security.context,
+                                     "process", r.op == LPRS_OOM_SET ? "setsched" : "getattr");
+            if (error) return error;
+        }
+        if (r.op == LPRS_OOM_GET) {
+            reply->status = target->oom_score_adj;
+            return 0;
+        }
+        if (b < -1000 || b > 1000) return -EINVAL;
+        if (caller->ids->user.fs != ids->user.effective &&
+            !may_use_capability(caller->ids, LC_DAC_OVERRIDE)) return -EACCES;
+        bool privileged = may_use_capability(caller->ids, LC_SYS_RESOURCE);
+        if (!privileged && b < target->oom_score_adj_min) return -EACCES;
+        target->oom_score_adj = b;
+        if (privileged) target->oom_score_adj_min = b;
+        return 0;
+    }
     case LPRS_RAISE_LIMIT:
         return may_use_capability(caller->ids, LC_SYS_RESOURCE) ? 0 : -EPERM;
     case LPRS_THREAD_EXIT:
@@ -865,6 +1059,12 @@ static int control(struct jobs *j, struct process *p, struct credentials *caller
     }
     case LPRS_PARENT:
         return p->parent;
+    case LPRS_SET_PDEATHSIG:
+        if ((unsigned)a > 64) return -EINVAL;
+        p->parent_death_signal = a;
+        return 0;
+    case LPRS_GET_PDEATHSIG:
+        return p->parent_death_signal;
     case LPRS_SUBREAPER:
         p->subreaper = a != 0;
         return 0;
@@ -924,62 +1124,9 @@ static int control(struct jobs *j, struct process *p, struct credentials *caller
         if (group_exists(j, p->sid, p->pid)) {
             return -EPERM;
         }
+        p->without_tty = false;
         p->sid = p->group = p->pid;
         return p->sid;
-    case LPRS_CTTY:
-        if (!b && !tty) {
-            return -ENXIO;
-        }
-        if (b && !can_open(caller->ids, j->terminal_uid, j->terminal_gid, j->terminal_mode, a)) {
-            return -EACCES;
-        }
-        return terminal_access(j, caller->ids, "open");
-    case LPRS_TTY_STAT:
-    case LPRS_TTY_CHOWN:
-    case LPRS_TTY_CHMOD:
-        return terminal_metadata(j, caller->ids, r, reply);
-    case LPRS_TTY_ATTACH: {
-        int error = terminal_access(j, caller->ids, "ioctl");
-        if (error) {
-            return error;
-        }
-        if (p->pid != p->sid) {
-            return -EPERM;
-        }
-        if (tty) {
-            return 0;
-        }
-        /* 他のセッションから取得するには、明示的な指定と権限の両方が必要。 */
-        if (j->terminal_sid && (a != 1 || !may_use_capability(caller->ids, LC_SYS_ADMIN))) {
-            return -EPERM;
-        }
-        j->terminal_sid = p->sid;
-        j->foreground = p->group;
-        return 0;
-    }
-    case LPRS_TTY_SID:
-        return tty ? p->sid : -ENOTTY;
-    case LPRS_GETFG:
-        return tty ? j->foreground : -ENOTTY;
-    case LPRS_SETFG:
-        if (!tty) {
-            return -ENOTTY;
-        }
-        if (a < 0) {
-            return -EINVAL;
-        }
-        if (!group_exists(j, p->sid, a)) {
-            return -EPERM;
-        }
-        int rc = background_access(j, p, SIGTTOU);
-        if (rc) {
-            return rc;
-        }
-        j->foreground = a;
-        for (struct process *other = j->head; other; other = other->next) {
-            wake(other, TTY_CHANGED);
-        }
-        return 0;
     case LPRS_KILL:
         return signal_targets(j, p, caller->ids, a, b);
     case LPRS_WAIT:
@@ -999,26 +1146,9 @@ static int control(struct jobs *j, struct process *p, struct credentials *caller
             p->caught |= bit(a);
         }
         return 0;
-    case LPRS_TTY_CONFIGURE:
-    case LPRS_TTY_WRITE:
-    case LPRS_READ:
-        if (tty && p->group != j->foreground) {
-            if (r.op == LPRS_TTY_WRITE) {
-                int stop = terminal_stops_output();
-                if (stop <= 0) {
-                    return stop;
-                }
-            }
-            int sig = r.op == LPRS_READ ? SIGTTIN : SIGTTOU;
-            int error = background_access(j, p, sig);
-            if (error) {
-                return error;
-            }
-        }
-        return p->interrupts ? -EINTR : 0;
     case LPRS_CHECK:
         if (a > 0 && a <= 64) {
-            p->interrupts &= ~bit(a);
+            set_interrupts(j, p, p->interrupts & ~bit(a));
             return 0;
         }
         return p->interrupts ? -EINTR : 0;
@@ -1027,30 +1157,189 @@ static int control(struct jobs *j, struct process *p, struct credentials *caller
     }
 }
 
-static void terminal_event(struct jobs *j)
+/* 一つの SID が取得できる制御端末は一つ。TIOCNOTTY を行った
+ * 非リーダーだけは、同じセッションに残ったまま制御端末から外れる。 */
+static int attach_tty(struct jobs *j, struct process *p, struct terminal *tty,
+                      const struct file_credentials *ids, bool steal)
 {
-    uint64_t bits;
-    int rc = ipc_take(j->terminal, UINT64_MAX, 0, &bits);
-    if (rc == PACHA_CLOSED) {
-        pacha_sys_fd_close(j->terminal);
-        j->terminal = -1;
-        signal_targets(j, NULL, NULL, 0, SIGHUP);
-        return;
+    if (!pty_has_master(tty)) {
+        return -EIO;
     }
-    if (rc) {
-        return;
+    if (p->pid != p->sid) {
+        return -EPERM;
     }
-    if (bits & 1) {
-        for (struct process *p = j->head; p; p = p->next) {
-            wake(p, TTY_CHANGED);
+    if (p->sid == tty->sid) {
+        return 0;
+    }
+    if (pty_controlling(j, p->sid)) {
+        return -EPERM;
+    }
+    if (tty->sid && (!steal || !may_use_capability(ids, LC_SYS_ADMIN))) {
+        return -EPERM;
+    }
+    tty->sid = p->sid;
+    tty->foreground = p->group;
+    p->without_tty = false;
+    tty_changed(j);
+    return 0;
+}
+
+static int tty_ioctl(struct jobs *j, struct process *p, struct tty_file *file,
+                     const struct file_credentials *ids, const struct lprs_tty *r)
+{
+    struct terminal *tty = file->tty;
+    int error = terminal_access(tty, ids, "ioctl");
+    if (error) {
+        return error;
+    }
+    if (r->op == LPRS_TTY_ATTACH) {
+        if (file->master) {
+            return -ENOTTY;
+        }
+        return attach_tty(j, p, tty, ids, r->target == 1);
+    }
+
+    bool controlling = !p->without_tty && p->sid == tty->sid;
+    if (!controlling && !file->master) {
+        return -ENOTTY;
+    }
+    switch (r->op) {
+    case LPRS_TTY_DETACH:
+        if (!controlling || file->master) {
+            return -ENOTTY;
+        }
+        if (p->sid == p->pid) {
+            tty_hangup(j, tty);
+        } else {
+            p->without_tty = true;
+        }
+        return 0;
+    case LPRS_TTY_SID:
+        return tty->sid ? tty->sid : -ENOTTY;
+    case LPRS_GETFG:
+        return tty->foreground;
+    case LPRS_SETFG:
+        if (!controlling) {
+            return -ENOTTY;
+        }
+        if (r->target < 0) {
+            return -EINVAL;
+        }
+        if (!group_exists(j, p->sid, r->target)) {
+            return -EPERM;
+        }
+        if (p->group != tty->foreground) {
+            error = background_access(j, p, SIGTTOU);
+            if (error) {
+                return error;
+            }
+        }
+        tty->foreground = r->target;
+        tty_changed(j);
+        return 0;
+    default:
+        return -EINVAL;
+    }
+}
+
+static int tty_control(struct jobs *j, struct process *p, const struct file_credentials *ids,
+                       const struct lprs_tty *r, const struct pacha_message *msg,
+                       struct lprs_response *reply, struct pacha_message *response)
+{
+    if (r->op != LPRS_TTY_LABEL && msg->count) {
+        return -EINVAL;
+    }
+    int sid = p->without_tty ? 0 : p->sid;
+    if (r->op == LPRS_PTY_NEXT) {
+        return pty_next(j, r->target);
+    }
+    if (r->op == LPRS_PTY_OPEN) {
+        int error = pty_open(j, ids, sid, r, reply, response);
+        if (error) {
+            return error;
+        }
+        if (r->number >= 0 && !(r->target & O_NOCTTY) && p->pid == p->sid) {
+            struct terminal *tty = pty_path(j, sid, reply->status);
+            if (tty && !tty->sid && !pty_controlling(j, sid)) {
+                attach_tty(j, p, tty, ids, false);
+            }
+        }
+        return 0;
+    }
+
+    struct tty_file *file = pty_file(j, r->key);
+    bool by_key = r->key[0] || r->key[1];
+    if (by_key && !file) {
+        return -EBADF;
+    }
+    switch (r->op) {
+    case LPRS_TTY_LABEL:
+    case LPRS_TTY_STAT:
+    case LPRS_TTY_ACCESS:
+    case LPRS_TTY_CHMOD:
+    case LPRS_TTY_CHOWN: {
+        struct terminal *tty = by_key ? file->tty : pty_path(j, sid, r->number);
+        /* 未使用の VT を stat するだけで PTY 枠を消費しない。 */
+        struct terminal idle;
+        if (!tty && !by_key && lprs_is_vt(r->number) && j->standard_tty && j->ptmx &&
+            r->op != LPRS_TTY_LABEL) {
+            struct vt_attributes *attr = &j->consoles[r->number - LPRS_VT_BASE - 1];
+            idle = *j->standard_tty->tty;
+            idle.uid = attr->uid;
+            idle.gid = attr->gid;
+            idle.mode = attr->mode;
+            int rc = terminal_metadata(&idle, ids, r, reply);
+            if (!rc) *attr = (struct vt_attributes){idle.uid, idle.gid, idle.mode};
+            return rc;
+        }
+        if (!tty) {
+            return r->number == LPRS_PTY_CTTY ? -ENXIO : -ENOENT;
+        }
+        if (r->op == LPRS_TTY_LABEL) {
+            return terminal_label(tty, ids, r->target, msg);
+        }
+        return terminal_metadata(tty, ids, r, reply);
+    }
+    default:
+        return file ? tty_ioctl(j, p, file, ids, r) : -ENOTTY;
+    }
+}
+
+/* バックグラウンドからの read / 設定変更と、TOSTOP 有効時の write
+ * だけにジョブ制御を適用する。master と制御端末でない slave は対象外。 */
+static int tty_transfer(struct jobs *j, struct process *p, const struct file_credentials *ids,
+                        const struct lprs_tty_io *r, struct term_reply *reply)
+{
+    struct tty_file *file = pty_file(j, r->key);
+    if (!file) {
+        return -EBADF;
+    }
+    unsigned op = r->operation & ~LPRS_TERMINAL;
+    bool configure = op == TERM_IOCTL &&
+        (r->command == TCSETS || r->command == TCSETSW ||
+         r->command == TCSETSF || r->command == TIOCSWINSZ);
+
+    if (op == TERM_READ || op == TERM_WRITE || configure) {
+        struct terminal *tty = file->tty;
+        bool controlling = !file->master && !p->without_tty && p->sid == tty->sid;
+        if (controlling && p->group != tty->foreground) {
+            int stop = op == TERM_WRITE ? terminal_stops_output(tty) : 1;
+            if (stop < 0) {
+                return stop;
+            }
+            if (stop) {
+                int sig = op == TERM_READ ? SIGTTIN : SIGTTOU;
+                int error = background_access(j, p, sig);
+                if (error) {
+                    return error;
+                }
+            }
+        }
+        if (p->interrupts) {
+            return -EINTR;
         }
     }
-    const int signals[] = {SIGINT, SIGQUIT, SIGTSTP, SIGHUP, SIGWINCH};
-    for (unsigned i = 0; i < sizeof signals / sizeof *signals; ++i) {
-        if (bits & (UINT64_C(1) << signals[i])) {
-            signal_targets(j, NULL, NULL, 0, signals[i]);
-        }
-    }
+    return terminal_request(file, ids, r, reply);
 }
 
 /* 端点へ渡すのは終了イベントの待機権だけ。PID の回収後も待機可能で、
@@ -1147,7 +1436,11 @@ static int replace_image(struct jobs *jobs, struct process *process, int args_fd
     struct lprs_start start = {
         .image_bytes = original->image_bytes,
         .control = original->control,
+        .ptmx = original->ptmx,
         .terminal = original->terminal,
+        .network = original->network,
+        .gpu = original->gpu,
+        .input = original->input,
         .exec_pid = process->pid,
         .exec_mask = process->mask,
         .signal_mask = process->blocked,
@@ -1155,7 +1448,7 @@ static int replace_image(struct jobs *jobs, struct process *process, int args_fd
     };
 
     struct replacement next;
-    int error = start_replacement(plan, &start, args_fd, &next);
+    int error = start_replacement(plan, &start, args_fd, jobs->names_fd, &next);
     if (error) {
         return error;
     }
@@ -1195,6 +1488,15 @@ static int replace_image(struct jobs *jobs, struct process *process, int args_fd
 
     clear_workers(process);
     process->blocked = next.blocked;
+    /* 資格情報が変わる exec を越えて親の終了通知を持ち込まない。 */
+    const struct file_credentials *before = plan->before->ids;
+    const struct file_credentials *after = plan->after->ids;
+    if (before->user.effective != after->user.effective ||
+        before->group.effective != after->group.effective ||
+        strcmp(before->security.context, after->security.context) ||
+        (!plan->app.attributes.nosuid &&
+         ((plan->app.attributes.mode & 06000) || plan->app.attributes.has_caps)))
+        process->parent_death_signal = 0;
     release_credentials(process->credentials);
     process->credentials = retain_credentials(plan->after);
     lprs_shm_release(&process->shm, process->pid);
@@ -1204,22 +1506,38 @@ static int replace_image(struct jobs *jobs, struct process *process, int args_fd
 
 /* 前景の終了を待つのは要求した LPR。Supervisor は転送を終えた時点で
  * イベントループに戻り、他のプロセスと端末の通知を処理し続ける。 */
-static int forward_capsule(struct jobs *j, const struct file_credentials *ids,
+static int forward_capsule(const struct jobs *j, const struct credentials *caller,
                            struct pacha_message request)
 {
-    if (!j->control) {
-        return -EPERM;
-    }
     if (request.count != 2 || request.rights[0] != CAP_BUFFER_GRANT ||
         request.rights[1] != CAP_RESULT_GRANT) {
         return -EINVAL;
     }
-    int error = policy_check(ids->security.context, "system_u:system_r:capsule_t", "fd", "use");
+
+    /* 端点の有無は起動時に固定する。利用者とドメインは要求時に確定する。 */
+    if (!j->control || caller->snapshot->userns) {
+        return -EPERM;
+    }
+    const struct file_credentials *ids = caller->ids;
+    int error = policy_capsule(ids);
     if (error) {
         return error;
     }
-    request.rights[1] = PACHA_R_WRITE;
-    return ipc_send(CAP_CONTROL, &request) ? -EIO : 0;
+
+    /* 要求元が指定した件数を使わず、同じスレッドの資格情報と対で渡す。 */
+    struct cap_command command;
+    memcpy(&command, request.data, sizeof command);
+    command.groups = ids->count;
+    memcpy(request.data, &command, sizeof command);
+    int completion = request.fd[1];
+    request.count = 1;
+    request.rights[0] = CAP_BUFFER_RIGHTS;
+    if (ipc_attach(&request, caller->snapshot->memory, PACHA_R_READ) ||
+        ipc_attach(&request, completion, PACHA_R_SEND)) {
+        return -EIO;
+    }
+    int rc = ipc_send(CAP_CONTROL, &request);
+    return rc == PACHA_AGAIN ? -EAGAIN : rc ? -EIO : 0;
 }
 
 void jobs_event(struct jobs *j, uint64_t key)
@@ -1229,8 +1547,8 @@ void jobs_event(struct jobs *j, uint64_t key)
         return;
     }
 
-    if (key == TERMINAL_EVENT) {
-        terminal_event(j);
+    if ((key & (WORKER_KEY | TTY_EVENT)) == TTY_EVENT) {
+        pty_event(j, key);
         return;
     }
 
@@ -1287,20 +1605,46 @@ void jobs_event(struct jobs *j, uint64_t key)
         memcpy(&opcode, box.delivery.message.data, sizeof opcode);
     }
     if (opcode == CAP_COMMAND && size == sizeof(struct cap_command) && box.delivery.reply >= 0) {
-        reply.result = rc ? -EMFILE : forward_capsule(j, ids, box.delivery.message);
+        reply.result = rc ? -EMFILE : forward_capsule(j, *slot, box.delivery.message);
         ipc_message(&response, &reply, sizeof reply);
         ipc_reply(&box, &response);
         ipc_release(&box);
         return;
     }
-    if ((opcode & LPRS_TERMINAL) && size == sizeof(struct term_request) &&
+    if (opcode == LPRS_CGROUP && size == sizeof(struct lprs_cg) && box.delivery.reply >= 0) {
+        struct lprs_cg request;
+        memcpy(&request, box.delivery.message.data, sizeof request);
+        request.result = rc ? -EMFILE : session_cgroup(j, p, ids, &request, &box.delivery.message);
+        notify_cgroups(j);
+        ipc_message(&response, &request, sizeof request);
+        ipc_reply(&box, &response);
+        ipc_release(&box);
+        return;
+    }
+    if ((opcode & LPRS_TERMINAL) && size == sizeof(struct lprs_tty_io) &&
         !box.delivery.message.count && box.delivery.reply >= 0) {
-        struct term_request request;
+        struct lprs_tty_io request;
         struct term_reply answer = {0};
         memcpy(&request, box.delivery.message.data, sizeof request);
-        answer.result = rc ? -EMFILE : terminal_request(j, ids, &request, &answer);
+        answer.result = rc ? -EMFILE : tty_transfer(j, p, ids, &request, &answer);
         ipc_message(&response, &answer, sizeof answer);
         ipc_reply(&box, &response);
+        ipc_release(&box);
+        return;
+    }
+    if (size == sizeof(struct lprs_tty) && box.delivery.reply >= 0 &&
+        (opcode == LPRS_GETFG || opcode == LPRS_SETFG ||
+         (opcode >= LPRS_TTY_LABEL && opcode <= LPRS_TTY_ATTACH) ||
+         (opcode >= LPRS_PTY_OPEN && opcode <= LPRS_TTY_ACCESS))) {
+        struct lprs_tty request;
+        memcpy(&request, box.delivery.message.data, sizeof request);
+        reply.result = rc ? -EMFILE : tty_control(j, p, ids, &request, &box.delivery.message,
+                                                  &reply, &response);
+        memcpy(response.data, &reply, sizeof reply);
+        ipc_reply(&box, &response);
+        if (response.count) {
+            pacha_sys_fd_close(response.fd[0]);
+        }
         ipc_release(&box);
         return;
     }
@@ -1324,13 +1668,14 @@ void jobs_event(struct jobs *j, uint64_t key)
         ipc_release(&box);
         return;
     }
+    if (opcode == LPRS_NET && box.delivery.reply >= 0) {
+        network_forward(j->network, *slot, &box);
+        ipc_release(&box);
+        return;
+    }
     if (!rc && opcode == LPRS_UNIX && size == sizeof(struct unix_request) &&
         box.delivery.reply >= 0) {
-        if (unix_request(&j->sockets, p->pid, ids, p->mask, &box)) {
-            for (struct process *other = j->head; other; other = other->next) {
-                wake(other, UNIX_CHANGED);
-            }
-        }
+        unix_request(j, p->pid, ids, p->mask, &box);
         ipc_release(&box);
         return;
     }
@@ -1346,6 +1691,31 @@ void jobs_event(struct jobs *j, uint64_t key)
     if (opcode == LPRS_TAKE_FILE && !worker && box.delivery.reply >= 0 &&
         size == sizeof(struct lprs_request) && !box.delivery.message.count) {
         take_file(&p->inherited, &box);
+        ipc_release(&box);
+        return;
+    }
+
+    if (opcode == LPRS_LOAD_IMAGE && size == sizeof(struct lprs_path) &&
+        box.delivery.reply >= 0 && !box.delivery.message.count) {
+        struct lprs_path input;
+        memcpy(&input, box.delivery.message.data, sizeof input);
+        if (!j->has_files) {
+            reply.result = -EPERM;
+            memcpy(response.data, &reply, sizeof reply);
+            ipc_reply(&box, &response);
+            ipc_release(&box);
+            return;
+        }
+        if (!memchr(input.path, 0, sizeof input.path) || !input.path[0]) {
+            reply.result = -EINVAL;
+            memcpy(response.data, &reply, sizeof reply);
+            ipc_reply(&box, &response);
+            ipc_release(&box);
+            return;
+        }
+        bool initial = !p->execed && p->pid == 1;
+        load_image(&p->pending_exec, *slot, initial, input.request.target,
+                   worker || p->threads > 1, &input, &box);
         ipc_release(&box);
         return;
     }
@@ -1366,7 +1736,7 @@ void jobs_event(struct jobs *j, uint64_t key)
         } else if (opcode == LPRS_LOAD_IMAGE) {
             bool initial = !p->execed && p->pid == 1;
             load_image(&p->pending_exec, *slot, initial, request.target,
-                       worker || p->threads > 1, &box);
+                       worker || p->threads > 1, NULL, &box);
             ipc_release(&box);
             return;
         } else {
@@ -1386,31 +1756,61 @@ void jobs_event(struct jobs *j, uint64_t key)
         box.delivery.reply >= 0) {
         discard_exec(p->pending_exec);
         p->pending_exec = NULL;
+        struct file_ids user = ids->user, group = ids->group;
         change_credentials(slot, &p->mask, j->has_files, p->threads > 1, &box);
+        const struct file_credentials *after = (*slot)->ids;
+        if (user.effective != after->user.effective || user.fs != after->user.fs ||
+            group.effective != after->group.effective || group.fs != after->group.fs)
+            p->parent_death_signal = 0;
         ipc_release(&box);
         return;
     }
     if (box.delivery.reply >= 0 && (size == sizeof msg || size == sizeof msg.request)) {
         memcpy(&msg, box.delivery.message.data, size);
         int op = msg.request.op;
+        char *comm = w ? w->comm : p->comm;
         if (rc) {
             reply.result = -ENOMEM;
+        } else if (op == LPRS_ALLOC_TID && size == sizeof msg.request) {
+            reply.result = add_thread(j, p, *slot, &box, comm);
+        } else if (op == LPRS_SET_COMM && size == sizeof msg && !box.delivery.message.count) {
+            /* 更新できるのは要求を受け取った端点のスレッドだけ。 */
+            memset(comm, 0, LPRS_COMM_BYTES);
+            memcpy(comm, msg.path, strnlen(msg.path, LPRS_COMM_BYTES - 1));
+            reply.result = 0;
+        } else if (op == LPRS_FORK_FILES && size == sizeof msg.request &&
+                   !box.delivery.message.count) {
+            release_credentials(p->fork_files);
+            p->fork_files = NULL;
+            int port = -1;
+            reply.result = 0;
+            if (j->has_files && !msg.request.target) {
+                port = prepare_fork_files(p, *slot);
+                if (port < 0) reply.result = port;
+                else ipc_attach(&response, port, PACHA_R_CALL);
+            }
+            memcpy(response.data, &reply, sizeof reply);
+            int error = ipc_reply(&box, &response);
+            if (port >= 0) pacha_sys_fd_close(port);
+            if (error) {
+                release_credentials(p->fork_files);
+                p->fork_files = NULL;
+            }
+            ipc_release(&box);
+            return;
         } else if ((op == LPRS_REGISTER || op == LPRS_REGISTER_PIDFD) &&
                    size == sizeof msg.request) {
-            reply.result = register_child(j, p, *slot, msg.request, &box, &response);
+            reply.result = register_child(j, p, *slot, msg.request, &box, &response, comm);
+            release_credentials(p->fork_files);
+            p->fork_files = NULL;
         } else if (op == LPRS_PIDFD && !box.delivery.message.count) {
             reply.result = death_event(find(j, msg.request.target), &response);
-        } else if (op == LPRS_TTY_LABEL && size == sizeof msg.request) {
-            if (msg.request.value && p->sid != j->terminal_sid) {
-                reply.result = -ENXIO;
-            } else {
-                reply.result = terminal_label(j, ids, msg.request, &box.delivery.message);
-            }
         } else if (op == LPRS_GET_CAPS && !box.delivery.message.count) {
             query_caps(j, ids, msg.request.target, &box);
             ipc_release(&box);
             return;
-        } else if ((op == LPRS_PROC_INFO || op == LPRS_PROC_READ || op == LPRS_PROC_IDS) &&
+        } else if ((op == LPRS_PROC_INFO || op == LPRS_PROC_READ || op == LPRS_PROC_IDS ||
+                    op == LPRS_PIDFD_INFO) &&
                    !box.delivery.message.count) {
             process_query(j, p, ids, msg.request, &box);
             ipc_release(&box);
@@ -1429,6 +1829,8 @@ void jobs_event(struct jobs *j, uint64_t key)
                     wake(other, FIFO_CHANGED);
                 }
             }
+            if (reply.result >= 0 && (op == LPRS_FIFO_CREATE || op == LPRS_FIFO_UNLINK))
+                jobs_sync_names(j);
         } else if (size == sizeof msg.request) {
             reply.result = control(j, p, *slot, msg.request, &box, &reply);
         }

@@ -1,0 +1,15 @@
+[Unit]
+Description=Check the PachaOS EFI system partition
+DefaultDependencies=no
+Before=boot-efi.mount
+After=systemd-remount-fs.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStartPre=/bin/sh -ec 'echo begin > /run/pacha-esp/control'
+# fsck.fat may report corrections with status 1. Require a clean second pass.
+ExecStart=/bin/sh -ec '/usr/sbin/fsck.fat -a /run/pacha-esp/volume || test "$$?" = 1'
+ExecStartPost=/usr/sbin/fsck.fat -n /run/pacha-esp/volume
+ExecStartPost=/bin/sh -ec 'echo checked > /run/pacha-esp/control'
+ExecStopPost=/bin/sh -ec 'echo abort > /run/pacha-esp/control'

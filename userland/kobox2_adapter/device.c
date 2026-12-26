@@ -29,7 +29,7 @@ int ph_device_init(struct ph_device *device, const struct ph_device_config *conf
         .device_fd = config->device_fd, .native_device = device->pci.native_device,
         .generation = config->generation, .ram = config->memory.direct_map,
         .ram_fd = config->image->ram_fd,
-        .ram_length = config->memory.ram_size,
+        .ram_length = config->memory.ram_size, .window_bytes = config->dma_window_bytes,
         .mappings = device->dma_mappings, .mapping_capacity = PH_DEVICE_DMA_MAPPINGS,
     };
     result = ph_dma_init(&device->dma, &dma);

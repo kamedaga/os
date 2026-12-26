@@ -127,7 +127,9 @@ python3 -B userland/personality/linux/tests/integration/console.py --login
 
 `pachaos login:` に `guest`、`Password:` に `pacha` と入力する。公開された試験専用のパスワードで、root はロックされている。ホームは `/home/guest`。シェルで `id`、`getent group audio`、`tty`、`login-check` を試せる。`exit` でログアウトすると PAM セッションが閉じ、QEMU が終了する。途中で停止するには `Ctrl+]` に続いて `q` を押す。
 
-ログイン後は次の操作で[ユーザーの切り替えとコマンド単位の認可](sessiond.md#su-sudo)を試せる。
+`tester` と試験用パスワード `switch` でも直接ログインできる。`/usr/bin/id` と `capsule run /usr/bin/id` を実行すると、どちらも UID・GID 1002 になる。`guest` の場合はどちらにも補助グループ `audio` と `video` が表示される。
+
+`guest` でログイン後は次の操作で[ユーザーの切り替えとコマンド単位の認可](sessiond.md#su-sudo)を試せる。
 
 | 入力 | パスワード | 結果 |
 |---|---|---|
@@ -141,6 +143,62 @@ python3 -B userland/personality/linux/tests/integration/console.py --login
 ```sh
 python3 -B userland/personality/linux/tests/integration/login_test.py
 ```
+
+[SSH の同時ログイン試験](../userland/personality/linux/tests/integration/ssh_test.py)では、ゲスト内の Dropbear にホストの OpenSSH から接続する。試験ごとに一時鍵を生成し、QEMU の転送ポートをループバックに限定する。ホストに Dropbear がない場合は、試験用にパッケージをダウンロードして `.artifacts/ssh-server` に展開する。`owner_test.py` はネットワークを有効にしたログイン用イメージを使う。
+
+```sh
+python3 -Bu userland/personality/linux/tests/integration/ssh_test.py
+python3 -Bu userland/personality/linux/tests/integration/console.py --network --login --build-only
+python3 -Bu userland/personality/linux/tests/integration/owner_test.py
+```
+
+### PachaOS 上で C をコンパイルする
+
+`--clang` はネットワーク付きのログイン環境を起動する。専用の rootfs に Alpine の Clang、musl のヘッダー、リンカー、apk を入れる。初回はホストで `unshare --user --map-root-user` が使えることと、Alpine のリポジトリへの接続が必要になる。
+
+```sh
+python3 -Bu userland/personality/linux/tests/integration/console.py --clang
+```
+
+`guest` でログインし、ホームで次を実行すると `Hello from PachaOS` と表示される。
+
+```sh
+echo '#include <stdio.h>' > hello.c
+echo 'int main(void) { puts("Hello from PachaOS"); }' >> hello.c
+clang hello.c -o hello
+./hello
+```
+
+次回は `--clang --reuse` でビルド済みのイメージを起動できる。ゲストで作ったファイルは終了時に消える。コンパイルと終了時の資源回収をまとめて試すには、ホストで `python3 -Bu userland/personality/linux/tests/integration/clang_test.py` を実行する。
+
+初回と再実行の時間を比較するには、イメージの作成後に次を実行する。
+
+```sh
+python3 -Bu userland/personality/linux/tests/integration/clang_test.py --benchmark
+```
+
+各起動で `clang --version` より先に `clang hello.c -o hello` を同じゲストで 2 回実行する。ホストの単調時計でコマンド送信から終了コード受信までを測る。リンクと端末の往復を含み、起動、ログイン、ソース作成、各回の生成物の実行確認は含まない。初回はゲスト内のキャッシュが対象で、ホストのディスクキャッシュは消去しない。
+
+### CLI ツールを試す
+
+`--cli` は Alpine の Python、NumPy、Node.js、Ruby、Perl、Git、SQLite、FFmpeg、GCC、Make、ripgrep、jq、zstd、xz などを含む専用の rootfs を使う。初回のビルド条件は `--clang` と同じ。QEMU のメモリは 2 GiB で、ゲストでの変更は終了時に消える。
+
+```sh
+python3 -Bu userland/personality/linux/tests/integration/console.py --cli
+```
+
+一般ユーザー `guest` でログインできる。次回は `--cli --reuse` で起動する。セッションを終了するには `exit` を入力する。
+
+[CLI 統合試験](../userland/personality/linux/tests/integration/cli_test.py)は行列積、並列処理、SQLite の再オープンと整合性検査、Git のコミットと検査、動画のエンコード、ファイルロックの親子間競合などを確認する。対話環境を起動せずに試験するには、ホストで次を実行する。
+
+```sh
+python3 -Bu userland/personality/linux/tests/integration/console.py --cli --build-only
+python3 -Bu userland/personality/linux/tests/integration/cli_test.py
+```
+
+### ネットワーク付きの対話環境
+
+[netd の起動と試験](netd.md#起動と試験) に、virtio-net を使うコンソール、HTTP・SSH と Capsule の隔離試験、仮想無線機を使う WPA2 試験の手順を示す。
 
 ### BusyBox を手元の端末から操作する
 

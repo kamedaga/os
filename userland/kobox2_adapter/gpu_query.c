@@ -3,6 +3,8 @@
 #include "gpu_queue_message.h"
 #include "boot.h"
 #include "host.h"
+#include "image_native.h"
+#include "runtime_native.h"
 #include "device_pci.h"
 #include "../gpud/gpu_channel.h"
 
@@ -16,9 +18,7 @@ int ph_gpu_query_release_aux(struct ph_gpu_query *query) {
         query->result = (struct kobox_drm_query_result){0};
         return 0;
     }
-    if (query->aux != query->aux_cache && pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP,
-                       (uintptr_t)query->aux,
-                       query->aux_mapping_size))
+    if (query->aux != query->aux_cache && ph_unmap(query->aux, query->aux_mapping_size))
         return -EIO;
     query->aux = NULL;
     query->aux_size = 0;
@@ -28,11 +28,14 @@ int ph_gpu_query_release_aux(struct ph_gpu_query *query) {
 }
 
 int ph_gpu_query_destroy_aux(struct ph_gpu_query *query) {
+    if (!query) return -EINVAL;
+#if PH_NATIVE_VIRGL
+    ph_gpu_views_stop(&query->views);
+#endif
     int result = ph_gpu_query_release_aux(query);
     if (result || !query->aux_cache)
         return result;
-    if (pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP,
-            (uintptr_t)query->aux_cache, PH_GPU_QUERY_AUX_REUSE_BYTES))
+    if (ph_unmap(query->aux_cache, PH_GPU_QUERY_AUX_REUSE_BYTES))
         return -EIO;
     query->aux_cache = NULL;
     return 0;
@@ -49,12 +52,7 @@ static int allocate_aux(struct ph_gpu_query *query, size_t size) {
     const size_t mapping_size = reusable ? PH_GPU_QUERY_AUX_REUSE_BYTES : extent;
     void *mapping = reusable ? query->aux_cache : NULL;
     if (!mapping) {
-        long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, 0, 0, mapping_size,
-            PACHA_PROT_READ | PACHA_PROT_WRITE,
-            PACHA_MMAP_PRIVATE | PACHA_MMAP_ANONYMOUS, 0);
-        if (address < PH_GPU_QUERY_PAGE)
-            return -ENOMEM;
-        mapping = (void *)(uintptr_t)address;
+        if (ph_allocate_private(mapping_size, &mapping)) return -ENOMEM;
         if (reusable)
             query->aux_cache = mapping;
     }
@@ -72,9 +70,7 @@ static int release(void *context) {
     int aux_result = ph_gpu_query_release_aux(query);
     int mapping_result = 0;
     if (query->mapping) {
-        if (pacha_syscall2(PACHA_VM_SYSCALL_MUNMAP,
-                           (uintptr_t)query->mapping,
-                           PH_GPU_QUERY_VMO_SIZE))
+        if (ph_unmap(query->mapping, PH_GPU_QUERY_VMO_SIZE))
             mapping_result = -EIO;
         else
             query->mapping = NULL;
@@ -96,14 +92,8 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
         packet->value < KB2_PROTOCOL_MESSAGE_ENVELOPE_SIZE || packet->value > PH_GPU_QUERY_REQUEST_BYTES)
         return -EPROTO;
     const struct ph_ipc_fd *fd = &packet->fds[0];
-    struct pacha_fd_info info = {0};
-    if (fd->rights != PH_GPU_QUERY_RIGHTS)
-        return -EACCES;
-    if (pacha_syscall2(PACHA_FD_SYSCALL_GET_INFO, fd->fd, (uintptr_t)&info)) return -EIO;
-    if (info.kind != PACHA_FD_KIND_VMO || info.size != PH_GPU_QUERY_VMO_SIZE ||
-        info.rights != PH_GPU_QUERY_RIGHTS || info.flags != PACHA_FD_FLAG_CLOEXEC) return -EACCES;
-    long address = pacha_syscall6(PACHA_VM_SYSCALL_MMAP, fd->fd, 0, PH_GPU_QUERY_VMO_SIZE,
-        PACHA_PROT_READ | PACHA_PROT_WRITE, PACHA_MMAP_SHARED, 0);
+    if (fd->rights != PH_GPU_QUERY_RIGHTS) return -EACCES;
+    long address = ph_map_queue(fd->fd, PH_GPU_QUERY_VMO_SIZE);
     if (address <= 0) return -ENOMEM;
     query->mapping = (void *)(uintptr_t)address;
     /* Snapshot first, then validate only private bytes. The sender may still
@@ -301,6 +291,7 @@ static int dispatch(void *context, void *linux_file) {
     return ph_gpu_query_dispatch(context, NULL, 0, linux_file);
 }
 
+#if !PH_NATIVE_VIRGL
 /* PAGE_VIEW admission can fail because another DMA/native allocation used
  * the last FD slot. Grow only when the table proves full, and retry once;
  * a real memory refusal with free slots must remain an error. */
@@ -316,6 +307,7 @@ static int export_fd_headroom(void) {
     return !pacha_syscall2(PACHA_FD_SYSCALL_TABLE, wanted, (uintptr_t)&info) &&
            info.capacity >= wanted && info.free_slots;
 }
+#endif
 int ph_gpu_query_publish_attachment(struct ph_gpu_query *query,
                                     struct ph_ipc *ipc) {
     if (!query || !ipc)
@@ -330,6 +322,9 @@ int ph_gpu_query_publish_attachment(struct ph_gpu_query *query,
         query->result.mapping_length !=
             query->result.mapping_page_count * PH_PAGE_SIZE)
         return -EPROTO;
+#if PH_NATIVE_VIRGL
+    return ph_gpu_view_publish(query, ipc);
+#else
     uint64_t *pages = query->aux;
     uint64_t rights = PACHA_FD_RIGHT_INSPECT | PACHA_FD_RIGHT_DUP |
         PACHA_FD_RIGHT_TRANSFER | PACHA_FD_RIGHT_CLOSE |
@@ -404,6 +399,7 @@ int ph_gpu_query_publish_attachment(struct ph_gpu_query *query,
     int closed = pacha_syscall1(PACHA_FD_SYSCALL_CLOSE,
         (uint64_t)fd) ? -EIO : 0;
     return result ? result : closed;
+#endif
 }
 
 int ph_gpu_query_attachment_error(struct ph_gpu_query *q, int error,

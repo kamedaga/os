@@ -3,8 +3,10 @@
 #include "virtual.h"
 #include "unix.h"
 #include <fcntl.h>
+#include <kobox2/filesystem.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -35,6 +37,7 @@ struct file_table {
 /* 他の Thread が待機中の記述は、最後の FD を閉じた後も生きている。
  * fork ではこの一時参照を外し、exec では残す接続を FD 表から選び直す。 */
 static struct description *descriptions;
+static struct description *queues;
 static struct file_table initial_files = {.refs = 1};
 static struct file_table *tables = &initial_files;
 static _Thread_local struct file_table *files = &initial_files;
@@ -180,10 +183,13 @@ static int register_origin(enum kind kind, uint64_t ofd)
     switch (kind) {
     case PIPE_IN: type = UX_READ; break;
     case PIPE_OUT: type = UX_WRITE; break;
+    case DMA_BUF: type = UX_DMA_BUF; break;
     case MEMFILE: type = UX_MEMORY; break;
     case COUNTER: type = UX_EVENT; break;
+    case NOTIFY: type = UX_NOTIFY; break;
     case TIMER: type = UX_TIMER; break;
     case SIGNALS: type = UX_SIGNAL; break;
+    case TERMINAL: type = UX_TTY; break;
     default: return 0;
     }
 
@@ -244,6 +250,12 @@ int import_stream_at(int index, enum kind kind, int handle, int flags, int state
     }
     s->next = descriptions;
     descriptions = s;
+    if (kind == QUEUE) {
+        s->wake_tx = -1;
+        s->wake_rx = -1;
+        s->queue_next = queues;
+        queues = s;
+    }
     s->kind = kind;
     s->handle = handle;
     s->refs = 1;
@@ -281,10 +293,25 @@ void release_stream(struct description *s)
             link = &(*link)->next;
         }
         *link = s->next;
+        if (s->kind == QUEUE) {
+            struct description **qlink = &queues;
+            while (*qlink != s) {
+                qlink = &(*qlink)->queue_next;
+            }
+            *qlink = s->queue_next;
+            if (s->wake_tx >= 0) {
+                pacha_sys_fd_close(s->wake_tx);
+            }
+            if (s->wake_rx >= 0) {
+                pacha_sys_fd_close(s->wake_rx);
+            }
+        }
 
         if (s->monitor) {
             monitor_close(s);
         }
+        if (s->drm) drm_close(s->drm);
+        if (s->input) input_close(s);
         virtual_close(s->file);
         if (s->kind == LOCAL_SOCKET) {
             unix_close(s->token);
@@ -419,7 +446,7 @@ int files_unshare(void)
 }
 
 int __pacha_files_offer(int, struct file_ticket *);
-int __pacha_files_import(struct ipc_inbox *, uint64_t, int);
+int __pacha_files_inherit(struct ipc_inbox *, uint64_t, uint64_t);
 
 int pack_exec_files(struct lprs_arguments *args, size_t used)
 {
@@ -572,7 +599,7 @@ static int restore_file(struct ipc_inbox *box)
 
     int fd = entry.standard;
     if (fd < 0) {
-        fd = __pacha_files_import(box, entry.handle, 0);
+        fd = __pacha_files_inherit(box, entry.handle, credentials_owner());
         if (fd < 0) {
             return fd;
         }
@@ -600,7 +627,7 @@ int accept_capsule_file(const struct lprs_start *start)
     uint64_t handle;
     error = file_accept(LPRS_FILES, start->ticket, &box, &handle);
     if (!error) {
-        int fd = __pacha_files_import(&box, handle, 0);
+        int fd = __pacha_files_inherit(&box, handle, credentials_owner());
         if (fd < 0) {
             error = fd;
         } else {
@@ -710,6 +737,7 @@ void files_split(int child)
 {
     if (child) {
         unix_after_fork();
+        network_after_fork();
     }
     for (size_t i = 0; i < files->count; ++i) {
         struct slot *s = &files->slots[i];
@@ -724,27 +752,42 @@ void files_split(int child)
     }
 }
 
-int files_prepare(void)
+static int inherit_file(int port, int fd)
 {
-    __pacha_files_disconnect();
-    unsigned needed = 4;
+    if (port < 0) return __pachaos_native_syscall(SYS_dup, fd, 0, 0, 0, 0, 0);
+    struct file_ticket ticket;
+    int rc = __pacha_files_offer(fd, &ticket);
+    if (rc) return rc;
+    struct ipc_inbox box = IPC_INBOX_INIT;
+    uint64_t handle;
+    rc = file_inherit(port, ticket, &box, &handle);
+    if (!rc) rc = __pacha_files_inherit(&box, handle, credentials_child_owner());
+    ipc_release(&box);
+    return rc;
+}
+
+int files_prepare(int port)
+{
+    unsigned inherited = 0;
     for (size_t i = 0; i < files->count; ++i) {
-        if (files->slots[i].fd >= 3) {
-            ++needed;
-        }
+        if (files->slots[i].fd >= 3) ++inherited;
     }
-    if (reserve_handles(needed)) {
-        return -EMFILE;
+    /* ファイルのない連続 fork では、空のキューを毎回複製・解除しない。
+     * FD 表に余裕がない場合も、先にキューの端点を返してから再試行する。 */
+    if (!inherited || reserve_handles(inherited + 4)) {
+        __pacha_files_disconnect();
+        if (reserve_handles(inherited + 4)) return -EMFILE;
     }
     for (size_t i = 0; i < files->count; ++i) {
         struct slot *s = &files->slots[i];
         if (s->fd < 3) {
             continue;
         }
-        s->child = __pachaos_native_syscall(SYS_dup, s->fd, 0, 0, 0, 0, 0);
+        s->child = inherit_file(port, s->fd);
         if (s->child < 0) {
+            int error = s->child;
             files_split(0);
-            return -EMFILE;
+            return error;
         }
     }
     return 0;
@@ -763,7 +806,7 @@ static long input(registers *r)
         }
         _Alignas(8) struct pacha_watch watches[] = {
             {0, PACHA_READABLE | PACHA_PEER_CLOSED},
-            {job_notices(), PACHA_READABLE | PACHA_PEER_CLOSED},
+            {job_port(), PACHA_READABLE | PACHA_PEER_CLOSED},
         };
         struct pacha_once wait = {{(uintptr_t)watches, 2}, PACHA_FOREVER};
         runtime_unlock();
@@ -775,12 +818,72 @@ static long input(registers *r)
     }
 }
 
-static int dirfd(long dir, const char *path)
+/* Linux の dirfd は int。EDI 経由の AT_FDCWD は RDI の上位 32 ビットが 0 になる。 */
+static int dirfd(int dir, const char *path)
 {
     if (dir == AT_FDCWD || (path && *path == '/')) {
         return AT_FDCWD;
     }
     return native_file(dir);
+}
+
+int __pacha_file_handle(int, uint64_t *);
+long __pacha_exchange(kb2_fs_request_t, const void *, size_t, void *, size_t);
+
+/* 相対範囲は待機前に一度だけ確定する。FileD にゲストのポインタは渡さない。 */
+static long record_lock(int index, int fd, int cmd, struct flock *arg)
+{
+    if (!guest_accessible(arg, sizeof *arg, PACHA_VM_READ)) return -EFAULT;
+    struct flock lock = *arg;
+    bool is_ofd = cmd == F_OFD_GETLK || cmd == F_OFD_SETLK || cmd == F_OFD_SETLKW;
+    if (is_ofd && lock.l_pid) return -EINVAL;
+    bool query = cmd == F_GETLK || cmd == F_OFD_GETLK;
+    bool wait = cmd == F_SETLKW || cmd == F_OFD_SETLKW;
+    off_t base = 0;
+    if (lock.l_whence == SEEK_CUR) {
+        base = __pachaos_native_syscall(SYS_lseek, fd, 0, SEEK_CUR, 0, 0, 0);
+        if (base < 0) return base;
+    } else if (lock.l_whence == SEEK_END) {
+        struct stat st;
+        int rc = backing_stat(fd, "", AT_EMPTY_PATH, &st);
+        if (rc) return rc;
+        base = st.st_size;
+    } else if (lock.l_whence != SEEK_SET) {
+        return -EINVAL;
+    }
+    if (__builtin_add_overflow(base, lock.l_start, &lock.l_start)) return -EOVERFLOW;
+    if (lock.l_start < 0) return -EINVAL;
+    kb2_fs_request_t q = {.opcode = KB2_FILESYSTEM_OP_FCNTL,
+        .flags = query ? cmd : is_ofd ? F_OFD_SETLK : F_SETLK, .mode = lock.l_type,
+        .offset = lock.l_start, .length = lock.l_len};
+    uint64_t ofd = files->slots[index].ofd;
+    for (;;) {
+        int rc = __pacha_file_handle(fd, &q.handle);
+        if (rc) return rc;
+        unsigned char data[KB2_FILESYSTEM_RECORD_LOCK_SIZE];
+        if (query) {
+            rc = __pacha_exchange(q, NULL, 0, data, sizeof data);
+            if (rc) return rc;
+            kb2_fs_record_lock_t found;
+            if (kb2_fs_record_lock_decode(data, sizeof data, &found)) return -EPROTO;
+            if (!guest_accessible(arg, sizeof *arg, PACHA_VM_WRITE)) return -EFAULT;
+            arg->l_type = found.type;
+            if (found.type != F_UNLCK) {
+                arg->l_whence = SEEK_SET;
+                arg->l_start = found.start;
+                arg->l_len = found.length;
+                arg->l_pid = found.pid;
+            }
+            return 0;
+        }
+        rc = __pacha_exchange(q, NULL, 0, NULL, 0);
+        if (!wait || rc != -EAGAIN) return rc;
+        /* ストレージのワーカーを占有せず、別スレッドの close も許す。 */
+        if (job_interrupted()) return -EINTR;
+        rc = job_wait(SIGNAL_CHANGED, monotonic_ns() + 1000000);
+        if (rc && rc != -ETIMEDOUT) return rc;
+        if (native_file(index) != fd || files->slots[index].ofd != ofd) return -EBADF;
+    }
 }
 
 long file_call_linux(registers *r)
@@ -842,6 +945,12 @@ long backing_call(registers *r)
         return 0;
     }
     case SYS_socket:
+        /* デバイス通知のポートは NIC の委譲に関係なくセッション内で管理する。 */
+        if (a == AF_NETLINK && (c == LPRS_KOBJECT_UEVENT || !launch_info()->network))
+            return unix_create(r);
+        if (a != AF_UNIX) {
+            return network_open(r);
+        }
     case SYS_socketpair:
         return unix_create(r);
     case SYS_readlinkat:
@@ -874,11 +983,29 @@ long backing_call(registers *r)
             return rc;
         }
         if (n == SYS_stat || n == SYS_lstat) {
+            if (!single_thread()) {
+                const char *path = (const char *)a;
+                struct stat *out = (struct stat *)b;
+                int fl = n == SYS_lstat ? AT_SYMLINK_NOFOLLOW : 0;
+                runtime_unlock();
+                long r_stat = backing_stat(AT_FDCWD, path, fl, out);
+                runtime_lock();
+                return r_stat;
+            }
             return backing_stat(AT_FDCWD, (void *)a, n == SYS_lstat ? AT_SYMLINK_NOFOLLOW : 0,
                                 (void *)b);
         }
         if (n == SYS_newfstatat) {
-            return backing_stat(dirfd(a, (void *)b), (void *)b, d, (void *)c);
+            int dfd = dirfd(a, (void *)b);
+            if (!single_thread()) {
+                const char *path = (const char *)b;
+                struct stat *out = (struct stat *)c;
+                runtime_unlock();
+                long r_stat = backing_stat(dfd, path, d, out);
+                runtime_lock();
+                return r_stat;
+            }
+            return backing_stat(dfd, (void *)b, d, (void *)c);
         }
         if (n == SYS_unlink) {
             return __pachaos_native_syscall(n, a, b, c, d, e, f);
@@ -905,6 +1032,7 @@ long backing_call(registers *r)
     case SYS_epoll_ctl:
     case SYS_epoll_wait:
     case SYS_epoll_pwait:
+    case SYS_epoll_pwait2:
         return multiplex(r);
     }
     if (n == SYS_open || n == SYS_openat) {
@@ -934,7 +1062,7 @@ long backing_call(registers *r)
             if (memory && memory->file && memory->file->device == DEV_ZERO) {
                 return guest_mmap(a, b, c, d | MAP_ANONYMOUS, -1, 0, NULL);
             }
-            if (memory && memory->kind == MEMFILE) {
+            if (memory && (memory->kind == MEMFILE || memory->drm)) {
                 return guest_mmap(a, b, c, d, e, f, memory);
             }
             e = native_file(e);
@@ -960,7 +1088,18 @@ long backing_call(registers *r)
     if (fd < 0 && !s) {
         return -EBADF;
     }
+    if (n == SYS_ioctl && (b == FIOCLEX || b == FIONCLEX)) {
+        files->slots[a].flags = b == FIOCLEX ? FD_CLOEXEC : 0;
+        return 0;
+    }
     if (n == SYS_fstat && fd >= 3) {
+        if (!single_thread()) {
+            struct stat *out = (struct stat *)b;
+            runtime_unlock();
+            long rc = backing_stat(fd, "", AT_EMPTY_PATH, out);
+            runtime_lock();
+            return rc;
+        }
         return backing_stat(fd, "", AT_EMPTY_PATH, (void *)b);
     }
     if (n == SYS_fadvise64) {
@@ -969,7 +1108,7 @@ long backing_call(registers *r)
         }
         return fd >= 3 || (s && s->kind == MEMFILE) ? 0 : -ESPIPE;
     }
-    if ((!s || s->kind != LOCAL_SOCKET) &&
+    if ((!s || (s->kind != LOCAL_SOCKET && s->kind != NETWORK_SOCKET)) &&
         ((n >= SYS_connect && n <= SYS_getsockopt) || n == SYS_accept4 || n == SYS_sendmmsg ||
          n == SYS_recvmmsg)) {
         return -ENOTSOCK;
@@ -980,7 +1119,7 @@ long backing_call(registers *r)
         }
         if (n != SYS_close && n != SYS_dup && n != SYS_dup2 && n != SYS_dup3 &&
             n != SYS_fcntl) {
-            return terminal_call(r);
+            return terminal_call(NULL, r);
         }
     }
     switch (n) {
@@ -1011,6 +1150,9 @@ long backing_call(registers *r)
         }
         return duplicate(a, b, n == SYS_dup3 && c ? FD_CLOEXEC : 0);
     case SYS_fcntl:
+        if (!s && fd >= 3 && (b == F_GETLK || b == F_SETLK || b == F_SETLKW ||
+                              b == F_OFD_GETLK || b == F_OFD_SETLK || b == F_OFD_SETLKW))
+            return record_lock(a, fd, b, (void *)c);
         if (b == F_GETFD) {
             return files->slots[a].flags;
         }
@@ -1034,8 +1176,21 @@ long backing_call(registers *r)
         ++s->refs;
         if (s->kind == LOCAL_SOCKET) {
             result = unix_call(s, r);
+        } else if (s->kind == NETWORK_SOCKET || s->kind == NETWORK_TUN) {
+            result = network_call(s, r);
+        } else if (s->kind == TERMINAL) {
+            result = terminal_call(s, r);
+        } else if (s->kind == INPUT_DEVICE) {
+            result = input_call(s, r);
         } else if (s->kind == VIRTUAL) {
-            result = virtual_io(s, r);
+            if (s->drm && n == SYS_ioctl)
+                result = drm_ioctl(s->drm, b, (void *)c);
+            else if (s->drm && n == SYS_read)
+                result = drm_read(s->drm, s, (void *)b, c);
+            else
+                result = virtual_io(s, r);
+        } else if (s->kind == DMA_BUF) {
+            result = n == SYS_ioctl ? -ENOTTY : -EINVAL;
         } else if (s->kind == MEMFILE) {
             result = memfd_call(s, r);
         } else {
@@ -1043,6 +1198,41 @@ long backing_call(registers *r)
         }
         release_stream(s);
         return result;
+    }
+    /* bash はスクリプト全体を一度の read で読む。通常ファイルと
+     * fsck 用の ESP では共有窓の境界を EOF として返さない。
+     * パイプや端末は再読でブロックし得るので対象外。 */
+    bool regular_read = false;
+    if (fd >= 3 && c > 65536 && (n == SYS_read || n == SYS_pread64)) {
+        struct stat st;
+        regular_read = !backing_stat(fd, "", AT_EMPTY_PATH, &st) &&
+                       S_ISREG(st.st_mode) && st.st_size > 65536;
+    }
+    if (fd >= 3 && c > 65536 &&
+        (n == SYS_pread64 || n == SYS_pwrite64 || n == SYS_read || n == SYS_write) &&
+        (regular_read || (file_name(a) && !strcmp(file_name(a), "/run/pacha-esp/volume")))) {
+        int writing = n == SYS_write || n == SYS_pwrite64;
+        int positioned = n == SYS_pread64 || n == SYS_pwrite64;
+        if (positioned && (d < 0 || d > INT64_MAX - c)) return -EINVAL;
+        if (!guest_accessible((void *)b, c, writing ? PACHA_VM_READ : PACHA_VM_WRITE))
+            return -EFAULT;
+        long done = 0;
+        while (done < c) {
+            long chunk = c - done > 65536 ? 65536 : c - done;
+            long rc = __pachaos_native_syscall(n, fd, b + done, chunk,
+                                               positioned ? d + done : 0, 0, 0);
+            if (rc <= 0) return done ? done : rc;
+            done += rc;
+            if (rc < chunk) break;
+        }
+        return done;
+    }
+    if (!single_thread() && fd >= 3 &&
+        (n == SYS_pread64 || n == SYS_pwrite64 || n == SYS_read || n == SYS_write)) {
+        runtime_unlock();
+        long rc = __pachaos_native_syscall(n, fd, b, c, d, e, f);
+        runtime_lock();
+        return rc;
     }
     return __pachaos_native_syscall(n, fd, b, c, d, e, f);
 }
@@ -1054,10 +1244,8 @@ void close_stream(int index)
 
 static void visit_queues(struct description *s, int closing)
 {
-    for (struct description *q = descriptions; q; q = q->next) {
-        if (q->kind == QUEUE) {
-            update_queue(q, s, closing);
-        }
+    for (struct description *q = queues; q; q = q->queue_next) {
+        update_queue(q, s, closing);
     }
 }
 
@@ -1081,7 +1269,55 @@ int file_limit(void)
 
 int file_alias(int fd, int flags)
 {
-    return duplicate(fd, available(0), flags & O_CLOEXEC ? FD_CLOEXEC : 0);
+    int original = native_file(fd);
+    int cloexec = flags & O_CLOEXEC ? FD_CLOEXEC : 0;
+    /* libudev opens sysfs attributes with O_PATH and reopens them for
+     * reading through procfs. Duplicating the path handle preserves O_PATH
+     * and makes the subsequent uevent read fail with EBADF. */
+    struct description *s = description_for(fd);
+    if (s && s->file && (s->state->flags & O_PATH) &&
+        ((!strncmp(s->file->path, "/sys/", 5) && S_ISREG(s->file->st.st_mode) &&
+          s->file->device == TEXT) || input_data_path(s->file->path) || seat_path(s->file->path) ||
+         s->file->device == DEV_INPUT)) {
+        registers request = {.rax = SYS_open, .rdi = (uintptr_t)s->file->path, .rsi = flags};
+        long result;
+        return virtual_path(&request, &result) ? result : -ESTALE;
+    }
+    if (original < 3)
+        return duplicate(fd, available(0), cloexec);
+
+    /* /proc/self/fd/N の open は dup と異なり、新しいアクセスモードと
+     * 読み書き位置を持つ。O_PATH で得た通常ファイルにも適用する。 */
+    struct stat before, after;
+    int rc = backing_stat(original, "", AT_EMPTY_PATH, &before);
+    if (rc) return rc;
+    if (!S_ISREG(before.st_mode)) return duplicate(fd, available(0), cloexec);
+    if (flags & O_DIRECTORY) return -ENOTDIR;
+    if (flags & O_PATH) flags &= O_PATH | O_CLOEXEC;
+    const char *path = files->slots[fd].name;
+    if (!path || *path != '/') return -ESTALE;
+    char full[4096];
+    if (resolve_path(AT_FDCWD, path, full) != 0) return -EOPNOTSUPP;
+
+    /* FileD の保存名は rename 後に別の inode を指し得る。作成・切り詰めは
+     * 行わず、呼出元の資格情報で開いた FD 自身を照合してから公開する。 */
+    if (flags & O_TRUNC) return -EOPNOTSUPP;
+    rc = backing_stat(AT_FDCWD, path, 0, &after);
+    if (rc) return rc;
+    if (before.st_dev != after.st_dev || before.st_ino != after.st_ino) return -ESTALE;
+    registers request = {.rax = SYS_open, .rdi = (uintptr_t)path,
+                         .rsi = flags & ~(O_CREAT | O_EXCL)};
+    int opened = backing_call(&request);
+    if (opened < 0) return opened;
+    int native = native_file(opened);
+    rc = native < 3 ? -ESTALE : backing_stat(native, "", AT_EMPTY_PATH, &after);
+    if (!rc && (before.st_dev != after.st_dev || before.st_ino != after.st_ino))
+        rc = -ESTALE;
+    if (rc) {
+        drop(opened);
+        return rc;
+    }
+    return opened;
 }
 
 const char *file_name(int fd)
@@ -1091,7 +1327,7 @@ const char *file_name(int fd)
     }
     struct description *s = description_for(fd);
     if (!s) {
-        return launch_info()->terminal ? PTY_SLAVE_PATH : "pipe:[stdio]";
+        return launch_info()->terminal ? INITIAL_SLAVE : "pipe:[stdio]";
     }
     if (s->file) {
         return s->file->path;
@@ -1101,12 +1337,21 @@ const char *file_name(int fd)
     case PIPE_OUT:
     case FIFO:
         return "pipe:[anonymous]";
+    case INPUT_DEVICE:
+        return s->token ? "/dev/input/event1" : "/dev/input/event0";
     case NOTIFY:
         return "anon_inode:inotify";
     case PIDFD:
         return "anon_inode:[pidfd]";
     case LOCAL_SOCKET:
         return "socket:[unix]";
+    case TERMINAL:
+        return terminal_name(s);
+    case NETWORK_TUN:
+        return "/dev/net/tun";
+    case NETWORK_SOCKET:
+        return "socket:[network]";
+    case DMA_BUF: return "/dmabuf:";
     case MEMFILE:
         return "/memfd:anonymous (deleted)";
     case QUEUE:

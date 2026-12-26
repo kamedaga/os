@@ -1,14 +1,14 @@
 #include "user_copy.h"
 
 /*@ assigns \nothing;
-    ensures \result != 0 <==> (4096 <= address && address < 140737488355328 &&
+    ensures \result != 0 <==> (address < 140737488355328 &&
         0 < bytes && bytes <= 65536 && address + bytes <= 140737488355328);
     ensures \result != 0 ==>
         (address + bytes - 1) / PAGE_SIZE - address / PAGE_SIZE < COPY_PAGES;
 */
 static bool user_range(uint64_t address, uint64_t bytes)
 {
-    return address >= PAGE_SIZE && address < USER_END && bytes && bytes <= PACHA_IO_BYTES &&
+    return address < USER_END && bytes && bytes <= PACHA_IO_BYTES &&
            bytes <= USER_END - address;
 }
 

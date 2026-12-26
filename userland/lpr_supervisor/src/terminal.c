@@ -6,7 +6,10 @@
 #include "../../termd/include/termd/delegate.h"
 #include <pacha/capsule.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
+#include <unistd.h>
 #include <string.h>
 
 /* native libc も 0..2 を標準入出力として予約する。
@@ -25,84 +28,133 @@ int grant_stdio(struct capsule_spec *spec, bool terminal, bool linux_input)
     return error;
 }
 
-int terminal_access(const struct jobs *j, const struct file_credentials *ids,
+int terminal_access(const struct terminal *tty, const struct file_credentials *ids,
                     const char *permission)
 {
-    if (j->terminal < 0) {
+    if (tty->notifications < 0) {
         return -ENOTTY;
     }
-    return policy_check(ids->security.context, j->terminal_label, "chr_file", permission);
+    return policy_check(ids->security.context, tty->label, "chr_file", permission);
+}
+
+static int check_path(const struct terminal *tty, const struct file_credentials *ids,
+                      unsigned mask, bool real)
+{
+    if (mask & ~(R_OK | W_OK | X_OK)) {
+        return -EINVAL;
+    }
+    if (!can_access(ids, tty->uid, tty->gid, tty->mode, mask, real)) {
+        return -EACCES;
+    }
+    int error = 0;
+    if (mask & R_OK) {
+        error = terminal_access(tty, ids, "read");
+    }
+    if (!error && (mask & W_OK)) {
+        error = terminal_access(tty, ids, "write");
+    }
+    if (!error && (mask & X_OK)) {
+        error = terminal_access(tty, ids, "execute");
+    }
+    return error;
 }
 
 /* slave の属性は fork した全プロセスで共有する。所有者を変更しても、
  * 既に渡した FD の入出力権と制御端末を持つセッションは変えない。 */
-int terminal_metadata(struct jobs *j, const struct file_credentials *ids,
-                      struct lprs_request request, struct lprs_response *reply)
+int terminal_metadata(struct terminal *tty, const struct file_credentials *ids,
+                      const struct lprs_tty *r, struct lprs_response *reply)
 {
-    bool query = request.op == LPRS_TTY_STAT;
-    int error = terminal_access(j, ids, query ? "getattr" : "setattr");
+    if (r->op == LPRS_TTY_ACCESS) {
+        return check_path(tty, ids, r->target, r->value);
+    }
+    bool query = r->op == LPRS_TTY_STAT;
+    int error = terminal_access(tty, ids, query ? "getattr" : "setattr");
     if (error) {
         return error;
     }
     if (query) {
-        reply->uid = j->terminal_uid;
-        reply->gid = j->terminal_gid;
-        reply->status = j->terminal_mode;
+        reply->uid = tty->uid;
+        reply->gid = tty->gid;
+        reply->status = tty->mode;
         return 0;
     }
 
-    bool owner = ids->user.fs == j->terminal_uid;
-    if (request.op == LPRS_TTY_CHMOD) {
+    bool owner = ids->user.fs == tty->uid;
+    if (r->op == LPRS_TTY_CHMOD) {
         if (!owner && !may_use_capability(ids, LC_FOWNER)) {
             return -EPERM;
         }
-        j->terminal_mode = request.target & 0777;
+        tty->mode = r->target & 0777;
         return 0;
     }
 
-    unsigned uid = request.target == -1 ? j->terminal_uid : (unsigned)request.target;
-    unsigned gid = request.value == -1 ? j->terminal_gid : (unsigned)request.value;
-    bool change_owner = uid != j->terminal_uid;
-    bool outside_group = gid != j->terminal_gid && !in_group(ids, gid);
+    unsigned uid = r->target == -1 ? tty->uid : (unsigned)r->target;
+    unsigned gid = r->value == -1 ? tty->gid : (unsigned)r->value;
+    bool change_owner = uid != tty->uid;
+    bool outside_group = gid != tty->gid && !in_group(ids, gid);
     if ((!owner || change_owner || outside_group) && !may_use_capability(ids, LC_CHOWN)) {
         return -EPERM;
     }
-    j->terminal_uid = uid;
-    j->terminal_gid = gid;
+    tty->uid = uid;
+    tty->gid = gid;
     return 0;
 }
 
 /* 背景出力の可否を決めるための内部照会。利用者に ioctl 権限や
  * termios の内容を渡さず、監督側だけで TOSTOP を確認する。 */
-int terminal_stops_output(void)
+int terminal_stops_output(const struct terminal *tty)
 {
     unsigned settings[9];
-    int error = term_ioctl(0, TCGETS, settings);
+    int error = term_ioctl(tty->slave, TCGETS, settings);
     if (error) {
         return error;
     }
     return !!(settings[3] & TOSTOP);
 }
 
-/* 要求の送信端から決まったスレッドの資格情報で毎回検査する。
- * BIND や OPEN は端末の管理操作なので転送しない。 */
-int terminal_request(struct jobs *j, const struct file_credentials *ids,
-                     struct term_request *request, struct term_reply *reply)
+/* devpts 番号と slave の公開状態は Supervisor ごとに独立する。
+ * kobox2 内での実際の端末番号は Linux プロセスに公開しない。 */
+static int master_ioctl(struct tty_file *file, const struct lprs_tty_io *r,
+                        struct term_reply *reply)
 {
-    if (j->terminal < 0) {
+    if (!file->master) {
         return -ENOTTY;
     }
-    if (request->size > sizeof request->data) {
+    if (r->size != sizeof(int)) {
         return -EINVAL;
     }
+    int value;
+    if (r->command == TIOCSPTLCK) {
+        memcpy(&value, r->data, sizeof value);
+        file->tty->locked = value != 0;
+        return 0;
+    }
+    value = r->command == TIOCGPTN ? file->tty->number : file->tty->locked;
+    memcpy(reply->data, &value, sizeof value);
+    return 0;
+}
 
-    request->operation &= ~LPRS_TERMINAL;
+/* 資格情報は要求元のスレッドから取得する。BIND や OPEN は
+ * 端末の管理操作なので転送せず、入出力方向も記述ごとに照合する。 */
+int terminal_request(struct tty_file *file, const struct file_credentials *ids,
+                     const struct lprs_tty_io *r, struct term_reply *reply)
+{
+    if (r->size > sizeof r->data) {
+        return -EINVAL;
+    }
+    unsigned op = r->operation & ~LPRS_TERMINAL;
     const char *permission;
-    switch (request->operation) {
+    switch (op) {
     case TERM_READ:
+        if (file->access == O_WRONLY) {
+            return -EBADF;
+        }
         permission = "read";
         break;
     case TERM_WRITE:
+        if (file->access == O_RDONLY) {
+            return -EBADF;
+        }
         permission = "write";
         break;
     case TERM_IOCTL:
@@ -115,28 +167,45 @@ int terminal_request(struct jobs *j, const struct file_credentials *ids,
         return -EINVAL;
     }
 
-    int error = terminal_access(j, ids, permission);
+    struct terminal *tty = file->tty;
+    int error = terminal_access(tty, ids, permission);
     if (error) {
         return error;
     }
-    return term_exchange(0, request, reply, NULL);
+    if (op == TERM_IOCTL && (r->command == TIOCGPTN || r->command == TIOCSPTLCK ||
+                             r->command == TIOCGPTLCK)) {
+        return master_ioctl(file, r, reply);
+    }
+    int port = file->master ? tty->master : tty->slave;
+    struct term_request request = {.operation = op, .command = r->command, .size = r->size};
+    memcpy(request.data, r->data, r->size);
+    int result = term_exchange(port, &request, reply, NULL);
+    if (file->master && tty->last_slave_closed) {
+        if (op == TERM_READ && result == -EAGAIN) {
+            return -EIO;
+        }
+        if (op == TERM_POLL && result >= 0) {
+            result |= POLLHUP;
+        }
+    }
+    return result;
 }
 
-int terminal_bind(struct jobs *j)
+int terminal_bind(struct terminal *tty)
 {
     struct pacha_pair pair;
-    int rc = ipc_pair(16, LPRS_PORT_RIGHTS, PACHA_R_TRANSFER | PACHA_R_SEND, &pair);
+    int rc = ipc_pair(1, LPRS_PORT_RIGHTS, PACHA_R_TRANSFER | PACHA_R_SEND, &pair);
     if (rc) {
         return rc;
     }
-    j->terminal = pair.first;
+    tty->notifications = pair.first;
     struct term_request req = {.operation = TERM_BIND};
     struct pacha_message m;
     ipc_message(&m, &req, sizeof req);
     ipc_attach(&m, pair.second, PACHA_R_SEND);
     struct ipc_inbox box = IPC_INBOX_INIT;
     struct pacha_receive limit = {sizeof(struct term_reply), 0, PACHA_FOREVER};
-    rc = ipc_call(0, &m, limit, &box);
+    rc = ipc_call(tty->slave, &m, limit, &box);
     pacha_sys_fd_close(pair.second);
     if (!rc && box.delivery.message.size != sizeof(struct term_reply)) {
         rc = PACHA_INVALID;
@@ -153,14 +222,13 @@ int terminal_bind(struct jobs *j)
     if (rc) {
         return rc;
     }
-    strcpy(j->terminal_label, TERM_SLAVE_CONTEXT);
-    j->foreground = 1;
+    strcpy(tty->label, TERM_SLAVE_CONTEXT);
     return 0;
 }
 
 /* 一つの slave につき BIND は一度だけ。全スレッドの操作は同じ
  * イベントループを通るため、ラベル変更中に別の操作は割り込まない。 */
-static int relabel(struct jobs *j, const struct file_credentials *ids, const char *text)
+static int relabel(struct terminal *tty, const struct file_credentials *ids, const char *text)
 {
     uint32_t before;
     int error = policy_sequence(&before);
@@ -173,7 +241,7 @@ static int relabel(struct jobs *j, const struct file_credentials *ids, const cha
         return error;
     }
 
-    error = terminal_access(j, ids, "relabelfrom");
+    error = terminal_access(tty, ids, "relabelfrom");
     if (error) {
         return error;
     }
@@ -194,17 +262,17 @@ static int relabel(struct jobs *j, const struct file_credentials *ids, const cha
     if (before != after) {
         return -EAGAIN;
     }
-    strcpy(j->terminal_label, next);
+    strcpy(tty->label, next);
     return 0;
 }
 
-int terminal_label(struct jobs *j, const struct file_credentials *ids,
-                   struct lprs_request request, const struct pacha_message *msg)
+int terminal_label(struct terminal *tty, const struct file_credentials *ids,
+                   bool set, const struct pacha_message *msg)
 {
     if (msg->count != 1 || msg->rights[0] != (PACHA_R_READ | PACHA_R_WRITE)) {
         return -EINVAL;
     }
-    if (j->terminal < 0) {
+    if (tty->notifications < 0) {
         return -ENOTTY;
     }
     char *window = (char *)file_map_window(msg->fd[0], 4096);
@@ -213,14 +281,14 @@ int terminal_label(struct jobs *j, const struct file_credentials *ids,
     }
 
     int error;
-    if (request.target) {
+    if (set) {
         char text[FILE_CONTEXT_BYTES];
         memcpy(text, window, sizeof text);
-        error = relabel(j, ids, text);
+        error = relabel(tty, ids, text);
     } else {
-        error = terminal_access(j, ids, "getattr");
+        error = terminal_access(tty, ids, "getattr");
         if (!error) {
-            strcpy(window, j->terminal_label);
+            strcpy(window, tty->label);
         }
     }
     file_unmap_window(window, 4096);

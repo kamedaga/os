@@ -1,3 +1,4 @@
+#include "../../filed/include/filed/wire.h"
 #include "terminal.h"
 #include "../include/lpr_supervisor/script.h"
 #include "exec.h"
@@ -64,6 +65,13 @@ int stage_stream(struct exec_plan *plan, struct ipc_inbox *box)
         case PACHA_PIPE_WRITE:
         case PACHA_EVENT:
         case PACHA_TIMER:
+            break;
+        case PACHA_ENDPOINT:
+            /* PTY やソケットの記述に付随する寿命・通知用の端点。
+             * 管理要求を送受信できる端点は持ち越せない。 */
+            if (i != 1 || msg->count != 2 || info.rights != LPRS_TTY_HANDLE_RIGHTS) {
+                return -EPERM;
+            }
             break;
         default:
             return -EPERM;
@@ -175,6 +183,10 @@ static void close_image(struct executable *image)
         pacha_sys_fd_close(image->memory);
     }
 
+    if (image->rx_memory >= 0) {
+        pacha_sys_fd_close(image->rx_memory);
+    }
+
     if (image->file.fd >= 0) {
         file_close(&image->file);
     }
@@ -225,33 +237,47 @@ static int read_image(struct executable *image)
     }
 
     image->length = (size + 4095) & ~(size_t)4095;
-    struct pacha_alloc allocation = {
-        {LPRS_FACTORY, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER},
-        image->length,
-    };
+    uint64_t start = 0, backed = 0;
+    struct file_request snap = {.op = FILE_SNAPSHOT, .offset = 0, .length = (uint32_t)image->length};
+    int cached = file_memory(&image->file, snap, &start, &backed);
+    if (cached >= 0 && !start && backed >= image->length) {
+        image->memory = cached;
+        image->bytes = (unsigned char *)file_readonly_window(image->memory, image->length);
+        if (!image->bytes) {
+            return -ENOMEM;
+        }
+    } else {
+        if (cached >= 0) {
+            pacha_sys_fd_close(cached);
+        }
+        struct pacha_alloc allocation = {
+            {LPRS_FACTORY, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_TRANSFER},
+            image->length,
+        };
 
-    image->memory = pacha_sys_memory_create(allocation);
-    if (image->memory < 0) {
-        return -ENOMEM;
-    }
-
-    image->bytes = file_map_window(image->memory, image->length);
-    if (!image->bytes) {
-        return -ENOMEM;
-    }
-
-    size_t offset = 0;
-    while (offset < size) {
-        long n = file_read(&image->file, image->bytes + offset, size - offset, offset);
-        if (n < 0) {
-            return n;
+        image->memory = pacha_sys_memory_create(allocation);
+        if (image->memory < 0) {
+            return -ENOMEM;
         }
 
-        if (!n || (size_t)n > size - offset) {
-            return -EIO;
+        image->bytes = file_map_window(image->memory, image->length);
+        if (!image->bytes) {
+            return -ENOMEM;
         }
 
-        offset += n;
+        size_t offset = 0;
+        while (offset < size) {
+            long n = file_read(&image->file, image->bytes + offset, size - offset, offset);
+            if (n < 0) {
+                return n;
+            }
+
+            if (!n || (size_t)n > size - offset) {
+                return -EIO;
+            }
+
+            offset += n;
+        }
     }
 
     if (!memcmp(image->bytes, "#!", 2)) {
@@ -261,23 +287,72 @@ static int read_image(struct executable *image)
         return -ENOEXEC;
     }
 
+    const Elf64_Ehdr *h = (const void *)image->bytes;
+    if (h->e_ident[EI_CLASS] == ELFCLASS64 && h->e_ident[EI_DATA] == ELFDATA2LSB &&
+        h->e_machine == EM_X86_64 && (h->e_type == ET_DYN || h->e_type == ET_EXEC) &&
+        h->e_phentsize == sizeof(Elf64_Phdr) && h->e_phoff <= size && !(h->e_phoff % 8) &&
+        h->e_phnum <= (size - h->e_phoff) / sizeof(Elf64_Phdr)) {
+        const Elf64_Phdr *ph = (const void *)(image->bytes + h->e_phoff);
+        for (unsigned i = 0; i < h->e_phnum; ++i) {
+            const Elf64_Phdr *s = ph + i;
+            if (s->p_type != PT_LOAD || !(s->p_flags & PF_X) || (s->p_flags & PF_W))
+                continue;
+            if (!s->p_filesz || (s->p_vaddr % 4096) || (s->p_offset % 4096) ||
+                s->p_offset > size || s->p_filesz > size - s->p_offset)
+                continue;
+            size_t rx_len = (s->p_filesz + 4095) & ~(size_t)4095;
+            if (s->p_memsz <= rx_len && rx_len <= UINT32_MAX) {
+                int rx_fd = file_code(&image->file, (long)s->p_offset, rx_len);
+                if (rx_fd >= 0) {
+                    image->rx_memory = rx_fd;
+                    image->rx_offset = (unsigned)s->p_offset;
+                    image->rx_length = (unsigned)rx_len;
+                }
+                break;
+            }
+        }
+    }
+
     return 0;
+}
+
+static int exec_reader(const struct credentials *caller, bool private_port)
+{
+    struct credential_snapshot *snapshot = caller->snapshot;
+    if (!private_port && snapshot->exec_reader >= 0)
+        return snapshot->exec_reader;
+
+    int port = file_issue(LPRS_FILES, snapshot->memory, caller->ids->count, FILE_DERIVE_EXEC, NULL);
+    if (!private_port && port >= 0)
+        snapshot->exec_reader = port;
+    return port;
 }
 
 static int open_image(struct executable *image, const struct credentials *caller,
                       const struct lprs_image_path *path, bool interpreter)
 {
-    int port =
-        file_issue(LPRS_FILES, caller->memory, caller->ids->count, FILE_DERIVE_EXEC, NULL);
-    if (port < 0) {
-        return port;
-    }
+    /* dirfd の引換えは専用の登録で行い、受け取ったハンドルを共有しない。
+     * 通常のパスでも open と属性・実行権限の検査は毎回行う。 */
+    bool relative = path->directory.first || path->directory.second;
+    int port = exec_reader(caller, relative);
+    if (port < 0) return port;
 
     struct open_file file;
+    if (!relative && !caller->ids->labels.exec[0] && path->name[0] == '/') {
+        int rc = file_exec_inline(port, path->name, path->flags, caller->ids->caps.no_new_privs,
+                                  interpreter, &file);
+        if (!rc) {
+            image->file = file;
+            memcpy(&image->attributes, file.window, sizeof image->attributes);
+            return read_image(image);
+        }
+        /* 長いパスと一括要求を知らない FileD は従来の窓を使う。 */
+        if (rc != -ENAMETOOLONG && rc != -EINVAL) return rc;
+    }
     struct ipc_inbox directory = IPC_INBOX_INIT;
     uint64_t handle = 0;
     int error = 0;
-    if (path->directory.first || path->directory.second) {
+    if (relative) {
         error = file_inherit(port, path->directory, &directory, &handle);
     }
 
@@ -285,7 +360,7 @@ static int open_image(struct executable *image, const struct credentials *caller
         error = file_openat(port, handle, path->name, path->flags, 0, 1, &file);
     }
     ipc_release(&directory);
-    pacha_sys_fd_close(port);
+    if (relative) pacha_sys_fd_close(port);
 
     if (error) {
         return error;
@@ -313,11 +388,20 @@ static int prepare_transition(struct exec_plan *plan, bool threaded)
 {
     const struct file_credentials *old = plan->before->ids;
     struct file_credentials next = *old;
-    int error = exec_credentials(&next, &plan->app.attributes);
+    const struct credential_snapshot *snapshot = plan->before->snapshot;
+    if (snapshot->userns) {
+        unsigned required = USER_MAP_UID | USER_MAP_GID;
+        if ((snapshot->userns->maps & required) != required) return -EPERM;
+        next.caps = snapshot->local_caps;
+    }
+    /* 親のファイルの set-ID や file capability を子に取り込まない。 */
+    int error = exec_credentials(&next, snapshot->userns ? NULL : &plan->app.attributes);
     if (error) {
         return error;
     }
 
+    struct linux_caps local_caps = next.caps;
+    if (snapshot->userns) next.caps = old->caps;
     const char *domain = entrypoint(plan)->attributes.context;
     if (*domain) {
         strcpy(next.security.context, domain);
@@ -327,7 +411,8 @@ static int prepare_transition(struct exec_plan *plan, bool threaded)
     struct file_credentials ordinary = *old;
     credentials_after_exec(&ordinary);
 
-    bool gain = next.caps.permitted & ~old->caps.permitted;
+    bool gain = snapshot->userns ? (local_caps.permitted & ~snapshot->local_caps.permitted)
+                                 : (next.caps.permitted & ~old->caps.permitted);
     const Elf64_Ehdr *elf = (const void *)plan->app.bytes;
     bool replace = threaded || elf->e_type == ET_EXEC;
     if (!replace && !gain && !memcmp(&next, &ordinary, sizeof next)) {
@@ -339,6 +424,7 @@ static int prepare_transition(struct exec_plan *plan, bool threaded)
         return -ENOMEM;
     }
 
+    inherit_userns(plan->after, plan->before, local_caps);
     *plan->after->ids = next;
     memcpy(plan->after->ids->groups, old->groups, old->count * sizeof(uint32_t));
     return 0;
@@ -360,16 +446,11 @@ static int copy_path(int fd, struct lprs_image_path *path)
     return 0;
 }
 
-static int read_program(struct exec_plan *plan, int fd, int role, bool initial,
-                        bool threaded)
+static int read_program(struct exec_plan *plan, const struct lprs_image_path *path,
+                        int role, bool initial, bool threaded)
 {
-    struct lprs_image_path path;
-    int error = copy_path(fd, &path);
-    if (error) {
-        return error;
-    }
-    strcpy(plan->path, path.name[0] ? path.name : "execveat");
-    error = open_image(&plan->app, plan->before, &path, role != IMAGE_PROGRAM);
+    strcpy(plan->path, path->name[0] ? path->name : "execveat");
+    int error = open_image(&plan->app, plan->before, path, role != IMAGE_PROGRAM);
     if (error) {
         return error;
     }
@@ -395,22 +476,19 @@ static int read_program(struct exec_plan *plan, int fd, int role, bool initial,
     return prepare_transition(plan, threaded);
 }
 
-void load_image(struct exec_plan **pending, struct credentials *caller, bool initial,
-                int role, bool threaded, struct ipc_inbox *box)
+static void load_program(struct exec_plan **pending, struct credentials *caller, bool initial,
+                         int role, bool threaded, const struct lprs_image_path *path,
+                         struct ipc_inbox *box)
 {
     struct exec_plan *plan = calloc(1, sizeof *plan);
     struct lprs_load_result reply = {.result = -ENOMEM};
     struct pacha_message response;
 
-    if (role == IMAGE_PROGRAM) {
-        discard_exec(*pending);
-        *pending = NULL;
-    }
-
     bool script = false;
     if (plan) {
         plan->app.file.fd = -1;
         plan->app.memory = -1;
+        plan->app.rx_memory = -1;
         plan->before = retain_credentials(caller);
         reply.result = 0;
         if (role == IMAGE_SCRIPT_INTERPRETER) {
@@ -427,19 +505,23 @@ void load_image(struct exec_plan **pending, struct credentials *caller, bool ini
         }
 
         if (!reply.result) {
-            int fd = box->delivery.message.fd[0];
-            reply.result = read_program(plan, fd, role, initial, threaded);
+            reply.result = read_program(plan, path, role, initial, threaded);
         }
         if (!reply.result) {
             script = !memcmp(plan->app.bytes, "#!", 2);
             reply.size = plan->app.attributes.size;
             reply.replace = plan->after != NULL;
+            reply.rx_offset = plan->app.rx_offset;
+            reply.rx_length = plan->app.rx_length;
         }
     }
 
     ipc_message(&response, &reply, sizeof reply);
     if (!reply.result) {
         ipc_attach(&response, plan->app.memory, PACHA_R_READ);
+        if (plan->app.rx_memory >= 0) {
+            ipc_attach(&response, plan->app.rx_memory, PACHA_R_READ | PACHA_R_MAP_EXEC);
+        }
     }
 
     int error = ipc_reply(box, &response);
@@ -448,6 +530,101 @@ void load_image(struct exec_plan **pending, struct credentials *caller, bool ini
         return;
     }
     discard_exec(plan);
+}
+
+/* 通常の exec でも root の permitted が増える場合は Task の交換が必要。 */
+static bool gains_caps(const struct file_credentials *ids)
+{
+    struct file_credentials next = *ids;
+    credentials_after_exec(&next);
+    return (next.caps.permitted & ~ids->caps.permitted) != 0;
+}
+
+static int load_bundle(struct credentials *caller, const struct lprs_image_path *path,
+                       int role, struct ipc_inbox *box)
+{
+    int port = exec_reader(caller, false);
+    if (port < 0) return port;
+
+    struct file_exec_bundle_reply bundle;
+    int snap_fd, rx_fd;
+    int rc = file_exec_bundle(port, path->name, path->flags, caller->ids->caps.no_new_privs,
+                              role == IMAGE_LOADER, &bundle, &snap_fd, &rx_fd);
+    if (rc) return rc;
+
+    struct lprs_load_result reply = {
+        .size = bundle.size,
+        .rx_offset = bundle.rx_offset,
+        .rx_length = bundle.rx_length,
+    };
+    int ld_snap_fd = PACHA_NO_FD, ld_rx_fd = PACHA_NO_FD;
+    if (role == IMAGE_PROGRAM && rx_fd >= 0 && bundle.interp[0] == '/' &&
+        memchr(bundle.interp, 0, sizeof bundle.interp)) {
+        struct file_exec_bundle_reply ld_bundle = {0};
+        int ld_rc = file_exec_bundle(port, bundle.interp, 0,
+                                     caller->ids->caps.no_new_privs, 1,
+                                     &ld_bundle, &ld_snap_fd, &ld_rx_fd);
+        if (!ld_rc && ld_rx_fd >= 0) {
+            reply.loader_size = ld_bundle.size;
+            reply.loader_rx_offset = ld_bundle.rx_offset;
+            reply.loader_rx_length = ld_bundle.rx_length;
+        } else {
+            if (ld_snap_fd >= 0) pacha_sys_fd_close(ld_snap_fd);
+            if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
+            ld_snap_fd = PACHA_NO_FD;
+            ld_rx_fd = PACHA_NO_FD;
+        }
+    }
+    struct pacha_message response;
+    ipc_message(&response, &reply, sizeof reply);
+    ipc_attach(&response, snap_fd, PACHA_R_READ);
+    if (rx_fd >= 0)
+        ipc_attach(&response, rx_fd, PACHA_R_READ | PACHA_R_MAP_EXEC);
+    if (ld_snap_fd >= 0) {
+        ipc_attach(&response, ld_snap_fd, PACHA_R_READ);
+        ipc_attach(&response, ld_rx_fd, PACHA_R_READ | PACHA_R_MAP_EXEC);
+    }
+    ipc_reply(box, &response);
+    pacha_sys_fd_close(snap_fd);
+    if (rx_fd >= 0) pacha_sys_fd_close(rx_fd);
+    if (ld_snap_fd >= 0) pacha_sys_fd_close(ld_snap_fd);
+    if (ld_rx_fd >= 0) pacha_sys_fd_close(ld_rx_fd);
+    return 0;
+}
+
+void load_image(struct exec_plan **pending, struct credentials *caller, bool initial,
+                int role, bool threaded, const struct lprs_path *input, struct ipc_inbox *box)
+{
+    if (role == IMAGE_PROGRAM) {
+        discard_exec(*pending);
+        *pending = NULL;
+    }
+
+    struct lprs_image_path path = {0};
+    int error = 0;
+    if (input) {
+        path.flags = input->request.value;
+        strcpy(path.name, input->path);
+        /* 名前空間内の exec では個別の ID 写像と capability の遷移を検査する。 */
+        if (path.name[0] == '/' && !initial && !threaded && !caller->snapshot->userns &&
+            !caller->ids->labels.exec[0] &&
+            (role == IMAGE_LOADER || (role == IMAGE_PROGRAM && !gains_caps(caller->ids)))) {
+            error = load_bundle(caller, &path, role, box);
+            if (!error) return;
+            if (error == -EAGAIN || error == -ENAMETOOLONG || error == -EINVAL)
+                error = 0;
+        }
+    } else {
+        error = copy_path(box->delivery.message.fd[0], &path);
+    }
+    if (error) {
+        struct lprs_load_result reply = {.result = error};
+        struct pacha_message response;
+        ipc_message(&response, &reply, sizeof reply);
+        ipc_reply(box, &response);
+        return;
+    }
+    load_program(pending, caller, initial, role, threaded, &path, box);
 }
 
 /* 権限遷移のときは、ゲストからリンカーのパスを受け取らない。 */
@@ -486,7 +663,8 @@ static int interpreter_path(const struct executable *image, const char **path)
     return 0;
 }
 
-static int grant_session(struct capsule_spec *spec, bool terminal, int files, int requests)
+static int grant_session(struct capsule_spec *spec, bool terminal, int files, int requests,
+                         int names_fd)
 {
     int error = grant_stdio(spec, terminal, true);
     if (error) {
@@ -498,12 +676,32 @@ static int grant_session(struct capsule_spec *spec, bool terminal, int files, in
         return error;
     }
 
+    if (names_fd >= 0) {
+        error = capsule_grant(spec, names_fd, LPRS_NAMES, PACHA_R_READ);
+        if (error) {
+            return error;
+        }
+    }
+
     return capsule_grant(spec, requests, LPRS_PROCESS, LPRS_CLIENT);
+}
+
+/* 検査時と同じスナップショットを子に保持させる。実行権は FileD が
+ * 検査した領域だけに絞り、書込み権と再委譲権はどちらにも渡さない。 */
+static int grant_image(struct capsule_spec *spec, const struct executable *image,
+                       unsigned file_fd, unsigned code_fd, struct lprs_code *code)
+{
+    int error = capsule_grant(spec, image->memory, file_fd, PACHA_R_READ);
+    if (!error && image->rx_memory >= 0) {
+        error = capsule_grant(spec, image->rx_memory, code_fd, PACHA_R_READ | PACHA_R_MAP_EXEC);
+        *code = (struct lprs_code){image->rx_offset, image->rx_length};
+    }
+    return error;
 }
 
 static int spawn_image(struct exec_plan *plan, struct lprs_start *start,
                        const struct executable *loader, const struct lprs_arguments *args,
-                       struct replacement *out)
+                       int names_fd, struct replacement *out)
 {
     struct pacha_pair pair;
     int error = ipc_pair(8, LPRS_CLIENT | PACHA_R_TRANSFER, LPRS_PORT_RIGHTS, &pair);
@@ -529,12 +727,13 @@ static int spawn_image(struct exec_plan *plan, struct lprs_start *start,
     struct capsule_blob blobs[] = {
         {LPRS_HEADER, start, sizeof *start},
         {LPRS_EXEC_ARGS, args, sizeof *args},
-        {LPRS_PACKED, plan->app.bytes, start->program_size},
-        {LPRS_PACKED + plan->app.length, loader->bytes, start->loader_size},
     };
 
     struct capsule_placement placement = {LPRS_JOB, LPRS_FACTORY};
+    /* 監督 Task に固定された LPR 本体だけを共有し、ゲストの ELF は毎回検査する。 */
+    static struct capsule_image_cache runtime;
     struct capsule_spec spec = {
+        .image_cache = &runtime,
         .name = plan->path,
         .elf = (const void *)LPRS_IMAGE,
         .size = start->image_bytes,
@@ -542,7 +741,7 @@ static int spawn_image(struct exec_plan *plan, struct lprs_start *start,
         .placement = &placement,
         .self_rights = PACHA_R_SPAWN | PACHA_R_EXEC | PACHA_R_INSPECT | PACHA_R_SIGNAL,
         .blobs = blobs,
-        .blob_count = start->loader_size ? 4 : 3,
+        .blob_count = sizeof blobs / sizeof *blobs,
         .file_port = LPRS_FILES,
     };
 
@@ -562,7 +761,21 @@ static int spawn_image(struct exec_plan *plan, struct lprs_start *start,
     *tail = plan->streams;
     plan->streams = NULL;
 
-    error = grant_session(&spec, start->terminal, files, pair.first);
+    error = grant_session(&spec, start->terminal, files, pair.first, names_fd);
+    if (!error && start->input)
+        error = capsule_grant(&spec, LPRS_INPUT, LPRS_INPUT, PACHA_R_CALL);
+    if (!error && start->gpu)
+        error = capsule_grant(&spec, LPRS_GPU_RENDER, LPRS_GPU_RENDER, PACHA_R_CALL);
+    if (!error && start->gpu == 2)
+        error = capsule_grant(&spec, LPRS_GPU_PRIMARY, LPRS_GPU_PRIMARY, PACHA_R_CALL);
+    if (!error)
+        error = grant_image(&spec, &plan->app, LPRS_APP_FILE, LPRS_APP_CODE, &start->app_code);
+    if (!error && start->loader_size)
+        error = grant_image(&spec, loader, LPRS_LOADER_FILE, LPRS_LOADER_CODE, &start->loader_code);
+    if (!error) {
+        /* 継承用端点を保持したまま、子 Task と ELF のロード用 FD を確保する。 */
+        error = file_reserve_fds(12);
+    }
     if (!error) {
         error = capsule_task_spawn(&spec, &child);
     }
@@ -626,7 +839,7 @@ static int check_scripts(const struct exec_plan *plan, const struct lprs_argumen
 }
 
 int start_replacement(struct exec_plan *plan, const struct lprs_start *start, int args_fd,
-                      struct replacement *out)
+                      int names_fd, struct replacement *out)
 {
     const char *path = NULL;
     int error = interpreter_path(&plan->app, &path);
@@ -634,7 +847,7 @@ int start_replacement(struct exec_plan *plan, const struct lprs_start *start, in
         return error;
     }
 
-    struct executable loader = {.file.fd = -1, .memory = -1};
+    struct executable loader = {.file.fd = -1, .memory = -1, .rx_memory = -1};
     if (path) {
         struct lprs_image_path interpreter = {0};
         if (strnlen(path, sizeof interpreter.name) == sizeof interpreter.name) {
@@ -684,7 +897,7 @@ int start_replacement(struct exec_plan *plan, const struct lprs_start *start, in
         uint64_t unmaskable = (UINT64_C(1) << (SIGKILL - 1)) | (UINT64_C(1) << (SIGSTOP - 1));
         header.signal_mask = args->blocked & ~unmaskable;
         out->blocked = header.signal_mask;
-        error = spawn_image(plan, &header, &loader, args, out);
+        error = spawn_image(plan, &header, &loader, args, names_fd, out);
     }
 
     free(args);

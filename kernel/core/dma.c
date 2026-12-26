@@ -165,7 +165,7 @@ int dma_attach(struct sys_context *c, struct device *d)
         uint64_t limit = c->in.alloc.amount;
         if (!limit || limit % PAGE_SIZE)
             return INVALID;
-        if (limit > DMA_LIMIT)
+        if (limit > s->dma->window_bytes || limit > UINT64_MAX - DMA_BASE)
             return LIMIT;
         if (s->pool)
             return BUSY;

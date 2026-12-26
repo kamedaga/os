@@ -34,6 +34,7 @@ struct ph_sandbox_config {
      * devices descending from the transferred PCI capabilities. Queue/RAM
      * budgets are resources, never pathname/file-size limits. */
     uint8_t root_partuuid[16];
+    uint8_t esp_partuuid[16]; /* Optional boot volume on the root disk. */
     uint8_t root_uuid[16]; /* Validate FileD's cache identity after mounting. */
     char root_fstype[8];
     uint64_t fs_channel_id, fs_owner_channel_id, fs_arena_bytes, ram_bytes;
@@ -42,6 +43,7 @@ struct ph_sandbox_config {
      * launch blob; storage does not infer additional authority from PCI IDs. */
     uint64_t storage_devices_address, storage_device_count;
     struct kobox_linux_pci_topology pci_topology;
+    uint32_t userspace_esp;
 };
 
 /* Only the power owner supplies this extended record and snapshot FD. */

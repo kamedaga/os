@@ -50,13 +50,48 @@ static void retired(struct sys_runtime *rt, struct object *o)
 
 void sys_drop(struct sys_runtime *rt, struct capability *cap)
 {
-    retired(rt, cap_drop(cap));
+    /* Memory、端点、購読は最後の参照でのみ回収対象になる。端点の番号に
+     * 結び付いた監視は FD 表から外す時に無効化済みで、監視の課金元は
+     * 購読本体も保持する。入口が保持中なら release の sys_put が拾う。
+     * Task の終了や返信の放棄は最終参照でなくても他の資源に作用する。 */
+    bool last_only = cap->object &&
+                     (cap->object->type == OBJ_MEMORY || cap->object->type == OBJ_ENDPOINT ||
+                      cap->object->type == OBJ_SUBSCRIPTION);
+    struct object *last = cap_drop(cap);
+    if (last || !last_only)
+        retired(rt, last);
+}
+
+static void refund_subscription(struct sys_subscription *s)
+{
+    if (s->handles || s->members || s->source.attached)
+        __builtin_trap();
+    memory_refund(&s->body);
 }
 
 void sys_put(struct sys_runtime *rt, struct object *o)
 {
-    if (object_put(o))
-        retired(rt, o);
+    /* 返信枠は端点に埋め込まれ、開いている間はその場で再利用される。
+     * 最後の put の後に枠を読まず、閉鎖済みの端点だけ回収を再試行する。 */
+    if (o->type == OBJ_REPLY && !((struct reply_slot *)o)->endpoint->closed) {
+        object_put(o);
+        return;
+    }
+    if (!object_put(o))
+        return;
+    /* 最終 FD の閉鎖で監視は撤去済み。待機中の NEXT も参照を保持するため、
+     * 編集区間で最後の参照を返した時点でこの購読だけを回収できる。
+     * Factory の利用権は参照を伴う。利用権が尽きた場合は課金の返却で
+     * 親まで回収され得るので、live 走査中と同様に通常の回収に任せる。 */
+    if (o->type == OBJ_SUBSCRIPTION && (o->flags & SYS_MANAGED) &&
+        !rt->collecting && o->owner->users) {
+        struct sys_node *n =
+            (struct sys_node *)((unsigned char *)o - offsetof(struct sys_node, subscription));
+        refund_subscription(&n->subscription);
+        sys_free(rt, n);
+        return;
+    }
+    retired(rt, o);
 }
 
 void sys_defer(struct sys_context *c, struct object *o)
@@ -152,9 +187,7 @@ static bool collect_one(struct sys_runtime *rt, struct sys_node *n)
     case OBJ_SUBSCRIPTION:
         if (!object_dead(&n->subscription.object))
             return false;
-        if (n->subscription.members || n->subscription.source.attached)
-            __builtin_trap();
-        memory_refund(&n->subscription.body);
+        refund_subscription(&n->subscription);
         return true;
     case OBJ_ENDPOINT:
         return collect_endpoint(rt, n->endpoint);

@@ -18,6 +18,8 @@ static void install(uint32_t index)
 {
     struct local *p = &locals[index];
     p->self = p;
+    p->armed_deadline = UINT64_MAX;
+    clock_enable();
     p->stack = kernel_stacks[index];
     p->cpu = &boot_runtime()->scheduler->cpus[index];
     uintptr_t base = (uintptr_t)p;
@@ -62,12 +64,17 @@ void join_processors(uint32_t mask)
     __atomic_store_n(&started, true, __ATOMIC_RELEASE);
 }
 
-/* カーネル内でIFを立てるのは初期のIRQ確認、idle、TLB応答待ちだけ。
+/* カーネル内でIFを立てるのは初期のIRQ確認、短い応答待ちを含むidle、TLB応答待ちだけ。
  * IRQ前半で中断元のロックを再取得せず、復帰後の通常処理が要求を再検査する。 */
 bool kernel_irq(uint64_t vector)
 {
+    /* 期限や装置の割込みを受けたら、応答待ちを打ち切って通常処理に戻す。 */
+    if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) /* 初期のPIT検査ではGSが未設定。 */
+        __atomic_store_n(&here()->polling, false, __ATOMIC_RELAXED);
     switch (vector) {
     case IRQ_PIT: case IRQ_CLOCK: case IPI_RESCHEDULE: case IPI_TLB: case IRQ_SPURIOUS:
+        if (vector == IRQ_CLOCK)
+            here()->armed_deadline = UINT64_MAX;
         if (vector == IPI_TLB)
             here()->events |= TLB_INTERRUPT;
         if (vector == IPI_RESCHEDULE)
@@ -100,7 +107,13 @@ void flush_kicks(void)
         uint64_t bits = p->kicks[i];
         p->kicks[i] = 0;
         while (bits) {
-            send_ipi(64 * i + __builtin_ctzll(bits), IPI_RESCHEDULE);
+            uint32_t id = 64 * i + __builtin_ctzll(bits);
+            /* 公開後の再検査を相手が引き受けた場合だけIPIを省く。期限切れで
+             * 相手が先に印を消した場合は、既にHLTに入っていても起こせる。 */
+            bool *polling = &locals[id].polling;
+            if (!__atomic_load_n(polling, __ATOMIC_RELAXED) ||
+                !__atomic_exchange_n(polling, false, __ATOMIC_RELEASE))
+                send_ipi(id, IPI_RESCHEDULE);
             bits &= bits - 1;
         }
     }

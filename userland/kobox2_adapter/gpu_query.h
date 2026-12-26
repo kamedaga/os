@@ -5,6 +5,7 @@
 #include "boot/drm_query.h"
 #include "gpu_query_message.h"
 #include "lifecycle.h"
+#include "gpu_view.h"
 
 /* Retain small private snapshots, not occasional large transfers, per owner. */
 #define PH_GPU_QUERY_AUX_REUSE_BYTES (64u * 1024u)
@@ -12,6 +13,7 @@
 /* Sandbox-only native adapter, not linked into the Apache controller. */
 struct ph_gpu_query {
     struct ph_pci *pci;
+    struct ph_gpu_views views;
     uint64_t generation, session_id, correlation;
     uint32_t profile_kind;
     void *mapping;

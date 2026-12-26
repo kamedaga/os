@@ -49,6 +49,7 @@ struct fd_table;
 enum { WATCH_INPUT, WATCH_OUTPUT, WATCH_CLOSURE, WATCH_LEVELS };
 struct watch_list {
     struct watch *first;
+    struct once_link *once;
     /* 読みと書きは別の端点が保護する。前回の選択位置と成立状態も分離する。 */
     struct watch *selected[WATCH_LEVELS];
     bool level[WATCH_LEVELS];

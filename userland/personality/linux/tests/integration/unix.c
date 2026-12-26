@@ -6,11 +6,13 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -35,6 +37,219 @@ static int send_fds(int socket, const int *fds, unsigned count)
                           .cmsg_len = CMSG_LEN(count * sizeof(int))};
     memcpy(CMSG_DATA(c), fds, count * sizeof(int));
     return sendmsg(socket, &m, MSG_NOSIGNAL);
+}
+
+#ifndef SO_PASSRIGHTS
+#define SO_PASSRIGHTS 83
+#endif
+#ifndef SO_PASSPIDFD
+#define SO_PASSPIDFD 76
+#endif
+#ifndef SCM_PIDFD
+#define SCM_PIDFD 4
+#endif
+
+static void socket_options(void)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair));
+    int alias = dup(pair[1]), event = eventfd(7, EFD_NONBLOCK);
+    CHECK(alias >= 0 && event >= 0);
+    int one = 1, zero = 0, requested = 4096, value = 0;
+    socklen_t size = sizeof value;
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one));
+    CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_REUSEADDR, &value, &size) && value == 1);
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_RCVBUF, &requested, sizeof requested));
+    CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_RCVBUF, &value, &size) && value == 8192);
+    CHECK(!getsockopt(alias, SOL_SOCKET, SO_PASSRIGHTS, &value, &size) && value == 1);
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSRIGHTS, &zero, sizeof zero));
+    CHECK(send_fds(pair[0], &event, 1) == -1 && errno == EPERM);
+    char buf[3];
+    CHECK(read(pair[1], buf, sizeof buf) == -1 && errno == EAGAIN);
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSRIGHTS, &one, sizeof one));
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSPIDFD, &one, sizeof one));
+    CHECK(send_fds(pair[0], &event, 1) == 3);
+    unsigned char control[128] __attribute__((aligned(8)));
+    struct iovec v = {buf, sizeof buf};
+    struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1, .msg_control = control,
+                         .msg_controllen = sizeof control};
+    CHECK(recvmsg(pair[1], &msg, 0) == 3 && !(msg.msg_flags & MSG_CTRUNC));
+    int pidfd = -1, received = -1, pid = -1;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+        CHECK(c->cmsg_level == SOL_SOCKET);
+        if (c->cmsg_type == SCM_PIDFD) memcpy(&pidfd, CMSG_DATA(c), sizeof pidfd);
+        if (c->cmsg_type == SCM_RIGHTS) memcpy(&received, CMSG_DATA(c), sizeof received);
+        if (c->cmsg_type == SCM_CREDENTIALS) pid = ((struct ucred *)CMSG_DATA(c))->pid;
+    }
+    CHECK(pid == getpid() && pidfd >= 0 && fcntl(pidfd, F_GETFD) == FD_CLOEXEC);
+    unsigned fields[18] = {8};
+    CHECK(!syscall(SYS_ioctl, pidfd, 0xc048ff0b, fields) && fields[4] == (unsigned)pid);
+    eventfd_t count;
+    CHECK(received >= 0 && !eventfd_read(received, &count) && count == 7);
+    CHECK(!close(pidfd) && !close(received) && !close(event));
+    CHECK(write(pair[0], "abc", 3) == 3);
+    msg.msg_controllen = CMSG_SPACE(sizeof(struct ucred));
+    CHECK(recvmsg(alias, &msg, 0) == 3 && (msg.msg_flags & MSG_CTRUNC));
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSPIDFD, &zero, sizeof zero));
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_PASSCRED, &zero, sizeof zero));
+    CHECK(!setsockopt(alias, SOL_SOCKET, SO_TIMESTAMP, &one, sizeof one));
+    CHECK(!getsockopt(pair[1], SOL_SOCKET, SO_TIMESTAMP, &value, &size) && value == 1);
+    struct timeval before, after, peek, stamp;
+    CHECK(!gettimeofday(&before, NULL) && write(pair[0], "now", 3) == 3);
+    CHECK(!gettimeofday(&after, NULL));
+    msg.msg_controllen = sizeof control;
+    CHECK(recvmsg(alias, &msg, MSG_PEEK) == 3);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_type == SCM_TIMESTAMP && c->cmsg_len == CMSG_LEN(sizeof peek));
+    memcpy(&peek, CMSG_DATA(c), sizeof peek);
+    usleep(2000);
+    CHECK(recvmsg(pair[1], &msg, 0) == 3 && CMSG_FIRSTHDR(&msg) == c);
+    memcpy(&stamp, CMSG_DATA(c), sizeof stamp);
+    CHECK(!timercmp(&stamp, &peek, !=) && !timercmp(&stamp, &before, <) &&
+          !timercmp(&stamp, &after, >));
+    CHECK(!close(alias) && !close(pair[0]) && !close(pair[1]));
+}
+
+static void isolated_netlink(void)
+{
+    struct nl_address { unsigned short family, pad; unsigned port, groups; };
+    struct nl_address address = {.family = AF_NETLINK};
+    struct header { unsigned length; unsigned short type, flags; unsigned seq, port; };
+    struct { struct header header; unsigned data; } query = {{20, 18, 0x301, 42, 0}, 0};
+    struct { struct header header; int status; struct header request; } reply;
+    int route = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK, 0);
+    int uevent = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK, 15);
+    CHECK(route >= 0 && uevent >= 0);
+    address.port = getpid();
+    CHECK(!bind(route, (void *)&address, sizeof address));
+    CHECK(!bind(uevent, (void *)&address, sizeof address));
+    int one = 1, value = 8192;
+    socklen_t size = sizeof value;
+    CHECK(!setsockopt(route, SOL_SOCKET, SO_SNDBUF, &value, size));
+    CHECK(!getsockopt(route, SOL_SOCKET, SO_SNDBUF, &value, &size) && value == 16384);
+    CHECK(!setsockopt(route, SOL_NETLINK, 1, &one, size));
+    CHECK(!getsockopt(route, SOL_NETLINK, 9, &value, &size) && value == 1);
+    CHECK(!setsockopt(route, SOL_NETLINK, 3, &one, size));
+    CHECK(!getsockopt(route, SOL_NETLINK, 3, &value, &size) && value == 1);
+    CHECK(send(route, &query, sizeof query, 0) == sizeof query);
+    unsigned char ancillary[CMSG_SPACE(sizeof value)] __attribute__((aligned(8)));
+    struct iovec iov = {&reply, sizeof reply};
+    struct msghdr msg = {.msg_name = &address, .msg_namelen = sizeof address,
+                         .msg_control = ancillary, .msg_controllen = sizeof ancillary,
+                         .msg_iov = &iov, .msg_iovlen = 1};
+    CHECK(recvmsg(route, &msg, 0) == 20);
+    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    CHECK(cmsg && cmsg->cmsg_level == SOL_NETLINK && cmsg->cmsg_type == 3);
+    CHECK(cmsg->cmsg_len == CMSG_LEN(sizeof value));
+    memcpy(&value, CMSG_DATA(cmsg), sizeof value);
+    CHECK(!value);
+    CHECK(address.family == AF_NETLINK && !address.port && !address.groups);
+    CHECK(reply.header.type == 3 && reply.header.seq == 42 && !reply.status);
+    CHECK(recv(uevent, &reply, sizeof reply, 0) == -1 && errno == EAGAIN);
+    query.header.type = 16;
+    query.header.flags = 1;
+    CHECK(send(route, &query, sizeof query, 0) == sizeof query);
+    CHECK(recv(route, &reply, sizeof reply, 0) == sizeof reply);
+    CHECK(reply.header.type == 2 && reply.status == -EOPNOTSUPP);
+    CHECK(send(route, &query, 4, 0) == -1 && errno == EINVAL);
+    CHECK(!close(route) && !close(uevent));
+}
+
+static void uevents(void)
+{
+    struct nl_address { unsigned short family, pad; unsigned port, groups; };
+    struct nl_address address = {.family = AF_NETLINK, .groups = 2};
+    int rx = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, 15);
+    int tx = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK, 15);
+    CHECK(rx >= 0 && tx >= 0);
+    CHECK(!bind(rx, (void *)&address, sizeof address));
+    socklen_t size = sizeof address;
+    CHECK(!getsockname(rx, (void *)&address, &size));
+    CHECK(size == sizeof address && address.family == AF_NETLINK && address.groups == 2);
+    CHECK(address.port == (unsigned)getpid());
+    CHECK(bind(tx, (void *)&address, size) == -1 && errno == EADDRINUSE);
+    address.port = address.groups = 0;
+    CHECK(!bind(tx, (void *)&address, size));
+    CHECK(!getsockname(tx, (void *)&address, &size));
+    CHECK(address.port && address.port != (unsigned)getpid());
+    unsigned port = address.port;
+    int value, one = 1;
+    socklen_t length = sizeof value;
+    CHECK(!getsockopt(rx, SOL_SOCKET, SO_DOMAIN, &value, &length) && value == AF_NETLINK);
+    CHECK(!getsockopt(rx, SOL_SOCKET, SO_TYPE, &value, &length) && value == SOCK_RAW);
+    CHECK(!getsockopt(rx, SOL_SOCKET, SO_PROTOCOL, &value, &length) && value == 15);
+    CHECK(!setsockopt(rx, SOL_SOCKET, SO_PASSCRED, &one, sizeof one));
+    struct instruction { unsigned short code; unsigned char jt, jf; unsigned k; } filter[] = {
+        {0x20, 0, 0, 0}, {0x54, 0, 0, 0xff000000}, {0x15, 0, 1, 0x61000000},
+        {6, 0, 0, 4}, {6, 0, 0, 0},
+    };
+    struct { unsigned short count; struct instruction *code; } program = {5, filter};
+    CHECK(!setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof program));
+    filter[2].jt = 20;
+    CHECK(setsockopt(rx, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof program) == -1 &&
+          errno == EINVAL);
+    address.port = 0;
+    address.groups = 1;
+    CHECK(sendto(tx, "abcde", 5, 0, (void *)&address, size) == -1 && errno == EPERM);
+    address.groups = 2;
+    if (getuid()) {
+        CHECK(sendto(tx, "abcde", 5, 0, (void *)&address, size) == -1 && errno == EPERM);
+    } else {
+        char data[8];
+        CHECK(sendto(tx, "wrong", 5, 0, (void *)&address, size) == 5);
+        CHECK(read(rx, data, sizeof data) == -1 && errno == EAGAIN);
+        CHECK(sendto(tx, "abcde", 5, 0, (void *)&address, size) == 5);
+        struct pollfd pfd = {.fd = rx, .events = POLLIN};
+        CHECK(poll(&pfd, 1, 500) == 1 && pfd.revents == POLLIN);
+        unsigned char control[64] __attribute__((aligned(8)));
+        struct iovec v = {data, sizeof data};
+        struct msghdr msg = {.msg_name = &address, .msg_namelen = size, .msg_iov = &v,
+                             .msg_iovlen = 1, .msg_control = control, .msg_controllen = sizeof control};
+        CHECK(recvmsg(rx, &msg, 0) == 4 && !memcmp(data, "abcd", 4));
+        CHECK(address.family == AF_NETLINK && address.port == port && address.groups == 2);
+        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+        CHECK(c && c->cmsg_type == SCM_CREDENTIALS &&
+              ((struct ucred *)CMSG_DATA(c))->pid == getpid());
+    }
+    CHECK(!setsockopt(rx, SOL_SOCKET, SO_DETACH_FILTER, &one, sizeof one));
+    CHECK(!close(tx) && !close(rx));
+}
+
+static void pass_monitor(void)
+{
+    int pair[2];
+    CHECK(!socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+    int child = fork();
+    CHECK(child >= 0);
+    if (!child) {
+        int monitor = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        CHECK(monitor >= 0 && inotify_add_watch(monitor, "/scratch", IN_CREATE) >= 0);
+        CHECK(send_fds(pair[0], &monitor, 1) == 3);
+        CHECK(!close(monitor));
+        _exit(0);
+    }
+    joined(child);
+    char data[3];
+    struct iovec iov = {data, sizeof data};
+    unsigned char control[CMSG_SPACE(sizeof(int))] __attribute__((aligned(8)));
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = control,
+                         .msg_controllen = sizeof control};
+    CHECK(recvmsg(pair[1], &msg, MSG_CMSG_CLOEXEC) == 3);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    CHECK(c && c->cmsg_type == SCM_RIGHTS && c->cmsg_len == CMSG_LEN(sizeof(int)));
+    int fd;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    CHECK(fcntl(fd, F_GETFD) == FD_CLOEXEC && (fcntl(fd, F_GETFL) & O_NONBLOCK));
+    char path[64];
+    snprintf(path, sizeof path, "/scratch/watch-%u", getuid());
+    int file = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(file >= 0 && !close(file));
+    char buffer[128] __attribute__((aligned(8)));
+    CHECK(read(fd, buffer, sizeof buffer) >= (ssize_t)sizeof(struct inotify_event));
+    struct inotify_event *event = (void *)buffer;
+    CHECK(event->mask == IN_CREATE && !strcmp(event->name, path + strlen("/scratch/")));
+    CHECK(!unlink(path) && !close(fd) && !close(pair[0]) && !close(pair[1]));
 }
 
 static void rights(void)
@@ -256,6 +471,10 @@ static void hold_name(void)
 int main(int argc, char **argv)
 {
     if (argc == 2 && !strcmp(argv[1], "hold")) { hold_name(); return 0; }
+    pass_monitor();
+    isolated_netlink();
+    uevents();
+    socket_options();
     sender_exit();
     credentials();
     cycle();

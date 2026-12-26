@@ -71,7 +71,7 @@ Supervisor は各プロセスの専用端点へ、子の状態変化、シグナ
 
 Supervisor のインスタンスごとに PID 1、SID 1、PGID 1 から始まる。fork は親の SID と PGID を継承する。setpgid の対象は自分または exec 前の直接の子に限り、別の SID のグループには参加できない。setsid に成功すると呼出元の PID が新しい SID と PGID になる。
 
-[termd](termd.md) に登録する通知端は Supervisor ごとに異なる。Linux の tcgetpgrp と tcsetpgrp は、LPR が制御端末のある Supervisor に問い合わせる。たとえば A と B で同じ PGID 2 を前景にしても、A からの SIGTSTP が B の Task に届く経路はない。シェルのジョブ番号とプロセスグループの対応はシェルが保持する。
+[termd](termd.md) に登録する通知端は PTY ごとに異なる。Supervisor は各 PTY に制御セッションの SID と前景の PGID を記録する。たとえば一つの SSH サーバーに二人がログインすると、それぞれのシェルが別の PTY を制御する。片方で Ctrl+C を入力すると、その PTY の前景グループに SIGINT が届く。シェルのジョブ番号とプロセスグループの対応はシェルが保持する。
 
 既定動作の停止と再開には Task の STOP と RESUME を使う。親は wait4 の WUNTRACED、WCONTINUED で状態を取得できる。SIGINT などによる終了はシグナル番号を wait 状態に残す。バックグラウンドからの端末読み取りは SIGTTIN、前景の変更、端末属性の設定、TOSTOP が有効な場合の書き込みは SIGTTOU の対象になる。Linux のプロセスグループを切り替えても、カーネルの Job と Factory は変わらない。
 
@@ -120,10 +120,11 @@ Supervisor のインスタンスごとに PID 1、SID 1、PGID 1 から始まる
 
 - [FileD の複製](../userland/filed/src/client.c) は操作端と共有窓を受信者用に確保し、ファイル位置を共有する。受信側はこの端点を使い、転送元のハンドル番号を自分のディレクトリ操作には使わない。
 - pipe、eventfd、timerfd、memfd はカーネル FD と記述の状態ページを渡す。signalfd、UNIX ソケット、null・zero・full・random・urandom も転送できる。受信側の FD_CLOEXEC は MSG_CMSG_CLOEXEC で指定する。
+- 動的に開いた PTY の master と slave は記述の状態ページと寿命用の端点を渡す。転送中に送信者が閉じても、受信キューの参照が残る。
 - MSG_PEEK はキューに参照を残す。通常受信で制御領域に収まらない分は解放し、MSG_CTRUNC を返す。制御情報を取らない read でも未使用の FD は解放する。
 - プロセスの参照と転送中の参照を起点に、受理待ちの端とキュー内のソケットをたどる。キュー同士の循環だけで残ったソケットは未読 FD ごと回収する。
 
-パス名の登録先はセッション内の名前表で、FileD のディレクトリ一覧やほかのセッションには現れない。転送したディレクトリを基準にした相対パス操作、端末・FIFO・epoll・procfs の FD 転送は未対応。
+パス名の登録先はセッション内の名前表で、FileD のディレクトリ一覧やほかのセッションには現れない。転送したディレクトリを基準にした相対パス操作、FIFO・epoll・procfs の FD 転送は未対応。
 
 <a id="scm-receive"></a>
 #### SCM_RIGHTS の受信者と検査の時点
@@ -141,8 +142,8 @@ Supervisor のインスタンスごとに PID 1、SID 1、PGID 1 から始まる
 
 | 機能 | 新 ABI で使うコードと理由 |
 |---|---|
-| 命令判定 | [既存の Zydis スキャナ](../userland/personality/linux/decoder/patch_scan.c) を共用する。従来の zpoline はアドレス 0 にページを置くため、先頭ページが予約されている新 ABI では [例外入口](../userland/personality/linux/src/traps.c) を使う |
-| システムコール | [旧 dispatch](../userland/personality/linux/runtime/lpr_dispatch.c) は旧 IPC、専用 Thread ページ、サービスごとのプロトコルに依存する。新しい [dispatch](../userland/personality/linux/src/entry.c) では時計、乱数、futex、VM の共通操作を native libc に渡す |
+| 命令判定 | [既存の Zydis スキャナ](../userland/personality/linux/decoder/patch_scan.c) を共用する。カーネルは[0 番地の固定写像](kernel/memory.md)を許可する。LPR は [zpoline の入口](../userland/personality/linux/src/zpoline.c) をこのページに置く |
+| システムコール | [旧 dispatch](../userland/personality/linux/runtime/lpr_dispatch.c) は旧 IPC、専用 Thread ページ、サービスごとのプロトコルに依存する。新しい [dispatch](../userland/personality/linux/src/entry.c) では時計、乱数、VM の共通操作を native libc に渡し、割り込み可能な futex 待機は LPR で処理する |
 | ファイル | [Linux の FD 表](../userland/personality/linux/src/files.c) が番号を変換し、[native libc のキュー](../musl/pachaos/syscall/file_queue.c) に接続する。旧サービス群をリンクせずに FileD を使用できる |
 | メモリ | [Linux 側の写像一覧](../userland/personality/linux/src/memory.c) は部分解除と exec の後始末に使う。カーネルには通常の匿名写像、ファイル写像、保護変更として渡す |
 
@@ -156,9 +157,17 @@ Supervisor のインスタンスごとに PID 1、SID 1、PGID 1 から始まる
 
 ### スレッドと待機
 
-[clone と clone3](../userland/personality/linux/src/threads.c) のスレッド生成では、Supervisor がセッション内の PID と共通の番号空間から TID を発行する。各 Thread は native pthread として起動し、ゲストの FS、例外スタック、復帰先、シグナルマスク、代替スタックを個別に持つ。Linux の FD 表と写像一覧は同一 Task の全 Thread が共有する。
+[clone と clone3](../userland/personality/linux/src/threads.c) のスレッド生成では、Supervisor がセッション内の PID と共通の番号空間から TID を発行する。各 Thread は native pthread として起動し、ゲストの FS、GS から参照する呼出用スタック、例外スタック、復帰先、シグナルマスク、代替スタックを個別に持つ。Linux の FD 表と写像一覧は同一 Task の全 Thread が共有する。
 
-LPR はシステムコール処理中に共有状態のロックを取る。futex、Subscription、通知の待機中にはロックを解放する。待機中のパイプや epoll は最後の FD が閉じても進行中の操作が参照を保持する。終了時には robust list を処理し、`clear_child_tid` をクリアして待機者を起こす。
+[zpoline の入口](../userland/personality/linux/src/gate.S) は GS をスレッド固有の保存領域に予約する。FSGSBASE 対応時は、入口で GS 基底が 0 または保存領域の自己参照と不一致ならレジスタを書き込む前に例外スタックへ移り、終了値 126 で停止する。ゲスト独自の GS 利用は未対応。自己参照の検査は誤用の検出用で、同じアドレス空間からの偽装は防げない。
+
+[TLS の切替](../userland/personality/linux/src/zpoline.c) は対応 CPU で入口ごとに実際の FS を読み取る。ゲストが直接 WRFSBASE を使ってもその値が ARCH_GET_FS と復帰に反映される。通常の処理では native FS と guest FS を WRFSBASE で切り替え、非対応 CPU では従来の `thread.tls` を使う。対応の判定は [カーネルの CPU 初期化](kernel/thread.md) と組み合わせて使う。
+
+LPR は各 Thread の開始時に `thread.signal_defer` で IPC と wait を指定してから配送先を登録する。Supervisor が状態変更を確定した後でも返信だけが信号で失われるのを防ぐ。通常の syscall の前後ではネイティブのシグナルマスクを変更しない。ゲスト実行中の信号は直接処理し、LPR の呼出用スタック上では同じ番号の最初の送信者を記録し、ゲスト復帰時に配送する。Linux のシグナルマスクと割り込み判定は引き続き Supervisor と連携する。
+
+通知端点を監視できない [futex](../userland/personality/linux/src/threads.c) は直接割り込める。待機の直前に保留ビットを検査し、検査から SYSCALL 命令までに配送されたら検査からやり直す。カーネルから戻った後の配送では完了結果を保持する。UID・GID の実値と実効値の取得は Thread が参照を持つ読み取り専用の資格情報を使い、プロセス全体のロックを取得しない。
+
+LPR は共有状態を操作するシステムコールでロックを取る。futex、Subscription、通知の待機中にはロックを解放する。待機中のパイプや epoll は最後の FD が閉じても進行中の操作が参照を保持する。終了時には robust list を処理し、`clear_child_tid` をクリアして待機者を起こす。
 
 [スレッド](../userland/personality/linux/src/threads.c)は musl pthread の共有設定で生成する。fork 後の子には呼出スレッドだけが残る。資格情報とシグナルマスクは呼出元から引き継ぐ。FD 表は通常共有し、`unshare(CLONE_FILES)` と `close_range(CLOSE_RANGE_UNSHARE)` は呼出元の表を分離する。別の表にある FD への close は各表が参照するファイル記述の寿命に従う。
 
@@ -180,7 +189,7 @@ LPR はシステムコール処理中に共有状態のロックを取る。fute
 
 [資源制限](../userland/personality/linux/src/resources.c) はプロセス単位で保持する。RLIMIT_NOFILE は Linux FD の新規割り当て、RLIMIT_MEMLOCK はロックするページの合計に適用する。ほかの上限は値の保持のみ。Factory の予算は別に適用される。getrusage は実行時間を返し、子については回収した時点で累積する。
 
-スケジューラの照会では SCHED_OTHER と優先度 0 を返す。リアルタイム方針への変更、名前空間作成、時刻変更、mount、reboot は許可しない。membarrier の QUERY は 0。seccomp フィルタは未実装。
+スケジューラの照会では SCHED_OTHER と優先度 0 を返す。リアルタイム方針への変更、名前空間作成、時刻変更、mount、reboot は許可しない。membarrier の QUERY は 0。[seccomp フィルターと隔離の制約](../userland/personality/linux/SECCOMP.md)を参照。
 
 ### /proc・/dev・/sys
 
@@ -447,6 +456,8 @@ SELinux が有効なときは `process:getcap`、`process:setcap` を照会と�
 `/sys/fs/selinux` は FileD が公開した [kobox2 の selinuxfs](kobox2-design.md#selinuxfs) を参照する。LPR はマウントが見えるときに `/proc/self/mounts` に記載し、`statfs` には実際のファイルシステムの情報を返す。照会には Linux のファイル記述を使う。たとえば `context` にコンテキストを書き、同じ FD から検証結果を読み取る。
 
 Supervisor は起動時に [FileD の照会専用端](filed.md#policy-query)を開き、PID 1 の初期コンテキストを検証する。プロセス、ソケット、[制御端末](termd.md#login-label)、[Capsule の管理要求](sessiond.md#capsule-control)を判定する際は、要求を受けた端点に対応するスレッドの資格情報を使う。Capsule 内で `/sys` が見えない場合や、同梱したプログラムを `--filed=none` で実行する場合も同じ照会端を使う。
+
+[Capsule の管理要求](sessiond.md#capsule-control)では、Supervisor が送信端を保持し、呼出スレッドの現在のドメインで `fd:use` を検査する。許可された要求に読み取り専用の資格情報を添える。sessiond はその実効 UID で管理対象を選ぶ。同じ Supervisor に複数の利用者が接続しても、一人の認証や UID 変更は他の利用者の判定に影響しない。
 
 [判定処理](../userland/lpr_supervisor/src/policy.c)は `class` から権限番号を、`access` から許可ビットを得る。照会中に `status` の更新番号が変われば `EAGAIN` を返す。直近の許可は Supervisor ごとに保管し、毎回 `status` を読んでポリシーの世代と強制モードを確認する。主体、対象、クラス、権限のいずれかが変わった場合は別の判定になる。照会に失敗したときは過去の許可を使わない。
 

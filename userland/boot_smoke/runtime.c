@@ -27,6 +27,10 @@ static _Noreturn void handler(struct pacha_signal_frame *f)
     f->context.rflags |= 0x3000;
     REQUIRE(configure(back) == PACHA_FAULT);
     f->context.rflags &= ~UINT64_C(0x3000);
+    uint64_t gs = f->context.gs;
+    f->context.gs = UINT64_C(1) << 47;
+    REQUIRE(configure(back) == PACHA_FAULT);
+    f->context.gs = gs;
     configure(back);
     finish(__LINE__);
 }
@@ -50,18 +54,31 @@ static _Noreturn void waiting(void)
     finish(0);
 }
 
-static _Noreturn void caller(int endpoint)
+static _Noreturn void call_with_signal(int endpoint, int defer)
 {
+    if (defer) {
+        struct pacha_value policy = {PACHA_DEFER_IPC};
+        REQUIRE(invoke(PACHA_SYS_THREAD, PACHA_THREAD_SIGNAL_DEFER, NONE, INPUT(policy), EMPTY) == 0);
+        policy.value = UINT64_MAX;
+        REQUIRE(invoke(PACHA_SYS_THREAD, PACHA_THREAD_SIGNAL_DEFER, NONE, INPUT(policy), EMPTY) == PACHA_INVALID);
+    }
     struct pacha_signal_state enable = {0, (uintptr_t)handler, 0x7f4000};
     REQUIRE(configure(enable) == 0);
     struct pacha_call call = {.receive = {64, 0, PACHA_FOREVER}};
     struct pacha_delivery reply;
-    REQUIRE(invoke(PACHA_SYS_IPC, PACHA_IPC_CALL, endpoint, INPUT(call), OUTPUT(reply)) == PACHA_CANCELLED);
+    int rc = invoke(PACHA_SYS_IPC, PACHA_IPC_CALL, endpoint, INPUT(call), OUTPUT(reply));
+    if (defer)
+        REQUIRE(!rc && reply.message.size == 1 && reply.message.data[0] == 42);
+    else
+        REQUIRE(rc == PACHA_CANCELLED);
     REQUIRE(*received == 82);
     finish(0);
 }
 
-static void stopped_signal(void)
+static _Noreturn void caller(int endpoint) { call_with_signal(endpoint, 0); }
+static _Noreturn void deferred_caller(int endpoint) { call_with_signal(endpoint, 1); }
+
+static void stopped_signal(int defer)
 {
     struct pacha_pair_create create = {{{NONE, 0, PACHA_R_CALL}, 1}, PACHA_R_RECV};
     _Alignas(8) struct pacha_pair pair;
@@ -69,7 +86,8 @@ static void stopped_signal(void)
     struct pacha_create clone = {NONE, 0, PACHA_R_SPAWN | PACHA_R_CONTROL | PACHA_R_SIGNAL};
     int child = invoke(PACHA_SYS_TASK, PACHA_TASK_CLONE, SELF, INPUT(clone), EMPTY);
     REQUIRE(child >= 0);
-    int th = spawn_on(child, (uintptr_t)caller, 0x7f8000, pair.first, cpu_count() > 1 ? 2 : 1);
+    uintptr_t entry = (uintptr_t)(defer ? deferred_caller : caller);
+    int th = spawn_on(child, entry, 0x7f8000, pair.first, cpu_count() > 1 ? 2 : 1);
     /* 返信権を受け取った時点で子の無期限待機は登録済み。時間差に依存させない。 */
     struct pacha_receive receive = {64, 0, PACHA_FOREVER};
     struct pacha_delivery d;
@@ -80,10 +98,42 @@ static void stopped_signal(void)
     REQUIRE(invoke(PACHA_SYS_TASK, PACHA_TASK_SIGNAL, child, INPUT(sig), EMPTY) == 0);
     action.action = PACHA_RESUME;
     REQUIRE(invoke(PACHA_SYS_TASK, PACHA_TASK_CONTROL, child, INPUT(action), EMPTY) == 0);
+    if (defer) {
+        d.message.size = 1;
+        d.message.data[0] = 42;
+        REQUIRE(invoke(PACHA_SYS_IPC, PACHA_IPC_REPLY, d.reply, INPUT(d.message), EMPTY) == 0);
+    } else {
+        REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, d.reply, EMPTY, EMPTY) == 0);
+    }
     join(th, 0);
-    int fds[] = {child, d.reply, pair.first, pair.second};
+    int fds[] = {child, pair.first, pair.second};
     for (unsigned i = 0; i < sizeof fds / sizeof fds[0]; ++i)
         REQUIRE(invoke(PACHA_SYS_FD, PACHA_FD_CLOSE, fds[i], EMPTY, EMPTY) == 0);
+}
+
+static unsigned leaf7_ebx(void)
+{
+    unsigned a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
+    if (a < 7) return 0;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
+    return b;
+}
+
+static void test_signal_bases(void)
+{
+    if (!(leaf7_ebx() & 1)) return;
+
+    /* 上位の基底は参照せず、例外配送と復帰をまたいで値だけを照合する。 */
+    uint64_t fs, gs, saved_fs, saved_gs;
+    const uint64_t high = UINT64_C(0xffff800000000000);
+    __asm__ volatile("rdfsbase %0; rdgsbase %1" : "=r"(saved_fs), "=r"(saved_gs));
+    __asm__ volatile("wrfsbase %0; wrgsbase %1" : : "r"(high), "r"(UINT64_MAX) : "memory");
+    *received = 0;
+    __asm__ volatile("ud2" ::: "memory");
+    __asm__ volatile("rdfsbase %0; rdgsbase %1" : "=r"(fs), "=r"(gs));
+    __asm__ volatile("wrfsbase %0; wrgsbase %1" : : "r"(saved_fs), "r"(saved_gs) : "memory");
+    REQUIRE(*received == 99 && fs == high && gs == UINT64_MAX);
 }
 
 static void signals(void)
@@ -105,6 +155,7 @@ static void signals(void)
     REQUIRE(configure(enable) == 0 && *received == 42);
     __asm__ volatile("ud2" ::: "memory");
     REQUIRE(*received == 99);
+    test_signal_bases();
     REQUIRE(configure((struct pacha_signal_state){0}) == 0);
     *received = 0;
     int th = spawn_on(SELF, (uintptr_t)waiting, 0x7f8000, 0, cpu_count() > 1 ? 2 : 1);
@@ -146,12 +197,7 @@ static void services(void)
     int n = invoke(PACHA_SYS_SYSTEM, PACHA_SYSTEM_RANDOM, NONE, INPUT(bytes), random + 1, bytes.value);
     unsigned a, b, c, d;
     __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1));
-    unsigned supported = c & (1u << 30);
-    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0));
-    if (a >= 7) {
-        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(7), "c"(0));
-        supported |= b & (1u << 18);
-    }
+    unsigned supported = (c & (1u << 30)) | (leaf7_ebx() & (1u << 18));
     REQUIRE(random[0] == 1 && random[4100] == 2);
     REQUIRE(supported ? n == (int)bytes.value : n == PACHA_AGAIN);
     unsigned changed = 0;
@@ -216,7 +262,8 @@ static void keyboard(void)
 void test_runtime(void)
 {
     signals();
-    stopped_signal();
+    stopped_signal(0);
+    stopped_signal(1);
     services();
     keyboard();
 #ifdef POWER_TEST

@@ -1,0 +1,24 @@
+true		/bin/true
+python	499999500000	/usr/bin/python3	-c	print(sum(range(1000000)))
+py_start		/usr/bin/python3	-c	pass
+py_nosite		/usr/bin/python3	-S	-c	pass
+numpy	16777216.0	/usr/bin/python3	-c	import numpy as n; a=n.ones((256,256)); print((a@a).sum())
+np_import		/usr/bin/python3	-c	import numpy
+threads	690880	/usr/bin/python3	-c	import concurrent.futures as f; print(sum(f.ThreadPoolExecutor(4).map(lambda i:i*i,range(128))))
+pool	[3, 4]	/usr/bin/python3	-c	import multiprocessing as m; p=m.Pool(2); print(p.map(abs,[-3,-4])); p.close(); p.join()
+node	4999950000	/usr/bin/node	-e	console.log(Array.from({length:100000},(_,i)=>i).reduce((a,b)=>a+b))
+node_start		/usr/bin/node	-e	0
+ruby	48895	/usr/bin/ruby	-rjson	-e	puts JSON.generate((1..10000).to_a).size
+ruby_start		/usr/bin/ruby	-e	0
+perl	48895	/usr/bin/perl	-MJSON::PP	-e	print length(encode_json([1..10000])),qq(\n)
+perl_start		/usr/bin/perl	-e	0
+sqlite	50005000	/usr/bin/sqlite3	:memory:	create table t(x); with recursive n(i) as (values(1) union all select i+1 from n where i<10000) insert into t select i from n; select sum(x) from t;
+git	hello	/bin/sh	-c	git init -q repo && echo hello >>repo/a && git -C repo add a && git -C repo -c user.name=a -c user.email=a commit -qm hello && git -C repo log -1 --format=%s
+gcc		/usr/bin/gcc	/locks.c	-o	locks
+locks	record locks passed	./locks
+rg	python	/usr/bin/rg	--color	never	-m	1	python	/usr/lib/python3.12/os.py
+zstd		/usr/bin/zstd	-q	-f	/bin/sh	-o	test.zst
+xz		/bin/sh	-c	xz -c /bin/sh >test.xz
+ffmpeg		/usr/bin/ffmpeg	-loglevel	error	-f	lavfi	-i	testsrc2=size=320x240:rate=25	-frames:v	50	-c:v	libx264	-threads	2	-y	video.mp4
+ffprobe	nb_frames=50	/usr/bin/ffprobe	-v	error	-show_entries	stream=nb_frames	video.mp4
+ff_start	ffmpeg version	/usr/bin/ffmpeg	-version

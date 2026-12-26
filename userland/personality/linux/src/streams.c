@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -115,7 +116,7 @@ long stream_create(registers *r)
         if (flags & ~(O_NONBLOCK | O_CLOEXEC)) {
             return -EINVAL;
         }
-        if (a != CLOCK_REALTIME && a != CLOCK_MONOTONIC) {
+        if (a != CLOCK_REALTIME && a != CLOCK_MONOTONIC && a != CLOCK_BOOTTIME) {
             return -EINVAL;
         }
         req.create.rights |= PACHA_R_CONFIG | PACHA_R_INSPECT;
@@ -150,6 +151,15 @@ int to_ns(struct timespec ts, uint64_t *out)
     return 0;
 }
 
+/* Linux の timerfd は正の期限を符号付きナノ秒の上限で飽和させる。
+ * 時刻変更だけを待つ利用者は time_t の最大値を渡すことがある。 */
+static int timer_ns(struct timespec ts, uint64_t *out)
+{
+    if (ts.tv_sec < 0 || (unsigned long)ts.tv_nsec >= 1000000000) return -EINVAL;
+    if (to_ns(ts, out) || *out > INT64_MAX) *out = INT64_MAX;
+    return 0;
+}
+
 static int timer_call(struct description *s, registers *r)
 {
     if (s->kind != TIMER) {
@@ -167,15 +177,14 @@ static int timer_call(struct description *s, registers *r)
             return -EFAULT;
         }
         struct pacha_timer next;
-        if (r->rsi & ~TFD_TIMER_ABSTIME || to_ns(value->it_interval, &next.period) ||
-            to_ns(value->it_value, &next.first)) {
+        /* REALTIME の epoch は起動時に確定し clock_settime は EPERM。
+         * 現在は CANCEL_ON_SET が発火する不連続な時刻変更はない。 */
+        if (r->rsi & ~(TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET) ||
+            timer_ns(value->it_interval, &next.period) || timer_ns(value->it_value, &next.first)) {
             return -EINVAL;
         }
-        if (next.first && !r->rsi) {
-            if (next.first > UINT64_MAX - now.ns) {
-                return -EINVAL;
-            }
-            next.first += now.ns;
+        if (next.first && !(r->rsi & TFD_TIMER_ABSTIME)) {
+            next.first = now.ns > INT64_MAX - next.first ? INT64_MAX : now.ns + next.first;
         }
         if (pacha_sys_time_arm(s->handle, next, &old)) {
             return -EINVAL;
@@ -339,16 +348,72 @@ static long vector_io(struct description *s, int writing, struct iovec *v, size_
     return n;
 }
 
+/* Linux x86_64 PIDFD_GET_INFO。呼出側が確保した領域の範囲内で、
+ * Supervisor が同時に観測できた項目だけを mask に含める。 */
+static long pidfd_info(int pid, unsigned command, void *out)
+{
+    struct info {
+        uint64_t mask, cgroupid;
+        uint32_t pid, tgid, ppid, ruid, rgid, euid, egid, suid, sgid, fsuid, fsgid;
+        int32_t exit_code;
+    };
+    _Static_assert(sizeof(struct info) == 64, "pidfd_info layout");
+    if ((command & 0xc000ffff) != 0xc000ff0b) return -ENOTTY;
+    unsigned size = (command >> 16) & 0x3fff;
+    if (size < sizeof(struct info)) return -EINVAL;
+    if (size > 4096) return -E2BIG;
+    if (!guest_accessible(out, size, PACHA_VM_WRITE) ||
+        !guest_accessible(out, sizeof(uint64_t), PACHA_VM_READ)) return -EFAULT;
+    uint64_t requested;
+    memcpy(&requested, out, sizeof requested);
+    struct lprs_request request = {LPRS_PIDFD_INFO, pid, 0};
+    struct pacha_message msg;
+    ipc_message(&msg, &request, sizeof request);
+    struct lprs_pidfd_info p = {.pid = -EIO};
+    struct ipc_inbox box = IPC_INBOX_INIT;
+    struct pacha_receive limit = {sizeof p, 0, PACHA_FOREVER};
+    if (!ipc_call(job_port(), &msg, limit, &box) && box.delivery.message.size == sizeof p)
+        memcpy(&p, box.delivery.message.data, sizeof p);
+    ipc_release(&box);
+    if (p.pid < 0) return p.pid;
+    enum { PID = 1, CREDS = 2, CGROUP_ID = 4, EXIT_STATUS = 8 };
+    struct info result = {
+        .mask = PID | CREDS | CGROUP_ID, .cgroupid = p.cgroup_inode,
+        .pid = p.pid, .tgid = p.pid, .ppid = p.parent,
+        .ruid = p.user.real, .rgid = p.group.real, .euid = p.user.effective,
+        .egid = p.group.effective, .suid = p.user.saved, .sgid = p.group.saved,
+        .fsuid = p.user.fs, .fsgid = p.group.fs,
+    };
+    if ((requested & EXIT_STATUS) && p.exited) {
+        result.mask |= EXIT_STATUS;
+        result.exit_code = p.status;
+    }
+    memset(out, 0, size);
+    memcpy(out, &result, sizeof result);
+    return 0;
+}
+
 long stream_call(struct description *s, registers *r)
 {
     if (s->kind == NOTIFY && r->rax != SYS_fcntl && r->rax != SYS_fstat) {
         return monitor_io(s, r);
     }
+    if (s->kind == PIDFD && r->rax == SYS_ioctl)
+        return pidfd_info(s->token, r->rsi, (void *)r->rdx);
     if (s->kind == PIDFD && r->rax != SYS_fcntl && r->rax != SYS_fstat) {
         return -EINVAL;
     }
     void *buf = (void *)r->rsi;
     switch (r->rax) {
+    case SYS_ioctl: {
+        if (r->rsi != FIONBIO ||
+            (s->kind != PIPE_IN && s->kind != PIPE_OUT && s->kind != FIFO)) return -ENOTTY;
+        int enabled;
+        if (!guest_accessible((void *)r->rdx, sizeof enabled, PACHA_VM_READ)) return -EFAULT;
+        memcpy(&enabled, (void *)r->rdx, sizeof enabled);
+        s->state->flags = (s->state->flags & ~O_NONBLOCK) | (enabled ? O_NONBLOCK : 0);
+        return 0;
+    }
     case SYS_fcntl:
         if (r->rsi == F_GETFL) {
             return s->state->flags;

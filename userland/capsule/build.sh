@@ -17,4 +17,4 @@ fi
 musl-gcc -fPIE -pie -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections \
     -I"$LIBYAML_SOURCE/include" -DYAML_VERSION_MAJOR=0 -DYAML_VERSION_MINOR=2 \
     -DYAML_VERSION_PATCH=5 '-DYAML_VERSION_STRING="0.2.5"' \
-    "$here/main.c" "$here/image.c" "$here/config.c" "$LIBYAML_SOURCE"/src/{api,reader,scanner,parser,loader}.c -o "$1"
+    "$here/main.c" "$here/network.c" "$here/topology.c" "$here/uplink.c" "$here/image.c" "$here/config.c" "$LIBYAML_SOURCE"/src/{api,reader,scanner,parser,loader}.c -o "$1"

@@ -107,3 +107,20 @@
 (allow clients self (unix_stream_socket (create connectto read write)))
 (allow clients self (unix_dgram_socket (create sendto read write)))
 (allow clients self (fifo_file (read write)))
+
+; ネットワーク用コアも同じポリシーを読む。ログインと認証用ドメインに
+; 外部通信は許可せず、通常の実行ドメインにソケットの使用を認める。
+(typeattribute network_subjects)
+(typeattributeset network_subjects (kernel_t workload_t service_t))
+; TUN/TAP は提供端を持つ主体だけが netd に要求できる。
+(allow network_subjects self (tun_socket (create)))
+(allow network_subjects self (tcp_socket (create read write bind connect listen accept getopt setopt shutdown getattr ioctl)))
+(allow network_subjects self (udp_socket (create read write bind connect getopt setopt shutdown getattr ioctl)))
+(allow network_subjects self (rawip_socket (create read write bind connect getopt setopt shutdown getattr ioctl)))
+(allow network_subjects self (packet_socket (create read write bind getopt setopt getattr ioctl)))
+(allow network_subjects self (netlink_route_socket (create read write bind connect getopt setopt getattr nlmsg_read nlmsg_write)))
+(allow workload_t self (netlink_kobject_uevent_socket (create read write bind connect getopt setopt getattr)))
+(allow network_subjects self (netlink_generic_socket (create read write bind connect getopt setopt getattr)))
+(allow network_subjects all_types (tcp_socket (name_bind name_connect node_bind)))
+(allow network_subjects all_types (udp_socket (name_bind node_bind)))
+(allow network_subjects all_types (rawip_socket (name_bind node_bind)))

@@ -105,6 +105,7 @@ static void enqueue(struct endpoint *e, struct ipc_node *n)
     e->tail = n;
     /* 最初の受信者の容量が不足しても別の受信者が先頭を引き取れる。 */
     source_notify(&e->receivers, UINT64_MAX, OK, true);
+    source_notify(&e->pollers, PACHA_READABLE, 1, true);
 }
 
 static void remove_node(struct endpoint *e, struct ipc_node *n)
@@ -340,6 +341,8 @@ int ipc_notify(struct endpoint *from, uint64_t bits)
     if (!e->closed) {
         e->pending |= bits;
         source_notify(&e->notifications, bits, OK, true);
+        if (bits)
+            source_notify(&e->pollers, PACHA_READABLE, 1, true);
     }
     int error = e->closed ? CLOSED : OK;
     source_unlock(&g);
@@ -387,6 +390,7 @@ static void close_side(struct endpoint *e)
     e->closed = true;
     source_notify(&e->receivers, UINT64_MAX, CLOSED, true);
     source_notify(&e->notifications, UINT64_MAX, CLOSED, true);
+    source_notify(&e->pollers, PACHA_PEER_CLOSED, 1, true);
     for (struct ipc_node *n = e->head, *next; n; n = next) {
         next = n->next;
         if (n->caller)

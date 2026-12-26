@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "descriptors.h"
+#include <filed/scan.h>
 #include <fcntl.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -45,7 +46,7 @@ long memfd_new(const char *name, unsigned flags)
     return fd;
 }
 
-static long map(int fd, long addr, size_t length, int prot, int flags, long offset, int ceiling)
+long memory_map_fd(int fd, long addr, size_t length, int prot, int flags, long offset, int ceiling)
 {
     int placement = flags & MAP_FIXED_NOREPLACE ? PACHA_FIXED
                     : flags & MAP_FIXED         ? PACHA_REPLACE
@@ -79,6 +80,8 @@ static long map(int fd, long addr, size_t length, int prot, int flags, long offs
     return rc ? -ENOMEM : (long)result.value;
 }
 
+static long private_code(struct description *, long, size_t, long, long);
+
 long memfd_map(struct description *s, long addr, size_t length, long prot, long flags,
                long offset)
 {
@@ -88,17 +91,19 @@ long memfd_map(struct description *s, long addr, size_t length, long prot, long 
     if ((flags & MAP_TYPE) != MAP_PRIVATE && (flags & MAP_TYPE) != MAP_SHARED) {
         return -EINVAL;
     }
+    if (prot == (PROT_READ | PROT_EXEC) && (flags & MAP_TYPE) == MAP_PRIVATE)
+        return private_code(s, addr, length, flags, offset);
     if (prot & ~(PROT_READ | PROT_WRITE)) {
         return -EACCES;
     }
     struct shared_state *state = s->state;
     pthread_mutex_lock(&state->mutex);
     int ceiling = PROT_READ | PROT_WRITE;
-    if ((flags & MAP_SHARED) && (state->seals & F_SEAL_FUTURE_WRITE)) {
+    if ((flags & MAP_SHARED) && (state->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))) {
         ceiling = PROT_READ;
     }
     long result =
-        prot & ~ceiling ? -EPERM : map(s->handle, addr, length, prot, flags, offset, ceiling);
+        prot & ~ceiling ? -EPERM : memory_map_fd(s->handle, addr, length, prot, flags, offset, ceiling);
     pthread_mutex_unlock(&state->mutex);
     return result;
 }
@@ -138,7 +143,7 @@ static long transfer(struct description *s, void *buffer, size_t count, long off
         return -EFAULT;
     }
     if (writing) {
-        if (state->seals & F_SEAL_FUTURE_WRITE) {
+        if (state->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
             return -EPERM;
         }
         if (offset + (long)count > state->length) {
@@ -158,7 +163,7 @@ static long transfer(struct description *s, void *buffer, size_t count, long off
     long skip = offset % 4096;
     size_t bytes = (skip + count + 4095) & -4096UL;
     int prot = PROT_READ | (writing ? PROT_WRITE : 0);
-    long base = map(s->handle, 0, bytes, prot, MAP_SHARED, offset - skip, prot);
+    long base = memory_map_fd(s->handle, 0, bytes, prot, MAP_SHARED, offset - skip, prot);
     if (base < 0) {
         return base;
     }
@@ -170,6 +175,37 @@ static long transfer(struct description *s, void *buffer, size_t count, long off
     }
     pacha_sys_memory_unmap(PACHA_LIBC_SELF, (struct pacha_range){base, bytes});
     return count;
+}
+
+/* libffi はトランポリンを memfd に書き、予約済みの範囲へ私有 RX で置く。
+ * 元の FD や共有写像から後で変更されても、検査した命令だけが残るように
+ * 転送できない別の Memory へ複製し、書込み窓を閉じてから map_code に渡す。 */
+static long private_code(struct description *s, long addr, size_t length, long flags, long offset)
+{
+    if (flags & ~(MAP_TYPE | MAP_FIXED | MAP_FIXED_NOREPLACE | MAP_NORESERVE))
+        return -EOPNOTSUPP;
+    if ((flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) && addr % 4096)
+        return -EINVAL;
+    struct pacha_alloc alloc = {{-1, 0, PACHA_R_READ | PACHA_R_WRITE | PACHA_R_MAP_EXEC}, length};
+    int code = pacha_sys_memory_create(alloc);
+    if (code < 0) return -ENOMEM;
+    int rw = PROT_READ | PROT_WRITE;
+    long copy = memory_map_fd(code, 0, length, rw, MAP_SHARED, 0, rw);
+    long result = copy;
+    if (copy >= 0) {
+        struct shared_state *state = s->state;
+        pthread_mutex_lock(&state->mutex);
+        /* 最後のページの EOF 以降は新規 Memory のゼロのまま残す。 */
+        result = state->length <= offset + (long)length - 4096 ? -EINVAL :
+                 transfer(s, (void *)copy, length, offset, 0);
+        pthread_mutex_unlock(&state->mutex);
+        if (result >= 0) result = scan_segment((void *)copy, length, NULL);
+        if (pacha_sys_memory_unmap(PACHA_LIBC_SELF, (struct pacha_range){copy, length}))
+            result = -EIO;
+        if (result >= 0) result = map_code(code, (uintptr_t)addr & -4096UL, length, flags);
+    }
+    pacha_sys_fd_close(code);
+    return result;
 }
 
 static long operate(struct description *s, registers *r)
@@ -212,12 +248,17 @@ static long operate(struct description *s, registers *r)
         case F_GET_SEALS:
             return state->seals;
         case F_ADD_SEALS:
-            if (arg & ~(F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL | F_SEAL_FUTURE_WRITE)) {
+            if (arg & ~(F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) {
                 return -EINVAL;
             }
             if (state->seals & F_SEAL_SEAL) {
                 return -EPERM;
             }
+            /* memfd_map と同じ共有 mutex を照会から封印の公開まで保持する。
+             * fork で継承した写像も最後の解除まで残る。照会に失敗した場合も
+             * 書込み不能を保証できないので、要求された封印は一つも加えない。 */
+            if ((arg & F_SEAL_WRITE) && pacha_sys_memory_write_mapped(s->handle) != 0)
+                return -EBUSY;
             state->seals |= arg;
             return 0;
         default:

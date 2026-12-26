@@ -9,6 +9,7 @@ struct listing {
     char *cursor;
     size_t left;
     unsigned verbose;
+    const struct user_resources *owner;
 };
 
 static int line(struct listing *out, unsigned depth, const char *label)
@@ -33,7 +34,11 @@ static int descendants(struct listing *out, int query, unsigned depth)
     }
     child->op = CAP_TREE;
     child->verbose = out->verbose;
-    struct cap_command cmd = {CAP_COMMAND, bytes};
+    struct cap_command cmd = {
+        .op = CAP_COMMAND,
+        .size = bytes,
+        .query_uid = out->owner->uid,
+    };
     struct pacha_message msg;
     ipc_message(&msg, &cmd, sizeof cmd);
     ipc_attach(&msg, fd, CAP_BUFFER_RIGHTS);
@@ -65,9 +70,11 @@ static int descendants(struct listing *out, int query, unsigned depth)
 /* 明示的に別のJobの配下へ置いた枝は、その作成者が管理する。 */
 static int branches(struct listing *out, const char *parent, unsigned depth)
 {
-    for (struct session *s = sessions; s; s = s->next) {
-        struct deployment *d = s->deployment;
-        if (!d || s->shared_budget || strcmp(d->plan.parent, parent)) continue;
+    for (const struct deployment *d = out->owner->deployments; d; d = d->next) {
+        const struct session *s = d->session;
+        if (s->shared_budget || strcmp(d->plan.parent, parent)) {
+            continue;
+        }
         char label[512];
         size_t used = snprintf(label, sizeof label, "%s  %llu MiB", d->plan.name,
                                (unsigned long long)s->profile->workload.pages / 256);
@@ -77,12 +84,12 @@ static int branches(struct listing *out, const char *parent, unsigned depth)
             struct pacha_budget_info budget = {0};
             pacha_sys_factory_query(s->workload.placement.factory, &budget);
             used += snprintf(label + used, sizeof label - used,
-                             "  session=%llu job_tasks=%llu child_jobs=%llu used=%llu KiB kernel=%llu/%llu KiB filed=%s termd=%s",
+                             "  session=%llu job_tasks=%llu child_jobs=%llu used=%llu KiB kernel=%llu/%llu KiB filed=%s termd=%s netd=%s",
                              (unsigned long long)s->id, (unsigned long long)job.tasks,
                              (unsigned long long)job.children, (unsigned long long)budget.used.pages * 4,
                              (unsigned long long)budget.used.bytes / 1024,
                              (unsigned long long)budget.limit.bytes / 1024,
-                             modes[d->plan.files], modes[d->plan.terminal]);
+                             modes[d->plan.files], modes[d->plan.terminal], modes[d->plan.network]);
             for (unsigned i = CUSTOM; i < MAX_NODES && used < sizeof label; ++i)
                 if (d->nodes[i].name)
                     used += snprintf(label + used, sizeof label - used, " %s", d->nodes[i].name);
@@ -95,28 +102,34 @@ static int branches(struct listing *out, const char *parent, unsigned depth)
     return 0;
 }
 
-int describe(struct cap_plan *p)
+int describe(const struct user_resources *owner, struct cap_plan *p)
 {
     const struct local_info *here = local_info();
     if (p->op == CAP_TREE) {
-        struct listing out = {p->output, sizeof p->output, p->verbose};
+        struct listing out = {p->output, sizeof p->output, p->verbose, owner};
         int rc = line(&out, 0, here ? here->name : "Desktop");
         return rc ? rc : branches(&out, "", 1);
     }
     size_t used = 0;
-    for (struct session *s = sessions; s; s = s->next) {
-        if (!s->deployment || s->shared_budget) continue;
-        const struct cap_plan *item = &s->deployment->plan;
+    for (const struct deployment *d = owner->deployments; d; d = d->next) {
+        const struct session *s = d->session;
+        if (s->shared_budget) {
+            continue;
+        }
+        const struct cap_plan *item = &d->plan;
         if (p->op == CAP_INSPECT && strcmp(p->name, item->name)) continue;
         if (p->op == CAP_LIST && *item->parent) continue;
         const char *parent = item->parent[0] ? item->parent : here ? here->name : "Sessions";
         int n = snprintf(p->output + used, sizeof p->output - used,
-                         "%s parent=%s filed=%s termd=%s ptys=%u pages=%llu kernel=%llu\n",
-                         item->name, parent, modes[item->files], modes[item->terminal], item->ptys,
+                         "%s parent=%s filed=%s termd=%s ptys=%u netd=%s pages=%llu kernel=%llu\n",
+                         item->name, parent, modes[item->files], modes[item->terminal], item->ptys, modes[item->network],
                          (unsigned long long)s->profile->workload.pages,
                          (unsigned long long)s->profile->workload.bytes);
         if (n < 0 || (size_t)n >= sizeof p->output - used) return -ENOSPC;
         used += n;
+        if (p->op == CAP_INSPECT) {
+            return describe_links(d, p->output + used, sizeof p->output - used);
+        }
     }
     return !used && p->op == CAP_INSPECT ? -ENOENT : 0;
 }

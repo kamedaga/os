@@ -90,7 +90,7 @@ static int map(struct sys_context *c, struct address_space *s)
         regions[i] = (struct vm_region){p->address, p->bytes, p->offset,
             p->protection, p->ceiling, p->placement, p->private_copy, cap};
     }
-    return space_map(s, regions, c->in.list.count, c->out.words);
+    return vm_map(s, regions, c->in.list.count, c->out.words, &c->runtime->collect);
 }
 
 static int64_t memory_op(struct sys_context *c)
@@ -98,6 +98,10 @@ static int64_t memory_op(struct sys_context *c)
     uint64_t op = c->regs.rdi;
     if (op == PACHA_MEMORY_CREATE)
         return create(c, MEMORY_FD);
+    /* 編集区間で確定した写像だけを観測する。照会後の新規写像を
+     * 制限する必要がある呼出側は、照会とその公開を同じ排他で保護する。 */
+    if (op == PACHA_MEMORY_WRITE_MAPPED)
+        return ((struct shared_memory *)c->target)->write_mappings != 0;
     if (op == PACHA_MEMORY_RESIZE)
         return memory_resize((struct shared_memory *)c->target, c->in.value.value);
     struct pacha_range r = c->in.range;
@@ -109,16 +113,18 @@ static int64_t memory_op(struct sys_context *c)
         return BUSY;
     if (!s || target->state == EXITED)
         return CLOSED;
-    if (op != PACHA_MEMORY_QUERY)
-        c->runtime->collect = true;
     switch (op) {
     case PACHA_MEMORY_MAP: return map(c, s);
-    case PACHA_MEMORY_UNMAP: return space_unmap(s, r.address, r.bytes);
+    case PACHA_MEMORY_UNMAP: return vm_unmap(s, r.address, r.bytes, &c->runtime->collect);
+    /* 権限と保護キーの変更では、表を分割・再統合しても写像とページの
+     * 保持は変わらず、空間の外へ最後の参照を返すことはない。 */
+    case PACHA_MEMORY_KEY: return space_key(s, r.address, r.bytes, c->in.key.key);
     case PACHA_MEMORY_PROTECT:
         if (c->in.protect.reserved)
             return INVALID;
         return space_protect(s, r.address, r.bytes, c->in.protect.protection);
     case PACHA_MEMORY_MOVE:
+        c->runtime->collect = true;
         c->out.value.value = c->in.move.dest;
         return space_move(s, r.address, c->in.move.dest, r.bytes);
     case PACHA_MEMORY_QUERY: {
@@ -126,10 +132,12 @@ static int64_t memory_op(struct sys_context *c)
         int error = space_query(s, c->in.value.value, &info);
         if (!error)
             c->out.region = (struct pacha_region){info.start, info.end, info.offset, info.id,
-                info.protection, info.ceiling, info.private, info.resident, info.detached, 0};
+                info.protection, info.ceiling, info.private, info.resident, info.detached, info.key};
         return error;
     }
-    case PACHA_MEMORY_ADVISE: return space_regenerate(s, r.address, r.bytes);
+    case PACHA_MEMORY_ADVISE:
+        c->runtime->collect = true;
+        return space_regenerate(s, r.address, r.bytes);
     default: return INVALID;
     }
 }
@@ -206,10 +214,24 @@ int64_t sys_vm(struct sys_context *c)
     }
     case PACHA_PAGER_SUPPLY: {
         struct pacha_supply a = c->in.supply;
-        if (a.mode > PACHA_SHARE)
+        if (a.mode > PACHA_SHARE_BATCH)
             return INVALID;
         const struct capability *cap = sys_cap(c, a.source);
-        return cap ? pager_supply_fd(p, a.id, cap, a.offset, a.mode == PACHA_SHARE) : BAD_FD;
+        if (!cap)
+            return BAD_FD;
+        if (a.mode != PACHA_SHARE_BATCH)
+            return pager_supply_fd(p, a.id, cap, a.offset, a.mode == PACHA_SHARE);
+
+        /* 一部でも公開する前に可変長の入力を全て取り込む。 */
+        struct pacha_list list;
+        uint64_t offsets[PACHA_BATCH];
+        int error = user_read(sys_space(c), a.offset, &list, sizeof list);
+        if (error)
+            return error;
+        error = sys_list(c, list, offsets, sizeof *offsets);
+        if (error)
+            return error;
+        return pager_share_batch(p, a.id, cap, offsets, list.count);
     }
     case PACHA_PAGER_FAIL:
         if (c->in.failure.reserved)

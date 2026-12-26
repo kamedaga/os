@@ -80,6 +80,26 @@ int ph_pager_supply(int port, uint64_t id, int ram, uint64_t pfn)
                                &s, sizeof s, NULL, 0));
 }
 
+int ph_pager_supply_pages(int port, uint64_t id, int ram,
+                          const uint64_t *pfns, size_t count)
+{
+    uint64_t offsets[PACHA_BATCH];
+    if (!count || count > PACHA_BATCH)
+        return -EINVAL;
+
+    for (size_t i = 0; i < count; i++) {
+        if (pfns[i] > UINT64_MAX / PAGE)
+            return -EINVAL;
+        offsets[i] = pfns[i] * PAGE;
+    }
+
+    struct pacha_list list = {(uintptr_t)offsets, count};
+    struct pacha_supply supply = {id, (uintptr_t)&list, ram, PACHA_SHARE_BATCH};
+    int rc = pacha_invoke(PACHA_SYS_PAGER, PACHA_PAGER_SUPPLY, port,
+                          &supply, sizeof supply, NULL, 0);
+    return rc < 0 ? status(rc) : rc;
+}
+
 int ph_pager_fail(int port, uint64_t id, int error)
 {
     struct pacha_failure f = {id, error == -ENOMEM ? PACHA_NO_MEMORY : PACHA_IO_ERROR, 0};

@@ -52,9 +52,16 @@ static int make_blob(const void *bytes, size_t size, struct ph_bootstrap_item *i
 int ph_storage_package_open(struct ph_storage_package *owner, const struct ph_bootfs *archive,
                             int ram_root)
 {
-    if (!owner || !archive || owner->items) return -EINVAL;
+    const char *root = ram_root ? "/srv/kobox2/ramfs" : "/srv/kobox2/storage";
+    return ph_package_open_at(owner, archive, root, ram_root);
+}
+
+/* 装置と一緒に起動する Linux コアの検査と転送は全 PCI サービスで共通。 */
+int ph_package_open_at(struct ph_storage_package *owner, const struct ph_bootfs *archive,
+                       const char *root, int ram_root)
+{
+    if (!owner || !archive || owner->items || !root || strlen(root) > 70) return -EINVAL;
     owner->ram_root = ram_root;
-    const char *root = owner->ram_root ? "/srv/kobox2/ramfs" : "/srv/kobox2/storage";
     char path[96];
     snprintf(path, sizeof(path), "%s/sandbox.elf", root);
     int error = ph_bootfs_find(archive, path, &owner->sandbox, &owner->sandbox_size);

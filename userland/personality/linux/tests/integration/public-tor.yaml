@@ -1,0 +1,50 @@
+# 通常回線と VPN の利用側は、Tor の外側の LAN からも分離する。
+networks:
+  direct: {subnet: 10.41.0.0/24, internet: true}
+  private: {subnet: 10.42.0.0/24, uplink: tunnel}
+  clear-wan: {subnet: 10.43.0.0/24, internet: true}
+  vpn-wan: {subnet: 10.44.0.0/24, uplink: tunnel}
+  clear-lan: {subnet: 10.45.0.0/24}
+  vpn-lan: {subnet: 10.46.0.0/24}
+
+capsules:
+  normal:
+    resources: {kernel: 7MiB}
+    network:
+      interfaces:
+        eth0: {connect: direct}
+  vpn:
+    resources: {kernel: 7MiB}
+    network:
+      interfaces:
+        eth0: {connect: private, mtu: 1280}
+  gateway-direct:
+    resources: {memory: 144MiB, kernel: 10MiB}
+    network:
+      interfaces:
+        wan0: {connect: clear-wan}
+        lan0:
+          connect: clear-lan
+          address: 10.45.0.1/24
+          redirect: {tcp: 9040, 'udp:53': 5353}
+  gateway-vpn:
+    resources: {memory: 144MiB, kernel: 10MiB}
+    network:
+      interfaces:
+        wan0: {connect: vpn-wan, mtu: 1280}
+        lan0:
+          connect: vpn-lan
+          address: 10.46.0.1/24
+          redirect: {tcp: 9040, 'udp:53': 5353}
+  tor:
+    resources: {kernel: 7MiB}
+    network:
+      dns: 10.45.0.1
+      interfaces:
+        eth0: {connect: clear-lan, gateway: 10.45.0.1}
+  tor-vpn:
+    resources: {kernel: 7MiB}
+    network:
+      dns: 10.46.0.1
+      interfaces:
+        eth0: {connect: vpn-lan, gateway: 10.46.0.1}

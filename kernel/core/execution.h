@@ -12,6 +12,7 @@ struct wait {
     enum wait_state state;
     int result;
     bool edge;
+    uint32_t watched_fd; /* 端点の単一FD待ち列にいる間だけ有効。 */
 };
 
 struct thread;

@@ -7,28 +7,24 @@ here = Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / "root"))
 import build as native
 
-adapter = here.parent / "kobox2_adapter"
-owner = here.parent / "kobox2_owner"
-protocol = here.parents[1] / "kobox2/protocol"
+sys.path.insert(0, str(here.parent / "kobox2_owner"))
+from build_driver import driver_sources
 
 
 def link(target, entry=None, *, filed=False):
-    sources = [adapter / name for name in ("ipc.c", "bootstrap.c")]
-    sources += [owner / name for name in ("bootfs.c", "boot_exchange.c", "storage_modules.c", "storage_package.c", "storage_session.c",
-                                          "storage_queue.c", "fs_channel.c", "vfs.c", "volume.c")]
-    sources += [protocol / "src" / name for name in (
-        "closure_manifest.c", "resource_grant.c", "sha256.c", "filesystem.c",
-        "protocol.c", "virtqueue.c", "virtqueue_memory.c")]
-    sources += [protocol / "arch/x86_64/virtqueue_atomic.c"]
-    includes = [protocol / "include", protocol / "generated/include"]
+    sources, includes = driver_sources()
     if filed:
+        sys.path.insert(0, str(here.parent / "personality/linux"))
+        from build_lpr import add_decoder
+
+        decoder_includes, decoder_flags = add_decoder(native, sources)
         service = here.parent / "filed"
         sources += [service / "src" / name for name in (
             "runtime.c", "storage.c", "volume.c", "storage_discovery.c", "relay.c", "policy.c", "subscription.c", "dispatch/identity.c", "dispatch/exchange.c",
-            "snapshot_cache.c", "dispatch/snapshot.c", "dispatch/lane.c", "dispatch/shared.c")]
+            "snapshot_cache.c", "dispatch/snapshot.c", "dispatch/rx.c", "dispatch/lane.c", "dispatch/shared.c")]
         native.link(service / "src/main.c", target, sources,
-                    includes=[*includes, service / "include", here.parent / "storage/include"],
-                    flags=["-DFILED_SUBSCRIPTION", "-DKB2_SHA256_X86_ACCEL"])
+                    includes=[*includes, *decoder_includes, here.parent / "storage/include"],
+                    flags=[*decoder_flags, "-DFILED_SUBSCRIPTION", "-DKB2_SHA256_X86_ACCEL"])
         return
     sources.append(here / "src/reader.c")
     if entry is None:

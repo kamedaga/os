@@ -1,7 +1,7 @@
 #ifndef INPUTD_IPC_PROTOCOL_H
 #define INPUTD_IPC_PROTOCOL_H
 
-#include <stdint.h>
+#include <inputd/event.h>
 
 #include <pacha/service_abi.h>
 
@@ -26,14 +26,6 @@ typedef struct inputd_handle_request {
     uint64_t handle;
 } inputd_handle_request_t;
 
-typedef struct inputd_input_event {
-    int64_t seconds;
-    int64_t microseconds;
-    uint16_t type;
-    uint16_t code;
-    int32_t value;
-} inputd_input_event_t;
-
 typedef struct inputd_ioctl_request {
     uint64_t handle;
     uint64_t request;
@@ -42,7 +34,6 @@ typedef struct inputd_ioctl_request {
     uint8_t data[INPUTD_IOCTL_DATA_BYTES];
 } inputd_ioctl_request_t;
 
-_Static_assert(sizeof(inputd_input_event_t) == 24, "inputd input_event size");
 _Static_assert(sizeof(inputd_ioctl_request_t) <= PACHA_SERVICE_PAGE_BYTES - PACHA_SERVICE_HEADER_BYTES,
     "inputd ioctl payload fits service page");
 

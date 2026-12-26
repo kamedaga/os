@@ -29,11 +29,11 @@ static void stop(unsigned id, bool timeout)
     fprintf(stderr, "root: %s stopping\n", services[id].name);
     s->state = STOPPING;
     s->retry_after_stop = timeout;
-    /* 全利用者が端点を閉じると、所有者は最後の書戻しとアンマウントを行う。 */
-    if (services[id].storage && !timeout && s->service.ready < 0) {
+    /* 最後の利用端を閉じて、所有者による書戻しや装置の停止を待つ。 */
+    if ((services[id].storage || services[id].device_fd) && !timeout && s->service.ready < 0) {
         for (unsigned i = 0; i < services[id].port_count; ++i) {
             int rc = pacha_sys_fd_close(s->clients[i]);
-            if (rc) fatal("storage.close", rc);
+            if (rc) fatal("service.close", rc);
             s->clients[i] = PACHA_NO_FD;
         }
         return;

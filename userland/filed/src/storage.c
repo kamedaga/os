@@ -60,20 +60,17 @@ static int storage_request(filed_runtime_t *rt,
         capacity > SIZE_MAX - KB2_FILESYSTEM_RESPONSE_SIZE)
         return -EINVAL;
     size_t request_size = KB2_FILESYSTEM_REQUEST_SIZE + tail_size;
-    size_t reply_size = KB2_FILESYSTEM_RESPONSE_SIZE + capacity;
 #ifdef FILED_INTERNAL_MICROBENCH
     uint64_t bench_stage = filed_bench_collect ? filed_bench_tsc() : 0;
 #endif
-    uint8_t *request = malloc(request_size), *reply = malloc(reply_size);
-    if (!request || !reply) {
-        free(request);
-        free(reply);
+    uint8_t request_stack[KB2_FILESYSTEM_REQUEST_SIZE + 512];
+    uint8_t *request = request_size <= sizeof(request_stack) ? request_stack : malloc(request_size);
+    if (!request)
         return -ENOMEM;
-    }
     r->generation = rt->storage_generation;
     if (rt->request_sequence == UINT64_MAX) {
-        free(request);
-        free(reply);
+        if (request != request_stack)
+            free(request);
         return -EOVERFLOW;
     }
     r->sequence = __atomic_add_fetch(&rt->request_sequence, 1, __ATOMIC_RELAXED);
@@ -88,40 +85,37 @@ static int storage_request(filed_runtime_t *rt,
     FILED_BENCH_STAGE(filed_bench_storage_cycles, 0, bench_stage);
     /* Diagnostic control: move first writes out of the response memcpy while
      * retaining their cost in the enclosing operation, rather than hiding it. */
-    if (filed_bench_collect && filed_bench_prefault && reply_size > 4096) {
-        for (size_t i = 0; i < reply_size; i += 4096)
-            ((volatile uint8_t *)reply)[i] = 0;
-        ((volatile uint8_t *)reply)[reply_size - 1] = 0;
+    if (filed_bench_collect && filed_bench_prefault && capacity > 4096) {
+        for (size_t i = 0; i < capacity; i += 4096)
+            ((volatile uint8_t *)data)[i] = 0;
+        ((volatile uint8_t *)data)[capacity - 1] = 0;
         FILED_BENCH_STAGE(filed_bench_storage_cycles, 3, bench_stage);
     }
 #endif
     if (!status) {
         filed_mutex_lock(&rt->storage_exchange_lock);
-        status = owner ? filed_storage_owner_control_call(
-                             rt->storage, request, request_size, reply, reply_size, &used)
-                       : filed_storage_owner_call(
-                             rt->storage, request, request_size, reply, reply_size, &used);
+        status = owner ? filed_storage_owner_control_call_split(
+                             rt->storage, request, request_size, response, data, capacity, &used)
+                       : filed_storage_owner_call_split(
+                             rt->storage, request, request_size, response, data, capacity, &used);
         filed_mutex_unlock(&rt->storage_exchange_lock);
     }
 #ifdef FILED_INTERNAL_MICROBENCH
     if (filed_bench_collect)
         bench_stage = filed_bench_tsc();
 #endif
-    if (!status) {
-        const int decode = kb2_fs_response_decode(reply, used, response);
-        if (decode || !kb2_fs_response_matches(response, r)) {
-            fprintf(stderr,
-                    "[filed] storage response mismatch op=%u seq=%llu decode=%d used=%zu "
-                    "generation=%llu/%llu response_seq=%llu\n",
-                    r->opcode,
-                    (unsigned long long)r->sequence,
-                    decode,
-                    used,
-                    (unsigned long long)r->generation,
-                    (unsigned long long)(decode ? 0 : response->generation),
-                    (unsigned long long)(decode ? 0 : response->sequence));
-            status = -EPROTO;
-        }
+    if (!status && (!kb2_fs_response_matches(response, r) ||
+                    used != KB2_FILESYSTEM_RESPONSE_SIZE + response->data_length)) {
+        fprintf(stderr,
+                "[filed] storage response mismatch op=%u seq=%llu used=%zu "
+                "generation=%llu/%llu response_seq=%llu\n",
+                r->opcode,
+                (unsigned long long)r->sequence,
+                used,
+                (unsigned long long)r->generation,
+                (unsigned long long)response->generation,
+                (unsigned long long)response->sequence);
+        status = -EPROTO;
     }
     if (!status && response->data_length > capacity) {
         fprintf(stderr,
@@ -135,13 +129,11 @@ static int storage_request(filed_runtime_t *rt,
         status = -EPROTO;
     if (!status && response->result < 0)
         status = (int)response->result;
-    if (!status && response->data_length)
-        memcpy(data, reply + KB2_FILESYSTEM_RESPONSE_SIZE, (size_t)response->data_length);
 #ifdef FILED_INTERNAL_MICROBENCH
     FILED_BENCH_STAGE(filed_bench_storage_cycles, 1, bench_stage);
 #endif
-    free(request);
-    free(reply);
+    if (request != request_stack)
+        free(request);
 #ifdef FILED_INTERNAL_MICROBENCH
     FILED_BENCH_STAGE(filed_bench_storage_cycles, 2, bench_stage);
 #endif
@@ -251,6 +243,15 @@ static int storage_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat
         .uid = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_UID_OFFSET, 4),
         .gid = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_GID_OFFSET, 4),
         .nlink = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_NLINK_OFFSET, 4)};
+    if (owner) {
+        uint64_t mtime_sec = rd(bytes + KB2_FILESYSTEM_STATX_MTIME_OFFSET, 8);
+        uint64_t mtime_nsec = rd(bytes + KB2_FILESYSTEM_STATX_MTIME_OFFSET + 8, 4);
+        uint64_t ctime_sec = rd(bytes + KB2_FILESYSTEM_STATX_CTIME_OFFSET, 8);
+        uint64_t ctime_nsec = rd(bytes + KB2_FILESYSTEM_STATX_CTIME_OFFSET + 8, 4);
+        out->snapshot_valid = ((out->mode & 0170000) == 0100000) && out->nlink > 0;
+        out->change_cookie = mtime_sec ^ (mtime_nsec << 32) ^
+                             (ctime_sec * UINT64_C(0x9e3779b97f4a7c15)) ^ ctime_nsec;
+    }
     return 0;
 }
 
@@ -259,16 +260,19 @@ int filed_storage_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_
     return storage_stat(rt, handle, out, 0);
 }
 
-int filed_storage_snapshot_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_t *out)
+static int snapshot_stat(filed_runtime_t *rt, uint64_t handle, unsigned mode,
+                         filed_storage_stat_t *out)
 {
     uint8_t bytes[KB2_FILESYSTEM_SNAPSHOT_STAT_SIZE];
     kb2_fs_request_t request = {.opcode = KB2_FILESYSTEM_OP_STATX,
                                 .handle = handle,
                                 .flags = 0x1000,
-                                .mode = KB2_FILESYSTEM_SNAPSHOT_QUERY,
+                                .mode = mode,
                                 .mask = 0x7ff};
     kb2_fs_response_t response;
     int status = storage_request(rt, &request, NULL, 0, &response, bytes, sizeof(bytes), 0, 0, 0);
+    if (status && mode == KB2_FILESYSTEM_MAP_READ_QUERY)
+        return status;
     if (status) {
         fprintf(stderr,
                 "[filed] snapshot STATX exchange status=%d handle=%llu\n",
@@ -296,6 +300,21 @@ int filed_storage_snapshot_stat(filed_runtime_t *rt, uint64_t handle, filed_stor
         .snapshot_valid = (rd(bytes + 4, 4) == KB2_FILESYSTEM_SNAPSHOT_VALID),
         .change_cookie = rd(bytes + 8, 8)};
     return 0;
+}
+
+int filed_storage_snapshot_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_t *out)
+{
+    return snapshot_stat(rt, handle, KB2_FILESYSTEM_SNAPSHOT_QUERY, out);
+}
+
+int filed_storage_map_read_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_t *out)
+{
+    return snapshot_stat(rt, handle, KB2_FILESYSTEM_MAP_READ_QUERY, out);
+}
+
+int filed_storage_rx_stat(filed_runtime_t *rt, uint64_t handle, filed_storage_stat_t *out)
+{
+    return snapshot_stat(rt, handle, KB2_FILESYSTEM_MAP_EXEC_QUERY, out);
 }
 
 int filed_storage_device_route(filed_runtime_t *rt,
@@ -346,8 +365,13 @@ static int storage_pread(filed_runtime_t *rt,
     if (rt->bootstrap.queue_arena_bytes <= overhead)
         return -EINVAL;
     uint64_t budget = rt->bootstrap.queue_arena_bytes - overhead;
-    if (length > budget)
+    if (length > budget) {
+        /* 連続したスナップショット転送で端数を次のページに持ち越さない。
+         * 小さいキューでも一回の読込みが 0 バイトにならないようにする。 */
+        if (expected && budget >= 4096)
+            budget -= budget % 4096;
         length = (size_t)budget;
+    }
     if (length > UINT32_MAX - KB2_FILESYSTEM_RESPONSE_SIZE)
         length = UINT32_MAX - KB2_FILESYSTEM_RESPONSE_SIZE;
     kb2_fs_request_t r = {.opcode = KB2_FILESYSTEM_OP_PREAD,
@@ -430,6 +454,57 @@ int filed_storage_exec_at(filed_runtime_t *rt, uint64_t directory, const char *p
     if (!status)
         *handle = response.handle;
     return status;
+}
+
+int filed_storage_exec_probe(filed_runtime_t *rt, const char *path, unsigned flags,
+                             const void *req, void *attrs_out, filed_storage_stat_t *stat_out)
+{
+    if (!path || !req || !attrs_out || !stat_out)
+        return -EINVAL;
+    size_t path_len = strlen(path) + 1;
+    size_t req_len = sizeof(struct fs_exec_request);
+    size_t attrs_len = sizeof(struct fs_exec_attributes);
+    size_t tail_len = path_len + req_len;
+    unsigned char tail[4096 + sizeof(struct fs_exec_request)];
+    if (path_len > 4096)
+        return -ENAMETOOLONG;
+    memcpy(tail, path, path_len);
+    memcpy(tail + path_len, req, req_len);
+    kb2_fs_request_t r = {.opcode = KB2_FILESYSTEM_OP_EXEC_OPEN,
+                          .flags = flags,
+                          .handle = 0,
+                          .path = {KB2_FILESYSTEM_REQUEST_SIZE, path_len},
+                          .data = {KB2_FILESYSTEM_REQUEST_SIZE + path_len, req_len}};
+    unsigned char out[sizeof(struct fs_exec_attributes) + KB2_FILESYSTEM_STATX_SIZE];
+    kb2_fs_response_t response;
+    int status = storage_request(rt, &r, tail, tail_len, &response, out, sizeof(out), 1, 0, 0);
+    if (status)
+        return status;
+    if (response.data_length != sizeof(out))
+        return -EPROTO;
+    memcpy(attrs_out, out, attrs_len);
+    const uint8_t *bytes = out + attrs_len;
+    *stat_out = (filed_storage_stat_t){
+        .inode = rd(bytes + KB2_FILESYSTEM_STATX_INO_OFFSET, 8),
+        .block_size = rd(bytes + KB2_FILESYSTEM_STATX_BLKSIZE_OFFSET, 4),
+        .filesystem = rd(bytes + KB2_FILESYSTEM_STATX_DEV_MAJOR_OFFSET, 4) << 32 |
+                      rd(bytes + KB2_FILESYSTEM_STATX_DEV_MINOR_OFFSET, 4),
+        .rdev_major = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_RDEV_MAJOR_OFFSET, 4),
+        .rdev_minor = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_RDEV_MINOR_OFFSET, 4),
+        .size = rd(bytes + KB2_FILESYSTEM_STATX_SIZE_OFFSET, 8),
+        .blocks = rd(bytes + KB2_FILESYSTEM_STATX_BLOCKS_OFFSET, 8),
+        .mode = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_MODE_OFFSET, 2),
+        .uid = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_UID_OFFSET, 4),
+        .gid = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_GID_OFFSET, 4),
+        .nlink = (uint32_t)rd(bytes + KB2_FILESYSTEM_STATX_NLINK_OFFSET, 4)};
+    uint64_t mtime_sec = rd(bytes + KB2_FILESYSTEM_STATX_MTIME_OFFSET, 8);
+    uint64_t mtime_nsec = rd(bytes + KB2_FILESYSTEM_STATX_MTIME_OFFSET + 8, 4);
+    uint64_t ctime_sec = rd(bytes + KB2_FILESYSTEM_STATX_CTIME_OFFSET, 8);
+    uint64_t ctime_nsec = rd(bytes + KB2_FILESYSTEM_STATX_CTIME_OFFSET + 8, 4);
+    stat_out->snapshot_valid = ((stat_out->mode & 0170000) == 0100000) && stat_out->nlink > 0;
+    stat_out->change_cookie = mtime_sec ^ (mtime_nsec << 32) ^
+                              (ctime_sec * UINT64_C(0x9e3779b97f4a7c15)) ^ ctime_nsec;
+    return 0;
 }
 
 

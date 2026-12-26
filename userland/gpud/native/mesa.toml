@@ -1,0 +1,32 @@
+shutdown_ms = 45000
+stop_when_ready = true
+
+[service.filed]
+image = "../../../.artifacts/phase3-root/filed.elf"
+self = ["SPAWN"]
+storage = true
+ready_timeout_ms = 30000
+provides = [{ name = "files", file_manager = true, fd = 7, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.gpud]
+image = "../../../.artifacts/phase3-root/gpud.elf"
+self = ["SPAWN"]
+gpu = true
+ready_timeout_ms = 60000
+provides = [{ name = "render", fd = 7, rights = ["RECV","WAIT"], capacity = 8 },
+            { name = "primary", fd = 8, rights = ["RECV","WAIT"], capacity = 8 }]
+
+[service.sessiond]
+image = "../../../.artifacts/phase3-root/linux-sessions.elf"
+self = ["SPAWN"]
+sessions = {bytes=134217728, pages=196608}
+provides = [{name="control", fd=7, rights=["RECV","WAIT"], capacity=8}]
+uses = [{from="filed.files",file_rights=["POLICY"],fd=12,rights=["CALL","TRANSFER"]},
+        {from="gpud.primary",fd=15,rights=["CALL","TRANSFER","INSPECT"]},
+        {from="gpud.render",fd=16,rights=["CALL","TRANSFER","INSPECT"]}]
+
+[service.mesa]
+image = "mesa.c"
+uses = [{from="sessiond.control", fd=5, rights=["CALL"]},
+        {from="filed.files", file_rights=["SETATTR","RENAME","GETDENTS","IDENTITY","REMOVE"], fd=8,rights=["CALL","TRANSFER"]}]
+ready_timeout_ms = 30000

@@ -83,6 +83,7 @@ struct ph_lifecycle {
     atomic_uint quiescing;
     atomic_int async_error;
     atomic_uint helper_parked;
+    atomic_uint helper_stop;
     /* Async: the helper saw an endpoint ready; the owner receives control. */
     atomic_uint control_hint;
     unsigned control_skips; /* Owner only: advances since the last receive. */
@@ -99,6 +100,9 @@ struct ph_lifecycle {
     uint64_t generation, token;
     bool monitored;
 };
+
+/* 非同期サービスの受信側から呼ぶ。処理中に届いた通知も次の巡回に残す。 */
+void ph_lifecycle_notify(struct ph_lifecycle *lifecycle);
 
 /* After bootstrap/package verification, on a registered task with core TLS
  * and CPU machinery ready. Owns a native receiver thread; borrows the sole

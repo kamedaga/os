@@ -132,6 +132,9 @@ static void roundtrip(unsigned depth, size_t payload) {
     assert(!memcmp(response + KB2_FILESYSTEM_RESPONSE_SIZE,
         request + KB2_FILESYSTEM_REQUEST_SIZE, payload));
     assert(!f.driver.lane.owned && !f.device.lane.owned);
+    /* With polling disabled, the same ring must arm and wake for both
+     * contiguous and split replies, including after descriptor reuse. */
+    f.driver.spin_ticks = 0;
     decoded.sequence++;
     assert(!kb2_fs_request_encode(request, request_size, request_size, &decoded));
     assert(!ph_fs_channel_call(&f.driver, request, request_size,
@@ -164,18 +167,30 @@ static void roundtrip(unsigned depth, size_t payload) {
     free(request); free(response); teardown(&f);
 }
 
+static unsigned prepared;
+static void prepare_read(const kb2_fs_request_t *request, void *data, size_t size)
+{
+    assert(request->opcode == KB2_FILESYSTEM_OP_PREAD && size == 8);
+    assert(*(uint8_t *)data == 0xa5);
+    ++prepared;
+}
+
 static void split_invalid_reply(void)
 {
-    for(unsigned bad=1;bad<=4;++bad) {
-        struct fixture f;setup(&f,2,4096);f.malformed=bad;
+    for(unsigned bad=1;bad<=5;++bad) {
+        struct fixture f;setup(&f,2,4096);f.malformed=bad==5 ? 4 : bad;
+        prepared=0;
+        f.driver.prepare_read=prepare_read;
         uint8_t request[KB2_FILESYSTEM_REQUEST_SIZE+8]={0},data[10];memset(data,0xa5,sizeof(data));
-        kb2_fs_request_t r={.opcode=bad==4 ? KB2_FILESYSTEM_OP_PREAD : KB2_FILESYSTEM_OP_WRITE,.generation=f.generation,
+        kb2_fs_request_t r={.opcode=bad>=4 ? KB2_FILESYSTEM_OP_PREAD : KB2_FILESYSTEM_OP_WRITE,.generation=f.generation,
             .sequence=1,.data={KB2_FILESYSTEM_REQUEST_SIZE,8},.length=8};
+        if (bad==5) ++r.length;
         assert(!kb2_fs_request_encode(request,sizeof(request),sizeof(request),&r));
         struct ph_fs_channel_wait wait={.context=&f,.notify=notify,.wait=service};
         kb2_fs_response_t response;size_t used=0;
         int status=ph_fs_channel_call_split(&f.driver,request,sizeof(request),
             &response,data+1,8,&used,&wait);
+        assert(prepared==(bad==4));
         assert(status==(bad==3 ? 0 : -EPROTO));
         for(size_t i=0;i<sizeof(data);++i) assert(data[i]==0xa5);
         if(bad==3) assert(response.result==-EIO && !response.data_length && used==64 && !f.driver.lane.owned);

@@ -120,10 +120,12 @@ static void probe(struct pci_function *p, uint8_t header)
     /* RAMコントローラはUSBなどと同じスロットに存在し得る。停止中かを調べる
      * だけに留め、そのBARを通常の装置レジスタとして委譲しない。 */
     p->passive = !(header & 0x7f) && type == 5;
-    /* ブリッジ、表示中の画面、チップセットは列挙だけに留める。 */
+    /* VGAのレガシー領域はBARの検査だけでは隔離できない。表示装置では
+     * 非VGAのVirtIO GPUだけを通常のBAR・割込み・DMA検査へ進める。 */
+    bool virtio_gpu = p->slot.info.start == 0x10501af4 && p->slot.info.attributes >> 16 == 0x0380;
     uint64_t id = p->slot.info.id;
     bool controller = type == 1 || type == 2 || p->slot.info.attributes >> 16 == 0x0c03;
-    if ((header & 0x7f) || type == 3 || type == 5 || type == 6 || type == 8 ||
+    if ((header & 0x7f) || (type == 3 && !virtio_gpu) || type == 5 || type == 6 || type == 8 ||
         (id >= 25 * 8 && id < 256 && !controller) || (config_read(p, 0x30, 4) & 1))
         return;
     /* ExitBootServices後もファームウェアが有効ビットを残す場合がある。

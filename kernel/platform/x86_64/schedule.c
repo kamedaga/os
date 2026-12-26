@@ -33,7 +33,7 @@ static void retry_dma(void)
     flush_kicks();
 }
 
-static void arm(struct cpu *cpu)
+static uint64_t next_deadline(struct cpu *cpu)
 {
     uint64_t deadline = sched_deadline(cpu, &cpu->deadlines);
     if (!cpu->id && dma_pending(boot_runtime()) && retry_at < deadline)
@@ -43,7 +43,48 @@ static void arm(struct cpu *cpu)
         if (output < deadline)
             deadline = output;
     }
+    return deadline;
+}
+
+static void arm(struct cpu *cpu)
+{
+    uint64_t deadline = next_deadline(cpu);
+    /* ワンショットを再設定するのは期限が早まるときだけ。先の期限が
+     * 延期・取消になっても、早着したIRQで現在の期限を再判定する。
+     * IRQ受信時に記録を消すので、分割カウントも必ず再設定される。 */
+    struct local *p = here();
+    if (p->armed_deadline <= deadline)
+        return;
+    p->armed_deadline = deadline;
     clock_arm(deadline);
+}
+
+/* 参加中かつ元のCR3のまま呼ぶ。期限処理・配送・実行権の変更が必要なら
+ * 通常のscheduleへ戻し、退避前にThreadを実行列へ公開しない。 */
+bool continue_user(struct sys_node *n, bool yield)
+{
+    struct cpu *cpu = here()->cpu;
+    struct thread *th = &n->thread;
+    if (stopping || !space_available(th->task->space) ||
+        (!cpu->id && (pci_service_pending() || dma_pending(boot_runtime()) ||
+                      console_deadline() != UINT64_MAX)))
+        return false;
+    struct lock_guard thread, queue;
+    guard_take(&thread, &th->run_lock, LOCK_THREAD, (uintptr_t)th);
+    guard_take(&queue, &cpu->queue_lock, LOCK_CPU, cpu->id);
+    uint64_t time = now();
+    bool resume = !sched_due(cpu, time) && !(yield && cpu->head) &&
+                  sched_deadline(cpu, &cpu->deadlines) > time && !signal_ready(n);
+    if (resume) {
+        check(sched_account(cpu, time, true));
+        cpu->in_user = true;
+        /* 譲る相手がいない場合も再選択時と同じく量子を更新する。 */
+        if (yield) cpu->slice_start = time;
+        arm(cpu);
+    }
+    guard_drop(&queue);
+    guard_drop(&thread);
+    return resume;
 }
 
 static void finish_current(void)
@@ -107,6 +148,41 @@ static void save(struct cpu *cpu, struct thread *th, enum save_reason reason)
         struct execution *state = (struct execution *)node_of(th)->execution;
         check(timer_arm(&cpu->deadlines, &state->alarm, th));
     }
+}
+
+/* 空判定と待機の公開を投入側と同じキューロックで保護する。遠隔投入側が
+ * flush_kicks() で IPI を省けるのは、待機側がポーリング終了後に休止前の
+ * キュー再検査を必ず引き受けるため。CPU 0 の UART/DMA 期限と保留中の PCI
+ * 処理を遅らせないよう、arm() と同じ期限を上限に使う。 */
+static uint64_t reply_deadline(struct local *p, const struct execution *state)
+{
+    struct cpu *cpu = p->cpu;
+    const struct pacha_regs *r = &state->call.regs;
+    bool wait_ipc = r->rax == PACHA_SYS_IPC ||
+                    (r->rax == PACHA_SYS_WAIT &&
+                     (r->rdi == PACHA_WAIT_ONCE || r->rdi == PACHA_WAIT_NEXT));
+    if (cpu->head || graph.count == 1 || !state->call.pending || !wait_ipc ||
+        (!cpu->id && pci_service_pending()))
+        return 0;
+    uint64_t deadline = next_deadline(cpu);
+    if (deadline <= cpu->since)
+        return 0;
+    /* 上限は退避時刻から数える。3 µsでは別CPUでの再開と返信の途中で
+     * 休止に入ることが多いため、計測した短い往復に合わせて6 µsとする。 */
+    const uint64_t budget_ns = 6000;
+    __atomic_store_n(&p->polling, true, __ATOMIC_RELEASE);
+    return deadline - cpu->since < budget_ns ? deadline : cpu->since + budget_ns;
+}
+
+/* 短い通信の直後だけ、HLTと遠隔IPIの往復を避ける。参加区間もロックも
+ * 保持せず、返信・割込み・上限のどれで抜けても休止前にキューを再検査する。 */
+static void poll_reply(struct local *p, uint64_t until)
+{
+    __asm__ volatile("sti" ::: "memory");
+    while (__atomic_load_n(&p->polling, __ATOMIC_ACQUIRE) && now() < until)
+        pause_cpu();
+    __asm__ volatile("cli" ::: "memory");
+    __atomic_exchange_n(&p->polling, false, __ATOMIC_ACQUIRE);
 }
 
 static bool steal(struct cpu *idle)
@@ -230,10 +306,12 @@ _Noreturn void schedule(void)
             if (reason == PREEMPT && p->timer_irq)
                 p->events |= PREEMPTED;
             save(cpu, th, reason);
+            uint64_t until = park ? reply_deadline(p, state) : 0;
             guard_drop(&queue);
             guard_drop(&thread);
             leave();
             p->timer_irq = false;
+            if (until) poll_reply(p, until);
             continue;
         }
         p->timer_irq = false;

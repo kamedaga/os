@@ -94,29 +94,7 @@ _Static_assert(PERSONALITY_PAGE_SIZE == 4096, "assembly page size");
 #define LPR_LOW_GUARD_SIZE (LPR_LOW_GUARD_END_VA - LPR_LOW_GUARD_START_VA)
 #define LPR_LOW_USER_MIN_VA LPR_LOW_GUARD_END_VA
 
-/* Patched Linux syscall instruction and the direct-call NOP sled. */
-#define LPR_ZPOLINE_PATCH_FROM0 0x0fu
-#define LPR_ZPOLINE_PATCH_FROM1 0x05u
-#define LPR_ZPOLINE_PATCH_TO0 0xffu
-#define LPR_ZPOLINE_PATCH_TO1 0xd0u
-#define LPR_ZPOLINE_NOP_BYTE 0x90u
-#define LPR_ZPOLINE_SHIM_OFFSET 512u
-#define LPR_ZPOLINE_SHIM_SIZE 14u
-#define LPR_ZPOLINE_DIRECT_LIMIT LPR_ZPOLINE_SHIM_OFFSET
-#define LPR_ZPOLINE_MAX_SYSCALL_NR LPR_ZPOLINE_DIRECT_LIMIT
-
-/* Common zpoline shim: pop %rcx; movabs handler,%r11; jmp *%r11. */
-#define LPR_ZPOLINE_SHIM_POP_RCX_OFFSET 0u
-#define LPR_ZPOLINE_SHIM_POP_RCX_BYTE 0x59u
-#define LPR_ZPOLINE_SHIM_MOVABS_R11_OFFSET 1u
-#define LPR_ZPOLINE_SHIM_MOVABS_R11_BYTE0 0x49u
-#define LPR_ZPOLINE_SHIM_MOVABS_R11_BYTE1 0xbbu
-#define LPR_ZPOLINE_SHIM_HANDLER_VA_OFFSET 3u
-#define LPR_ZPOLINE_SHIM_HANDLER_VA_SIZE 8u
-#define LPR_ZPOLINE_SHIM_JMP_R11_OFFSET 11u
-#define LPR_ZPOLINE_SHIM_JMP_R11_BYTE0 0x41u
-#define LPR_ZPOLINE_SHIM_JMP_R11_BYTE1 0xffu
-#define LPR_ZPOLINE_SHIM_JMP_R11_BYTE2 0xe3u
+#include "zpoline_opcodes.h"
 
 /* Bootstrap VMO and fixed descriptor inherited by the new process. */
 #define LPR_GPUD_DRM_ENDPOINT_FD 243

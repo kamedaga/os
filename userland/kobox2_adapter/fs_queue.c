@@ -53,8 +53,6 @@ static struct ph_fs_shared_export **shared_find(struct ph_fs_queue *queue, uint6
     return link;
 }
 
-static int wake(void *context);
-
 static void *pager_receive(void *arg) {
     struct ph_fs_queue *queue = arg;
     for (;;) {
@@ -70,7 +68,9 @@ static void *pager_receive(void *arg) {
         unsigned idle = 0;
         if (!atomic_compare_exchange_strong(&queue->pager_state, &idle, 1))
             return NULL;
-        PH_OK(wake(queue));
+        /* 受信済みの要求を Linux 側の処理ループへ直接通知する。
+         * FD 待機用の補助スレッドに同じ要求を再通知させる必要はない。 */
+        ph_lifecycle_notify(queue->lifecycle);
     }
 }
 
@@ -133,14 +133,27 @@ static int shared_create_lazy(void *context, uint64_t client, uint64_t sequence,
     return shared_create_mode(true, context, client, sequence, pages, count, flags, id);
 }
 
-static int shared_supply(void *context, uint64_t id, uint64_t generation,
-    uint64_t request, uint64_t offset, uint64_t pfn) {
+static int shared_supply_pages(void *context, uint64_t id, uint64_t generation,
+    uint64_t request, uint64_t offset, const uint64_t *pfns, size_t count)
+{
     struct ph_fs_queue *queue = context;
     struct ph_page_request e = queue->pager_event;
     if (id != e.cookie || generation != e.id || request != e.id || offset != e.offset)
         return -ESTALE;
-    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, &pfn, 1, false)) return -EIO;
-    return ph_pager_supply(queue->pager_port, request, ph_core.ram_fd, pfn);
+    if (ph_arena_prefault(ph_core.direct, ph_core.ram_size, pfns, count, false))
+        return -EIO;
+    if (count == 1) {
+        int error = ph_pager_supply(queue->pager_port, request, ph_core.ram_fd, pfns[0]);
+        return error ? error : 1;
+    }
+    return ph_pager_supply_pages(queue->pager_port, request, ph_core.ram_fd, pfns, count);
+}
+
+static int shared_supply(void *context, uint64_t id, uint64_t generation,
+    uint64_t request, uint64_t offset, uint64_t pfn)
+{
+    int result = shared_supply_pages(context, id, generation, request, offset, &pfn, 1);
+    return result == 1 ? 0 : result;
 }
 
 static void shared_resolve(struct ph_fs_queue *queue) {
@@ -151,7 +164,7 @@ static void shared_resolve(struct ph_fs_queue *queue) {
     int error = -ENXIO;
     if (view && view->state != FS_EXPORT_RETIRING && index < view->count) {
         if (!view->pages) {
-            /* shmemの穴はLinuxが解決する。コールバック中は表のロックを持たない。 */
+            /* 未取得のページは Linux が解決する。コールバック中は表のロックを持たない。 */
             shared_unlock(queue, mask);
             error = queue->shared_fault(queue->filesystem, e.cookie, e.id, e.id, e.offset);
             goto done;
@@ -229,6 +242,24 @@ out:
     return result;
 }
 
+/* 応答がキューに入るまでは最後の利用者が閉じても回収しない。
+ * 送信待ちの予約を上書きすると別の要求に FD を渡してしまう。 */
+static int shared_reuse(void *context, uint64_t id, uint64_t client, uint64_t sequence)
+{
+    struct ph_fs_queue *queue = context;
+    uint64_t mask = shared_lock(queue);
+    struct ph_fs_shared_export *view = *shared_find(queue, id);
+    int available = view && view->state == FS_EXPORT_ACTIVE &&
+                    !(view->rights & (PACHA_R_WRITE | PACHA_R_MAP_EXEC));
+    if (available) {
+        view->client = client;
+        view->sequence = sequence;
+        view->state = FS_EXPORT_PENDING;
+    }
+    shared_unlock(queue, mask);
+    return available;
+}
+
 static int shared_publish(struct ph_fs_queue *queue, struct ph_ipc *ipc,
     const void *bytes, size_t used) {
     kb2_fs_response_t response;
@@ -244,8 +275,7 @@ static int shared_publish(struct ph_fs_queue *queue, struct ph_ipc *ipc,
         .value = view->id, .fd_count = 1, .fds = {{.fd = view->fd,
             .rights = view->rights}}};
     error = ph_ipc_send(ipc, &packet);
-    // Successful enqueue owns a reference even before FileD receives it.
-    // No ACTIVE view is ever exported again, including error retries.
+    /* 送信後は受信前でもキュー自身が参照を保持する。 */
     if (!error) view->state = FS_EXPORT_ACTIVE;
 out:
     shared_unlock(queue, mask);
@@ -277,6 +307,41 @@ static void watch_lock(struct ph_fs_queue *queue) {
 }
 static void watch_unlock(struct ph_fs_queue *queue) {
     atomic_flag_clear_explicit(&queue->watch_lock, memory_order_release);
+}
+
+enum {
+    WAIT_COOKIE_CONTROL = 1,
+    WAIT_COOKIE_WAKE = 2,
+    WAIT_COOKIE_PRESSURE = 3,
+    WAIT_COOKIE_CPU0 = 4,
+};
+#define WAIT_COOKIE_CLIENT_BIT (UINT64_C(1) << 63)
+
+static void sync_pressure_watch(struct ph_fs_queue *queue) {
+    if (queue->wait_set < 0) return;
+    if (!queue->pressure.admitted || queue->pressure_dead) {
+        if (queue->pressure_watched) {
+            (void)ph_wait_set_control(queue->wait_set, PH_WATCH_DEL,
+                queue->pressure.fd, 0, 0);
+            queue->pressure_watched = 0;
+            queue->pressure_events = 0;
+        }
+        return;
+    }
+    uint32_t cond = PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED |
+        (queue->pressure_have_result ? PH_WATCH_WRITABLE : 0);
+    if (!queue->pressure_watched) {
+        if (!ph_wait_set_control(queue->wait_set, PH_WATCH_ADD,
+                queue->pressure.fd, cond, WAIT_COOKIE_PRESSURE)) {
+            queue->pressure_watched = 1;
+            queue->pressure_events = cond;
+        }
+    } else if (queue->pressure_events != cond) {
+        if (!ph_wait_set_control(queue->wait_set, PH_WATCH_MOD,
+                queue->pressure.fd, cond, WAIT_COOKIE_PRESSURE)) {
+            queue->pressure_events = cond;
+        }
+    }
 }
 
 static int wake(void *context) {
@@ -324,9 +389,12 @@ static void client_fault(struct ph_fs_queue *queue, struct ph_fs_client_queue *c
     lane_fault(&client->lane);
     watch_lock(queue);
     int changed = client->watching;
+    pacha_fd_t watch_fd = client->watch_fd;
     client->watching = false;
     if (changed) ++queue->watch_epoch;
     watch_unlock(queue);
+    if (changed && queue->wait_set >= 0)
+        (void)ph_wait_set_control(queue->wait_set, PH_WATCH_DEL, watch_fd, 0, 0);
     /* Interrupt a snapshot containing this FD before closing it. The helper
      * handles stale wait results by epoch, never retains the client pointer. */
     if (changed) PH_OK(wake(queue));
@@ -461,7 +529,17 @@ static int client_prepare(struct ph_fs_queue *queue, struct ph_ipc_packet *packe
     client->watching = true;
     ++queue->watch_epoch;
     watch_unlock(queue);
-    PH_OK(wake(queue));
+    if (queue->wait_set >= 0) {
+        error = ph_wait_set_control(queue->wait_set, PH_WATCH_ADD, client->watch_fd,
+            PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED,
+            WAIT_COOKIE_CLIENT_BIT | client->config.channel_id);
+        if (error) {
+            client_fault(queue, client);
+            return error;
+        }
+    } else {
+        PH_OK(wake(queue));
+    }
     queue->reply_operation = PH_FS_CLIENT_BOUND;
     queue->reply_id = packet->correlation;
     return 0;
@@ -490,7 +568,8 @@ static int prepare(void *context, struct ph_ipc_packet *packet) {
         watch_unlock(queue);
         if (error) return error;
         packet->fds[0].fd = PH_IPC_NO_FD;
-        PH_OK(wake(queue));
+        sync_pressure_watch(queue);
+        if (queue->wait_set < 0) PH_OK(wake(queue));
         return PH_LIFECYCLE_SERVICE_IDLE;
     }
     if (packet->operation == PH_FS_CLIENT_PREPARE || packet->operation == PH_FS_CLIENT_BIND ||
@@ -641,7 +720,7 @@ static void worker_publish(void *cookie, const void *response, size_t used, int 
     request->published = 1;
 }
 
-static int collect_one(struct ph_fs_queue *queue, struct ph_ipc *ipc) {
+static int collect_one(struct ph_fs_queue *queue, struct ph_ipc *ipc, bool *direct) {
     struct kobox_linux_fs_work *work;
     struct ph_fs_queue_request *request;
     void *cookie;
@@ -663,6 +742,7 @@ static int collect_one(struct ph_fs_queue *queue, struct ph_ipc *ipc) {
         result = request->client ? 0 : shared_publish(queue, ipc, response, used);
         if (!result) result = publish(queue, request, ipc, response, used);
     }
+    *direct = request->client != NULL;
     int freed = queue->release_work(queue->workers, work);
     request_release(queue, request);
     return result ? result : freed ? freed : PH_LIFECYCLE_SERVICE_PROGRESS;
@@ -678,6 +758,7 @@ static int retire_one(struct ph_fs_queue *queue, struct ph_ipc *ipc) {
         error = reply_management(queue, ipc, PH_FS_CLIENT_RELEASED, client->config.channel_id);
         if (error) return error; /* Keep the inventory if ACK publication failed. */
         if (queue->client_cursor == client) queue->client_cursor = NULL;
+        if (queue->hot_client == client) queue->hot_client = NULL;
         watch_lock(queue);
         *cursor = client->next;
         ++queue->watch_epoch;
@@ -698,6 +779,12 @@ static int retire_one(struct ph_fs_queue *queue, struct ph_ipc *ipc) {
         return PH_LIFECYCLE_SERVICE_PROGRESS;
     }
     return 0;
+}
+
+static void release_snapshot(struct ph_fs_queue *queue, void *input, size_t copied) {
+    if (!copied) return;
+    if (copied > PH_PAGE_SIZE) ph_free(input, copied);
+    queue->inventory_bytes -= copied;
 }
 
 static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
@@ -752,6 +839,10 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     size_t input_size = (size_t)lane->probe.readable;
     size_t capacity = (size_t)lane->probe.writable;
     unsigned char header[KB2_FILESYSTEM_REQUEST_SIZE];
+    /* submit and submit_control finish reading the private snapshot before
+     * returning. Keep short requests on this invocation's stack so even a
+     * nested submission cannot overwrite them. Charge both paths equally. */
+    _Alignas(16) unsigned char small[PH_PAGE_SIZE];
     void *input = NULL;
     size_t copied = 0;
     /* A trusted filed lane still routes by a private full snapshot. Direct
@@ -759,10 +850,11 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     if (!client) {
         copied = input_size;
         if (copied > queue->inventory_budget - queue->inventory_bytes) return -ENOMEM;
-        input = ph_alloc(copied);
+        input = copied <= sizeof small ? small : ph_alloc(copied);
         queue->inventory_bytes += copied;
         if (kb2_vq_copy_request(&lane->channel.lane, config->generation, &lane->probe, 0, input, input_size)) {
-            ph_free(input, copied); queue->inventory_bytes -= copied; return fault(queue);
+            release_snapshot(queue, input, copied);
+            return fault(queue);
         }
         memcpy(header, input, sizeof(header));
     } else {
@@ -777,7 +869,7 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
         mask = lane_lock(lane);
         status = kb2_vq_return_available(&lane->channel.lane, config->generation, &lane->probe);
         lane_unlock(lane, mask);
-        if (copied) { ph_free(input, copied); queue->inventory_bytes -= copied; }
+        release_snapshot(queue, input, copied);
         return status ? fault(queue) : 0;
     }
     struct ph_fs_queue_request *request = lane->free_requests;
@@ -790,7 +882,7 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     if (lane->probe.count > 2) {
         request->extra_bytes = lane->probe.count * sizeof(*request->chain.segments);
         if (request->extra_bytes > queue->inventory_budget - queue->inventory_bytes) {
-            if (copied) { ph_free(input, copied); queue->inventory_bytes -= copied; }
+            release_snapshot(queue, input, copied);
             request->next = lane->free_requests; lane->free_requests = request;
             return -ENOMEM;
         }
@@ -805,7 +897,7 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     /* A previous worker may fault the lane after take but before move. No
      * new request was executed; retain the faulted probe until lane teardown. */
     if (status) {
-        if (copied) { ph_free(input, copied); queue->inventory_bytes -= copied; }
+        release_snapshot(queue, input, copied);
         if (client) client_fault(queue, client);
         request_release(queue, request);
         return client ? PH_LIFECYCLE_SERVICE_PROGRESS : fault(queue);
@@ -824,7 +916,7 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
     else if (!control && decoded.opcode == KB2_FILESYSTEM_OP_EXEC_OPEN) error = -EPERM;
     else error = control ? queue->submit_control(queue->workers, input, input_size, capacity, request) :
         queue->submit(queue->workers, authenticated, input, input_size, capacity, request);
-    if (copied) { ph_free(input, copied); queue->inventory_bytes -= copied; }
+    release_snapshot(queue, input, copied);
     if (error == -EAGAIN) {
         /* No Linux request was admitted: give back only this last unwritten
          * chain, then sleep until accepted work releases its charged budget.
@@ -862,6 +954,7 @@ static int accept_lane(struct ph_fs_queue *queue, struct ph_fs_queue_lane *lane,
             if (decoded.opcode == KB2_FILESYSTEM_OP_TRANSFER_DUP) queue->barrier_target = decoded.second_handle;
         }
     }
+    if (client) queue->hot_client = client;
     if (!client && index == 2) queue->exchange_consumed = 1;
 #ifdef PH_FS_STORAGE_PROFILE
     if (request->profile_index >= 0)
@@ -893,6 +986,9 @@ static int accept_client(struct ph_fs_queue *queue, struct ph_ipc *ipc) {
     return 0;
 }
 
+static void cpu0_idle_wake(void *context);
+static int cpu0_idle_wait(void *context);
+
 static int start(void *context, void *linux_service) {
     struct ph_fs_queue *queue = context;
     struct kobox_linux_io_service *io = linux_service;
@@ -900,9 +996,11 @@ static int start(void *context, void *linux_service) {
     queue->filesystem = io->filesystem;
     struct kobox_linux_fs_shared_ops shared_ops = {.context = queue,
         .budget_bytes = ph_core.ram_size / 8, .create = shared_create,
-        .create_lazy = shared_create_lazy, .supply = shared_supply,
+        .create_lazy = shared_create_lazy,
+        .supply = shared_supply,
+        .supply_pages = shared_supply_pages,
         .refresh = shared_refresh, .collect_dirty = shared_collect_dirty,
-        .retire = shared_retire};
+        .retire = shared_retire, .reuse = shared_reuse};
     int error = queue->shared_bind(io->filesystem, &shared_ops);
     if (!error) error = queue->create(io->filesystem, &queue->worker_config, &queue->workers);
     if (error) return error;
@@ -917,7 +1015,19 @@ static int start(void *context, void *linux_service) {
     }
 #endif
     if (!error) error = queue->serve(queue->workers);
-    if (!error) return 0;
+    if (!error) {
+        if (queue->wait_set >= 0 && queue->lifecycle && queue->cpu0_wake_tx.generation) {
+            if (!queue->control_watched && queue->lifecycle->ipc) {
+                queue->control_fd = queue->lifecycle->ipc->fd;
+                if (!ph_wait_set_control(queue->wait_set, PH_WATCH_ADD, queue->control_fd,
+                        PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED, WAIT_COOKIE_CONTROL))
+                    queue->control_watched = 1;
+            }
+            if (queue->control_watched)
+                ph_cpu0_set_idle_wait(cpu0_idle_wait, cpu0_idle_wake, queue);
+        }
+        return 0;
+    }
     PH_OK(queue->close(queue->workers));
     PH_OK(queue->destroy(queue->workers));
     queue->workers = NULL;
@@ -931,6 +1041,7 @@ static int pressure_advance(struct ph_fs_queue *queue) {
     if (queue->pressure_pending && !queue->pressure_have_result &&
         !queue->pressure_collect(&queue->pressure_result)) {
         watch_lock(queue); queue->pressure_have_result = 1; ++queue->watch_epoch; watch_unlock(queue);
+        sync_pressure_watch(queue);
     }
     if (queue->pressure_have_result) {
         int error = ph_pressure_ack(queue->pressure.fd, queue->pressure_sequence, &queue->pressure_result);
@@ -938,6 +1049,7 @@ static int pressure_advance(struct ph_fs_queue *queue) {
         if (!error) {
             queue->pressure_pending = 0;
             watch_lock(queue); queue->pressure_have_result = 0; ++queue->watch_epoch; watch_unlock(queue);
+            sync_pressure_watch(queue);
             return PH_LIFECYCLE_SERVICE_PROGRESS;
         }
         goto disconnected;
@@ -952,6 +1064,7 @@ disconnected:
     /* Keep the FD pinned until the receiver has joined. Remove it from the
      * watch set and wake the helper before any eventual close. */
     watch_lock(queue); queue->pressure_dead = 1; ++queue->watch_epoch; watch_unlock(queue);
+    sync_pressure_watch(queue);
     PH_OK(wake(queue));
     return 0;
 }
@@ -970,6 +1083,15 @@ static void detach_backlight(struct ph_fs_queue *queue)
     if (!queue->backlight.generation) return;
     queue->backlight_detach();
     PH_OK(ph_ipc_destroy(&queue->backlight, queue->config[0].generation));
+}
+
+/* 待機中は固定の FileD キューと直前のクライアントだけを調べる。
+ * ここでは取り出さず、バリアと受付順は通常の処理で検査する。 */
+static bool pending_request(struct ph_fs_queue_lane *lane) {
+    int pending;
+    return lane->bound && !lane->retiring && lane->free_requests &&
+        kb2_vq_peek_available(&lane->channel.lane, lane->channel.config.generation,
+                              &pending) == KB2_VQ_OK && pending;
 }
 
 static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool quiescing) {
@@ -998,11 +1120,36 @@ static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool 
      * accepts below already see what it released, and another pass would
      * only repeat this advance's syscalls. Closing still waits on it. */
     int progressed = queue->closing ? 0 : pressure_advance(queue), collected;
-    while ((collected = collect_one(queue, ipc)) > 0) progressed = 1;
+    /* FileD の完了後に別のクライアントを待つと、次の属性照会や
+     * 読み込みまでポーリングの時間だけ遅れる。 */
+    bool direct = false;
+    while ((collected = collect_one(queue, ipc, &direct)) > 0) progressed = 1;
     if (collected < 0) return collected;
     int retired = queue->closing ? 0 : retire_one(queue, ipc);
     if (retired < 0) return retired;
     if (queue->closing) return queue->inflight ? (progressed || retired ? 2 : 0) : 1;
+#if defined(__x86_64__)
+    if (direct && !queue->inflight && queue->hot_client) {
+        uint32_t lo, hi;
+        __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+        uint64_t start = ((uint64_t)hi << 32) | lo;
+        for (;;) {
+            if (pending_request(&queue->hot_client->lane) ||
+                pending_request(&queue->lanes[0]) || pending_request(&queue->lanes[1]))
+                break;
+            if (atomic_load_explicit(&queue->pager_state, memory_order_acquire) == 1)
+                break;
+            if (queue->lifecycle &&
+                (atomic_load_explicit(&queue->lifecycle->quiescing, memory_order_acquire) ||
+                 atomic_load_explicit(&queue->lifecycle->control_hint, memory_order_acquire)))
+                break;
+            __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+            if ((((uint64_t)hi << 32) | lo) - start >= 60000)
+                break;
+            __asm__ volatile("pause" ::: "memory");
+        }
+    }
+#endif
     if (queue->prefer_client) {
         int result = accept_client(queue, ipc);
         if (result) { queue->prefer_client = 0; return result; }
@@ -1020,6 +1167,8 @@ static int advance(void *context, void *linux_service, struct ph_ipc *ipc, bool 
 static int finish(void *context, void *linux_service) {
     struct ph_fs_queue *queue = context;
     (void)linux_service;
+    if (queue->cpu0_wake_tx.generation)
+        ph_cpu0_set_idle_wait(NULL, NULL, NULL);
     detach_backlight(queue);
     queue->pressure_stop();
     if (!queue->workers) return 0;
@@ -1049,6 +1198,19 @@ static int stop(void *context) {
     for (unsigned i = 0; i < 3; ++i) {
         int status = lane_retire(queue, &queue->lanes[i], &queue->config[i]);
         if (status) error = status;
+    }
+    if (queue->wait_set >= 0) {
+        int status = ph_wait_set_close(queue->wait_set);
+        queue->wait_set = -1;
+        if (status && !error) error = status;
+    }
+    if (queue->cpu0_wake_tx.generation) {
+        int status = ph_ipc_destroy(&queue->cpu0_wake_tx, queue->config[0].generation);
+        if (status && !error) error = status;
+    }
+    if (queue->cpu0_wake_rx.generation) {
+        int status = ph_ipc_destroy(&queue->cpu0_wake_rx, queue->config[0].generation);
+        if (status && !error) error = status;
     }
     if (queue->pressure.generation) PH_OK(ph_ipc_destroy(&queue->pressure, queue->config[0].generation));
     if (queue->wake_tx.generation) {
@@ -1145,8 +1307,120 @@ static void drain_doorbells(struct ph_fs_queue *queue, const struct pacha_pollfd
     watch_unlock(queue);
 }
 
+static void drain_client_cookie(struct ph_fs_queue *queue, uint64_t channel_id,
+    uint32_t conditions) {
+    pacha_fd_t remove_fd = -1;
+    watch_lock(queue);
+    struct ph_fs_client_queue *client = queue->clients;
+    while (client && client->config.channel_id != channel_id) client = client->next;
+    if (client && client->watching &&
+        !atomic_load_explicit(&client->doorbell_fault, memory_order_relaxed)) {
+        int error = ph_ipc_notify_consume(client->ipc.fd);
+        if (error == -EAGAIN) {
+            if (conditions & PH_WATCH_PEER_CLOSED) {
+                error = -EPIPE;
+            } else {
+                struct ph_ipc_packet packet = {0};
+                error = ph_ipc_receive(&client->ipc, client->config.generation, &packet);
+                if (!error) error = -EPROTO;
+                int closed = ph_ipc_packet_release(&packet);
+                if (closed) { client->ipc.rejected = packet; error = closed; }
+            }
+        }
+        if (error && error != -EAGAIN) {
+            atomic_store_explicit(&client->doorbell_fault, 1, memory_order_release);
+            remove_fd = client->watch_fd;
+        }
+    }
+    watch_unlock(queue);
+    if (remove_fd >= 0 && queue->wait_set >= 0)
+        (void)ph_wait_set_control(queue->wait_set, PH_WATCH_DEL, remove_fd, 0, 0);
+}
+
+static int wait_clients_subscription(struct ph_fs_queue *queue, pacha_fd_t control_fd,
+    uint64_t timeout) {
+    if (!queue->control_watched) {
+        int error = ph_wait_set_control(queue->wait_set, PH_WATCH_ADD, control_fd,
+            PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED, WAIT_COOKIE_CONTROL);
+        if (error) return error;
+        queue->control_watched = 1;
+    }
+    uint64_t deadline = timeout;
+    if (timeout && timeout != PACHA_FD_WAIT_FOREVER) {
+        uint64_t now;
+        if (ph_ipc_now(&now)) return -EIO;
+        if (timeout >= (UINT64_MAX - now) / 1000000) return -EOVERFLOW;
+        deadline = now + timeout * 1000000;
+    }
+    struct ph_wait_event events[PACHA_BATCH];
+    int n = ph_wait_set_next(queue->wait_set, events, PACHA_BATCH, deadline);
+    if (n < 0) return n;
+    if (!n) return 0;
+    int saw_level = 0;
+    for (int i = 0; i < n; ++i) {
+        uint64_t cookie = events[i].cookie;
+        if (cookie == WAIT_COOKIE_CONTROL || cookie == WAIT_COOKIE_PRESSURE) {
+            saw_level = 1;
+        } else if (cookie == WAIT_COOKIE_WAKE) {
+            drain_wake(queue);
+        } else if (cookie & WAIT_COOKIE_CLIENT_BIT) {
+            drain_client_cookie(queue, cookie & ~WAIT_COOKIE_CLIENT_BIT, events[i].events);
+        }
+    }
+    return saw_level ? 0 : 1;
+}
+
+static void cpu0_idle_wake(void *context) {
+    struct ph_fs_queue *queue = context;
+    struct ph_ipc_notice n = {.fd = queue->cpu0_wake_tx.fd};
+    (void)ph_ipc_notify(&n);
+}
+
+static int cpu0_idle_wait(void *context) {
+    struct ph_fs_queue *queue = context;
+    struct ph_wait_event events[PACHA_BATCH];
+    int n = ph_wait_set_next(queue->wait_set, events, PACHA_BATCH, PACHA_FOREVER);
+    if (n <= 0) return n;
+    int saw_fs = 0, saw_level = 0;
+    for (int i = 0; i < n; ++i) {
+        uint64_t cookie = events[i].cookie;
+        if (cookie == WAIT_COOKIE_CPU0) {
+            (void)ph_ipc_notify_consume(queue->cpu0_wake_rx.fd);
+        } else if (cookie == WAIT_COOKIE_CONTROL || cookie == WAIT_COOKIE_PRESSURE) {
+            saw_level = 1;
+            saw_fs = 1;
+        } else if (cookie == WAIT_COOKIE_WAKE) {
+            drain_wake(queue);
+            saw_fs = 1;
+        } else if (cookie & WAIT_COOKIE_CLIENT_BIT) {
+            drain_client_cookie(queue, cookie & ~WAIT_COOKIE_CLIENT_BIT, events[i].events);
+            saw_fs = 1;
+        }
+    }
+    if (saw_level && queue->lifecycle)
+        atomic_store_explicit(&queue->lifecycle->control_hint, 1, memory_order_release);
+    if (saw_fs && queue->lifecycle) {
+        unsigned state = atomic_load_explicit(&queue->lifecycle->work, memory_order_relaxed);
+        do {
+            if (state == 3) break; /* WORK_DONE */
+        } while (!atomic_compare_exchange_weak_explicit(&queue->lifecycle->work, &state,
+            1 /* WORK_READY */, memory_order_release, memory_order_relaxed));
+        return 1;
+    }
+    return 0;
+}
+
 static int wait_clients(void *context, pacha_fd_t control_fd, uint64_t timeout) {
     struct ph_fs_queue *queue = context;
+    if (queue->use_cpu0_wait && queue->lifecycle) {
+        /* CPU 0 exclusively owns wait_set inside cpu_wait(0). Keep the
+         * helper parked on helper_stop from the very beginning until shutdown. */
+        while (!atomic_load_explicit(&queue->lifecycle->helper_stop, memory_order_acquire))
+            ph_wait(&queue->lifecycle->helper_stop, 0);
+        return 2;
+    }
+    if (queue->wait_set >= 0)
+        return wait_clients_subscription(queue, control_fd, timeout);
     for (;;) {
         uint64_t after = 0;
         do {
@@ -1188,6 +1462,7 @@ int ph_fs_queue_init(struct ph_fs_queue *queue, void *core,
     if (ph_fs_channel_layout(data, &mapping, &offset) || ph_fs_channel_layout(owner, &mapping, &offset))
         return -EINVAL;
     memset(queue, 0, sizeof(*queue));
+    queue->wait_set = -1;
     atomic_flag_clear(&queue->watch_lock);
     atomic_init(&queue->shared_lock, 0);
     for (unsigned i = 0; i < 3; ++i) {
@@ -1246,6 +1521,47 @@ int ph_fs_queue_init(struct ph_fs_queue *queue, void *core,
     if (!error) inventory.fds[1].fd = PH_IPC_NO_FD;
     PH_OK(ph_ipc_packet_release(&inventory));
     if (error) { if (queue->wake_tx.generation) PH_OK(ph_ipc_destroy(&queue->wake_tx, data->generation)); return error; }
+    int set = ph_wait_set_open();
+    if (set >= 0) {
+        error = ph_wait_set_control(set, PH_WATCH_ADD, queue->wake_rx.fd,
+            PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED, WAIT_COOKIE_WAKE);
+        if (!error) {
+            int cpair[2];
+            if (!ph_ipc_pair(cpair)) {
+                struct ph_ipc_packet cinv = {.fd_count = 2,
+                    .fds = {{.fd = cpair[0]}, {.fd = cpair[1]}}};
+                int cerr = ph_ipc_init(&queue->cpu0_wake_tx, (pacha_fd_t)cpair[0], data->generation);
+                if (!cerr) {
+                    cinv.fds[0].fd = PH_IPC_NO_FD;
+                    cerr = ph_ipc_init(&queue->cpu0_wake_rx, (pacha_fd_t)cpair[1], data->generation);
+                }
+                if (!cerr) cinv.fds[1].fd = PH_IPC_NO_FD;
+                PH_OK(ph_ipc_packet_release(&cinv));
+                if (!cerr)
+                    cerr = ph_wait_set_control(set, PH_WATCH_ADD, queue->cpu0_wake_rx.fd,
+                        PH_WATCH_READABLE | PH_WATCH_PEER_CLOSED, WAIT_COOKIE_CPU0);
+                if (!cerr) {
+                    queue->use_cpu0_wait = 1;
+                } else {
+                    if (queue->cpu0_wake_tx.generation)
+                        PH_OK(ph_ipc_destroy(&queue->cpu0_wake_tx, data->generation));
+                    if (queue->cpu0_wake_rx.generation)
+                        PH_OK(ph_ipc_destroy(&queue->cpu0_wake_rx, data->generation));
+                }
+            }
+        }
+        if (error) {
+            (void)ph_wait_set_close(set);
+            PH_OK(ph_ipc_destroy(&queue->wake_tx, data->generation));
+            PH_OK(ph_ipc_destroy(&queue->wake_rx, data->generation));
+            return error;
+        }
+        queue->wait_set = set;
+    } else if (set != -ENOSYS) {
+        PH_OK(ph_ipc_destroy(&queue->wake_tx, data->generation));
+        PH_OK(ph_ipc_destroy(&queue->wake_rx, data->generation));
+        return set;
+    }
     *service = (struct ph_lifecycle_service){.context = queue, .prepare = prepare,
         .complete = complete, .release = release, .start = start, .advance = advance,
         .finish = finish, .stop = stop, .wake = wake, .wake_fd = queue->wake_rx.fd, .wait = wait_clients};

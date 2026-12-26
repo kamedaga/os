@@ -29,6 +29,26 @@ static int discard_pages(void *ctx,const struct kobox_linux_memory_range *r,size
  return discard_error;
 }
 static int wake(void *ctx){(void)ctx;++notifications;return 0;}
+/* Exercise a burst without changing the supply cursor of the failure tests. */
+static void read_reserve(void) {
+ pid_t child=fork();assert(child>=0);
+ if(!child) {
+  unsigned before=calls;
+  unsigned long reserve=low_wmark_pages(&model_zone)+KOBOX_RESIDENT_BATCH+16;
+  model_zone.free=reserve;
+  kobox_linux_resident_prepare_read(16);
+  assert(calls==before);
+  --model_zone.free;
+  kobox_linux_resident_prepare_read(16);
+  assert(nr_free_pages()==reserve+KOBOX_RESIDENT_BATCH);
+  assert(calls==before+2 && largest==KOBOX_RESIDENT_BATCH);
+  kobox_linux_resident_prepare_read(128);
+  assert(calls==before+2);
+  _exit(0);
+ }
+ int status;assert(waitpid(child,&status,0)==child);
+ assert(WIFEXITED(status) && !WEXITSTATUS(status));
+}
 static void rejects_unadmitted(unsigned pfn) {
  pid_t child=fork();assert(child>=0);
  if(!child) {
@@ -54,6 +74,7 @@ int main(void) {
  assert(kobox_linux_resident_capacity()==1025);
  supply_run(NULL);assert(supply_cursor==320 && model_total==320 && largest==256);
  assert(admitted_end==320);
+ read_reserve();
  kobox_linux_resident_assert_page(&model_pages[319]);
  rejects_unadmitted(320); /* Reserved, unpopulated tail. */
  model_pages[320].reserved=false;
@@ -67,6 +88,7 @@ int main(void) {
  supply_run(NULL);assert(supply_cursor==333 && model_total==333);
  assert(model_pages[333].reserved && !model_pages[333].free);
  unsigned old=calls;supply_run(NULL);assert(calls==old); /* cooldown */
+ kobox_linux_resident_prepare_read(16);assert(calls==old);
  jiffies+=5000;fail_pfn=2048;
  /* A burst can require multiple batches while the periodic low-watermark
   * worker is idle. Only the shortage is admitted, even on the last batch. */

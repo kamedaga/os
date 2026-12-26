@@ -61,6 +61,7 @@ struct ph_fs_queue {
     struct ph_fs_shared_export *shared_exports;
     atomic_uint shared_lock;
     uint64_t next_shared;
+    struct ph_lifecycle *lifecycle;
     pacha_fd_t pager_port;
     struct ph_task *pager_receiver;
     atomic_uint pager_state; /* idle, queued, stopping */
@@ -84,7 +85,7 @@ struct ph_fs_queue {
     unsigned int next;
     uint64_t exchange_watermark, exchange_client;
     int exchange_owner, exchange_consumed, exchange_release_requested;
-    struct ph_fs_client_queue *clients, *client_cursor;
+    struct ph_fs_client_queue *clients, *client_cursor, *hot_client;
     uint64_t client_watermark, reply_id, reply_operation;
     unsigned prefer_client;
     int closing;
@@ -98,6 +99,11 @@ struct ph_fs_queue {
     void (*pressure_stop)(void);
     atomic_flag watch_lock;
     uint64_t watch_epoch, wait_after;
+    int wait_set;
+    int control_watched, pressure_watched, use_cpu0_wait;
+    uint32_t pressure_events;
+    pacha_fd_t control_fd;
+    struct ph_ipc cpu0_wake_tx, cpu0_wake_rx;
     /* receive_async owns this on its dedicated native receiver thread. */
     struct ph_ipc wake_tx, wake_rx;
 #ifdef PH_FS_STORAGE_PROFILE
